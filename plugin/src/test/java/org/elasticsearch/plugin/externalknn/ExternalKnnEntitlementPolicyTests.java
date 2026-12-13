@@ -1,0 +1,45 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn;
+
+import org.elasticsearch.entitlement.runtime.policy.Policy;
+import org.elasticsearch.entitlement.runtime.policy.PolicyParser;
+import org.elasticsearch.test.ESTestCase;
+
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
+
+public class ExternalKnnEntitlementPolicyTests extends ESTestCase {
+
+    public void testEntitlementPolicyParsesCleanly() throws Exception {
+        Path policyPath = Path.of("src/main/plugin-metadata/entitlement-policy.yaml");
+        if (Files.exists(policyPath) == false) {
+            policyPath = Path.of("plugin/src/main/plugin-metadata/entitlement-policy.yaml");
+        }
+        assertTrue("entitlement-policy.yaml must exist at " + policyPath.toAbsolutePath(), Files.isRegularFile(policyPath));
+        try (InputStream in = Files.newInputStream(policyPath)) {
+            PolicyParser parser = new PolicyParser(in, "external-knn", false);
+            Policy policy = parser.parsePolicy();
+            assertThat(policy, notNullValue());
+            assertThat(policy.scopes().size(), greaterThanOrEqualTo(1));
+        }
+    }
+}

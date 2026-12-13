@@ -1,4 +1,4 @@
-# Local Apples-to-Apples Benchmark: 3-Node ES Native KNN (3 Shards) vs. 3-Node ES + `redis_knn` (3 Standalone Redis 8 Shards HNSW)
+# Local Apples-to-Apples Benchmark: 3-Node ES Native KNN (3 Shards) vs. 3-Node ES + `external_knn` (Redis Driver, 3 Standalone Redis 8 Shards HNSW)
 
 This directory contains a self-contained, CPU-pinned Docker Compose benchmark comparing:
 
@@ -6,11 +6,11 @@ This directory contains a self-contained, CPU-pinned Docker Compose benchmark co
    - 3 Elasticsearch 9.2.1 containers (`es-node-1`, `es-node-2`, `es-node-3`), each pinned to dedicated CPUs via `cpuset`
    - `bench_es_knn` index with **3 primary shards** (`total_shards_per_node = 1`, exact 1 shard per ES node), `dense_vector` (`element_type: float`, `index_options.type: hnsw`, `similarity: cosine`)
    - Queried with Elasticsearch's native `knn` query (`num_candidates = ef_search`), round-robined across all 3 ES nodes
-2. **3-Node Elasticsearch 9.2.1 + `redis_knn` Plugin + 3 Standalone Redis 8 Shards HNSW (`redis_knn`):**
-   - Same 3 CPU-pinned Elasticsearch 9.2.1 containers with `redis-knn-9.2.1.zip` installed via `bin/elasticsearch-plugin install`
+2. **3-Node Elasticsearch 9.2.1 + `external_knn` Plugin (Redis Driver) + 3 Standalone Redis 8 Shards HNSW (`redis_knn`):**
+   - Same 3 CPU-pinned Elasticsearch 9.2.1 containers with `external-knn-9.2.1.zip` installed via `bin/elasticsearch-plugin install`
    - `bench_redis_knn` index with **3 primary shards** (`total_shards_per_node = 1`, **no `dense_vector`**, only `ext_id: long` + lexical/filter fields)
    - Paired with **3 independent standalone Redis 8.4.0 shards** (`redis-1`, `redis-2`, `redis-3`, `cluster-enabled no`), each pinned to its own disjoint `cpuset`, running RediSearch HNSW (`TYPE FLOAT32`, `DISTANCE_METRIC COSINE`)
-   - Queried through `redis_knn` → parallel async NIO scatter-gather directly to all 3 Redis shards (`redis_knn.cluster.enabled: false`, zero Redis coordinator hop) → global top-`k` merge in `HitGatherer` → Murmur3 ES shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
+   - Queried through `external_knn` (`provider: "redis"`) → parallel async NIO scatter-gather directly to all 3 Redis shards (`external_knn.providers.redis.cluster.enabled: false`, zero Redis coordinator hop) → global top-`k` merge in `HitGatherer` → Murmur3 ES shard partitioning → `ExternalSliceQuery` (Lucene BKD `PointValues.intersect`)
 
 ---
 
@@ -32,7 +32,7 @@ Every HNSW algorithm parameter, dataset, sharding layout, and per-node resource 
 | **Request Cache** | `index.requests.cache.enable: false` | `index.requests.cache.enable: false` |
 | **Per-Node & Disjoint CPU Pinning** | 3 ES nodes pinned via [docker-compose.cpuset.yml](docker-compose.cpuset.yml) (`CPUS_PER_NODE` each, `node.processors = CPUS_PER_NODE`, `4g` container RAM / `2g` heap; `6 CPUs / 12 GiB` total at 2 CPU/node) | Same 3 ES nodes + 3 standalone Redis shards pinned to disjoint `cpuset`s (`CPUS_PER_NODE` each, `--io-threads = CPUS_PER_NODE`, `--search-workers = CPUS_PER_NODE`, `2g` container RAM / `1700m` `--maxmemory`, `--save "" --appendonly no`; `12 CPUs / 18 GiB` total at 2 CPU/node) |
 | **Load Driver Isolation** | Benchmark JVM pinned to separate CPUs via `taskset`, HTTP/1.1 keep-alive round-robined across all 3 ES nodes | Identical isolated HTTP/1.1 load driver & warmup |
-| **Correctness Gate** | Exact brute-force ground-truth `Recall@10` + `max \|score_es - score_redis\|` + zero `X-Redis-Knn-Degraded` headers assertion | Exact same verification |
+| **Correctness Gate** | Exact brute-force ground-truth `Recall@10` + `max \|score_es - score_redis\|` + zero `X-External-Knn-Degraded` headers assertion | Exact same verification |
 
 ---
 
@@ -47,9 +47,9 @@ Requires Docker (with Compose v2) and JDK 21+ (auto-detected from `~/.jdks` / `~
 ```
 
 This script:
-1. Builds `build/distributions/redis-knn-9.2.1.zip` via `./gradlew bundlePlugin`.
+1. Builds `build/distributions/external-knn-9.2.1.zip` via `./gradlew bundlePlugin`.
 2. Computes disjoint CPUsets for all 6 containers (3 ES + 3 Redis) plus the load generator.
-3. Starts the CPU-pinned 3-ES + 3-standalone-Redis-shard stack via [benchmark/docker-compose.yml](docker-compose.yml) (installing `redis-knn-9.2.1.zip` into the official `elasticsearch:9.2.1` image via [benchmark/Dockerfile.elasticsearch](Dockerfile.elasticsearch)).
+3. Starts the CPU-pinned 3-ES + 3-standalone-Redis-shard stack via [benchmark/docker-compose.yml](docker-compose.yml) (installing `external-knn-9.2.1.zip` into the official `elasticsearch:9.2.1` image via [benchmark/Dockerfile.elasticsearch](Dockerfile.elasticsearch)).
 4. Indexes identical datasets into `bench_es_knn` (3 shards), `bench_redis_knn` (3 shards), and all 3 standalone Redis shards (`redis_bench`).
 5. Verifies exact brute-force ground-truth **Recall@10** and **score parity**.
 6. Runs all 5 scenarios across concurrency levels (`1` and `8` by default) round-robined across all 3 ES nodes, prints a Markdown table, writes JSON results to `benchmark/results/latest.json`, and tears down the Docker Compose stack on exit.

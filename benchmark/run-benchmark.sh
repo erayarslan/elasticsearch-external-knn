@@ -54,7 +54,7 @@ Runner options:
   --keep-cluster            Leave Docker Compose stack running after exit
   --external-cluster        Skip Docker Compose and target external --es-urls/--redis-nodes
 
-Common benchmark options (forwarded to RedisVsEsKnnLocalBenchmark):
+Common benchmark options (forwarded to ExternalVsEsKnnLocalBenchmark):
   --docs=<N>                Document count (default: 50000)
   --dims=<N>                Vector dimensions (default: 384)
   --ef-search=<N>           HNSW search width (default: 100)
@@ -247,7 +247,7 @@ fi
 
 COMPOSE_CMD=(docker compose -f "${COMPOSE_FILE}" -f "${CPUSET_COMPOSE_FILE}")
 STARTED_COMPOSE=false
-ARGS_FILE="$(mktemp "${TMPDIR:-/tmp}/redis-knn-bench-args.XXXXXX")"
+ARGS_FILE="$(mktemp "${TMPDIR:-/tmp}/external-knn-bench-args.XXXXXX")"
 
 cleanup() {
   rm -f "${ARGS_FILE}" >/dev/null 2>&1 || true
@@ -264,7 +264,7 @@ trap 'exit 143' TERM
 cd "${PLUGIN_ROOT}"
 
 if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
-  echo "Building redis-knn ${PLUGIN_VERSION} plugin ZIP..."
+  echo "Building external-knn ${PLUGIN_VERSION} plugin ZIP..."
   ./gradlew bundlePlugin -q
 
   echo "Starting CPU-pinned 3-ES (3 shards) + 3 standalone Redis shards via Docker Compose..."
@@ -289,7 +289,7 @@ if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
     "${COMPOSE_CMD[@]}" logs --tail=80 >&2 || true
     exit 1
   fi
-  echo "3-node Elasticsearch ${ES_VERSION_DEFAULT} cluster (with redis-knn) and 3 standalone Redis shards are ready."
+  echo "3-node Elasticsearch ${ES_VERSION_DEFAULT} cluster (with external-knn) and 3 standalone Redis shards are ready."
 fi
 
 printf '%s\n' "${BENCH_ARGS[@]}" > "${ARGS_FILE}"

@@ -1,0 +1,496 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.vespa;
+
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Encodes Vespa {@code POST /search/} JSON requests (YQL {@code nearestNeighbor} + {@code input.query(...)})
+ * and streams Vespa JSON search responses directly into primitive {@link KnnHitList} arrays using
+ * Elasticsearch's built-in {@link XContentParser} (zero third-party JSON dependencies).
+ */
+public final class VespaCodec {
+
+    public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+    public static final int MAX_ERROR_BODY_BYTES = 4096;
+    private static final int MAX_ERROR_SNIPPET_CHARS = 256;
+
+    private VespaCodec() {}
+
+    /**
+     * Builds the Vespa YQL {@code select ... from ... where ... nearestNeighbor(...)} string.
+     */
+    public static String buildYql(
+        String schema,
+        String vectorField,
+        String idField,
+        int k,
+        String queryTensor,
+        @Nullable String filter,
+        boolean idFromDocumentId,
+        VespaTargetHitsMode targetHitsMode,
+        @Nullable Integer exploreAdditionalHits,
+        @Nullable Boolean approximate
+    ) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("select ");
+        sb.append(idFromDocumentId ? "documentid" : idField);
+        sb.append(" from ");
+        if ("*".equals(schema)) {
+            sb.append("sources *");
+        } else {
+            sb.append(schema);
+        }
+        sb.append(" where {");
+        sb.append(targetHitsMode.yqlAnnotation()).append(':').append(k);
+        if (approximate != null) {
+            sb.append(", approximate:").append(approximate.booleanValue());
+        }
+        if (exploreAdditionalHits != null) {
+            sb.append(", hnsw.exploreAdditionalHits:").append(exploreAdditionalHits.intValue());
+        }
+        sb.append("}nearestNeighbor(").append(vectorField).append(',').append(queryTensor).append(')');
+        if (filter != null && filter.isBlank() == false) {
+            sb.append(" and (").append(filter.trim()).append(')');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Serializes a complete Vespa {@code POST /search/} JSON request body.
+     */
+    public static byte[] buildSearchRequestJson(
+        String schema,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String queryTensor,
+        @Nullable String filter,
+        @Nullable String rankingProfile,
+        @Nullable String summary,
+        boolean idFromDocumentId,
+        VespaTargetHitsMode targetHitsMode,
+        @Nullable Integer exploreAdditionalHits,
+        @Nullable Boolean approximate,
+        VespaVectorEncoding vectorEncoding,
+        boolean softTimeout,
+        long timeoutMillis
+    ) throws IOException {
+        String yql = buildYql(
+            schema,
+            vectorField,
+            idField,
+            k,
+            queryTensor,
+            filter,
+            idFromDocumentId,
+            targetHitsMode,
+            exploreAdditionalHits,
+            approximate
+        );
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.startObject();
+            builder.field("yql", yql);
+            builder.field("hits", k);
+            builder.field("timeout", Math.max(1L, timeoutMillis) + "ms");
+            if (rankingProfile != null && rankingProfile.isBlank() == false) {
+                builder.field("ranking.profile", rankingProfile);
+            }
+            builder.field("ranking.softtimeout.enable", softTimeout);
+            if (summary != null && summary.isBlank() == false) {
+                builder.field("presentation.summary", summary);
+            }
+            String inputKey = "input.query(" + queryTensor + ")";
+            if (vectorEncoding == VespaVectorEncoding.HEX) {
+                builder.field(inputKey, VespaVectorEncoding.encodeHex(vector));
+            } else {
+                builder.startArray(inputKey);
+                for (float v : vector) {
+                    builder.value(v);
+                }
+                builder.endArray();
+            }
+            builder.endObject();
+            return BytesReference.toBytes(BytesReference.bytes(builder));
+        }
+    }
+
+    /**
+     * Produces a bounded, printable-ASCII diagnostic snippet from a Vespa HTTP error response body
+     * for operator server logs (never echoed directly to untrusted search clients).
+     */
+    public static String sanitizeErrorSnippet(@Nullable byte[] bodyBytes) {
+        if (bodyBytes == null || bodyBytes.length == 0) {
+            return "";
+        }
+        String decoded = new String(bodyBytes, 0, Math.min(bodyBytes.length, MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8);
+        int len = Math.min(decoded.length(), MAX_ERROR_SNIPPET_CHARS);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = decoded.charAt(i);
+            sb.append((c < 0x20 || c > 0x7E) ? ' ' : c);
+        }
+        return sb.toString().trim();
+    }
+
+    private record CoverageState(int coveragePct, boolean full, boolean resultsPartial, List<String> degradedReasons) {
+        boolean isPartial() {
+            return coveragePct < 100 || full == false || resultsPartial || degradedReasons.isEmpty() == false;
+        }
+    }
+
+    /**
+     * Streams a Vespa Search API JSON response directly into primitive {@link KnnHitList} arrays,
+     * extracting {@code root.coverage}, {@code root.errors}, and {@code root.children[]}.
+     */
+    public static KnnHitList parseSearchResponse(
+        byte[] responseBytes,
+        String idField,
+        int maxHits,
+        boolean idFromDocumentId,
+        ScoreNormalization scoreMode,
+        boolean allowPartialCoverage
+    ) throws VespaProtocolException {
+        if (responseBytes == null || responseBytes.length == 0) {
+            throw new VespaProtocolException("Empty JSON response body from Vespa");
+        }
+        if (responseBytes.length > MAX_RESPONSE_BYTES) {
+            throw new VespaProtocolException("Vespa response exceeds maximum size [" + MAX_RESPONSE_BYTES + "] bytes");
+        }
+        if (maxHits < 1) {
+            throw new IllegalArgumentException("maxHits must be >= 1, got [" + maxHits + "]");
+        }
+
+        int initialCap = Math.min(maxHits, 256);
+        long[] ids = new long[initialCap];
+        float[] scores = new float[initialCap];
+        int hitCount = 0;
+
+        CoverageState coverage = new CoverageState(100, true, false, List.of());
+        List<String> errorSummaries = new ArrayList<>(2);
+        boolean sawRoot = false;
+
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, responseBytes)
+        ) {
+            XContentParser.Token token = parser.nextToken();
+            if (token != XContentParser.Token.START_OBJECT) {
+                throw new VespaProtocolException("Expected JSON object from Vespa, got [" + token + "]");
+            }
+            String topField = null;
+            while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                if (token == XContentParser.Token.FIELD_NAME) {
+                    topField = parser.currentName();
+                } else if ("root".equals(topField) && token == XContentParser.Token.START_OBJECT) {
+                    sawRoot = true;
+                    String rootField = null;
+                    while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                        if (token == XContentParser.Token.FIELD_NAME) {
+                            rootField = parser.currentName();
+                        } else if ("coverage".equals(rootField) && token == XContentParser.Token.START_OBJECT) {
+                            coverage = parseCoverage(parser);
+                        } else if ("errors".equals(rootField) && token == XContentParser.Token.START_ARRAY) {
+                            parseErrors(parser, errorSummaries);
+                        } else if ("children".equals(rootField) && token == XContentParser.Token.START_ARRAY) {
+                            while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+                                if (token != XContentParser.Token.START_OBJECT) {
+                                    parser.skipChildren();
+                                    continue;
+                                }
+                                if (hitCount >= maxHits) {
+                                    parser.skipChildren();
+                                    continue;
+                                }
+                                ParsedHit hit = parseChildHit(parser, idField, idFromDocumentId, scoreMode);
+                                if (hit != null) {
+                                    if (hitCount == ids.length) {
+                                        int newCap = Math.min(maxHits, Math.max(ids.length * 2, hitCount + 1));
+                                        ids = Arrays.copyOf(ids, newCap);
+                                        scores = Arrays.copyOf(scores, newCap);
+                                    }
+                                    ids[hitCount] = hit.id;
+                                    scores[hitCount] = hit.score;
+                                    hitCount++;
+                                }
+                            }
+                        } else {
+                            parser.skipChildren();
+                        }
+                    }
+                } else {
+                    parser.skipChildren();
+                }
+            }
+        } catch (VespaProtocolException ex) {
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            throw new VespaProtocolException("Failed to parse Vespa JSON response: " + ex.getMessage(), ex);
+        }
+
+        if (sawRoot == false) {
+            throw new VespaProtocolException("Malformed Vespa JSON response: missing [root] object");
+        }
+
+        boolean degradedCoverage = coverage.isPartial();
+        boolean hasErrors = errorSummaries.isEmpty() == false;
+
+        if (hasErrors && (hitCount == 0 || allowPartialCoverage == false)) {
+            throw new VespaProtocolException("Vespa search returned errors: " + String.join("; ", errorSummaries));
+        }
+
+        String partialMessage = null;
+        if (degradedCoverage || hasErrors) {
+            StringBuilder reason = new StringBuilder("Vespa partial coverage (");
+            reason.append(coverage.coveragePct()).append('%');
+            if (coverage.full() == false) {
+                reason.append(", full=false");
+            }
+            if (coverage.resultsPartial()) {
+                reason.append(", partial-results");
+            }
+            if (coverage.degradedReasons().isEmpty() == false) {
+                reason.append(", degraded: ").append(String.join(",", coverage.degradedReasons()));
+            }
+            if (hasErrors) {
+                reason.append(", errors: ").append(errorSummaries.size());
+            }
+            reason.append(')');
+            if (allowPartialCoverage == false) {
+                throw new VespaProtocolException(reason.toString());
+            }
+            partialMessage = reason.toString();
+        }
+
+        if (hitCount == 0) {
+            return partialMessage != null ? KnnHitList.EMPTY.withPartialFailureMessage(partialMessage) : KnnHitList.EMPTY;
+        }
+        return new KnnHitList(ids, scores, hitCount, partialMessage);
+    }
+
+    private static CoverageState parseCoverage(XContentParser parser) throws IOException {
+        int coveragePct = 100;
+        boolean full = true;
+        long results = -1L;
+        long resultsFull = -1L;
+        List<String> degradedReasons = new ArrayList<>(2);
+        XContentParser.Token token;
+        String field = null;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                field = parser.currentName();
+            } else if ("coverage".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                coveragePct = Math.max(0, Math.min(100, parser.intValue()));
+            } else if ("full".equals(field) && token == XContentParser.Token.VALUE_BOOLEAN) {
+                full = parser.booleanValue();
+            } else if ("results".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                results = parser.longValue();
+            } else if ("resultsFull".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                resultsFull = parser.longValue();
+            } else if ("degraded".equals(field) && token == XContentParser.Token.START_OBJECT) {
+                String degField = null;
+                while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                    if (token == XContentParser.Token.FIELD_NAME) {
+                        degField = parser.currentName();
+                    } else if (token == XContentParser.Token.VALUE_BOOLEAN) {
+                        if (parser.booleanValue() && degField != null) {
+                            degradedReasons.add(degField);
+                        }
+                    } else {
+                        parser.skipChildren();
+                    }
+                }
+            } else {
+                parser.skipChildren();
+            }
+        }
+        boolean resultsPartial = results > 0L && resultsFull >= 0L && resultsFull < results;
+        return new CoverageState(coveragePct, full, resultsPartial, degradedReasons);
+    }
+
+    private static void parseErrors(XContentParser parser, List<String> errorSummaries) throws IOException {
+        XContentParser.Token token;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+            if (token != XContentParser.Token.START_OBJECT) {
+                parser.skipChildren();
+                continue;
+            }
+            String code = null;
+            String summary = null;
+            String message = null;
+            String field = null;
+            while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                if (token == XContentParser.Token.FIELD_NAME) {
+                    field = parser.currentName();
+                } else if (token.isValue() && token != XContentParser.Token.VALUE_NULL) {
+                    if ("code".equals(field)) {
+                        code = parser.text();
+                    } else if ("summary".equals(field)) {
+                        summary = parser.text();
+                    } else if ("message".equals(field)) {
+                        message = parser.text();
+                    }
+                } else {
+                    parser.skipChildren();
+                }
+            }
+            if (errorSummaries.size() < 4) {
+                StringBuilder entry = new StringBuilder();
+                if (code != null) {
+                    entry.append("code=").append(code);
+                }
+                if (summary != null && summary.isBlank() == false) {
+                    if (entry.length() > 0) {
+                        entry.append(' ');
+                    }
+                    entry.append(summary);
+                } else if (message != null && message.isBlank() == false) {
+                    if (entry.length() > 0) {
+                        entry.append(' ');
+                    }
+                    entry.append(message);
+                }
+                if (entry.length() > 0) {
+                    errorSummaries.add(entry.toString());
+                } else {
+                    errorSummaries.add("unknown Vespa error");
+                }
+            }
+        }
+    }
+
+    private record ParsedHit(long id, float score) {}
+
+    @Nullable
+    private static ParsedHit parseChildHit(
+        XContentParser parser,
+        String idField,
+        boolean idFromDocumentId,
+        ScoreNormalization scoreMode
+    ) throws IOException {
+        String topId = null;
+        String fieldsDocumentId = null;
+        double relevance = 0.0d;
+        boolean hasFieldId = false;
+        long fieldId = -1L;
+
+        XContentParser.Token token;
+        String field = null;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                field = parser.currentName();
+            } else if ("id".equals(field) && token == XContentParser.Token.VALUE_STRING) {
+                topId = parser.text();
+            } else if ("relevance".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                relevance = parser.doubleValue();
+            } else if ("fields".equals(field) && token == XContentParser.Token.START_OBJECT) {
+                String innerField = null;
+                while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                    if (token == XContentParser.Token.FIELD_NAME) {
+                        innerField = parser.currentName();
+                    } else if (idFromDocumentId && "documentid".equals(innerField) && token == XContentParser.Token.VALUE_STRING) {
+                        fieldsDocumentId = parser.text();
+                    } else if (idFromDocumentId == false && idField.equals(innerField)) {
+                        if (token == XContentParser.Token.VALUE_NUMBER) {
+                            long parsed = parser.longValue();
+                            if (parsed < 0L) {
+                                throw new VespaProtocolException(
+                                    "Vespa field [" + idField + "] must be non-negative long, got [" + parsed + "]"
+                                );
+                            }
+                            fieldId = parsed;
+                            hasFieldId = true;
+                        } else if (token == XContentParser.Token.VALUE_STRING) {
+                            fieldId = parseNonNegativeLong(parser.text(), "field [" + idField + "]");
+                            hasFieldId = true;
+                        } else {
+                            parser.skipChildren();
+                        }
+                    } else {
+                        parser.skipChildren();
+                    }
+                }
+            } else {
+                parser.skipChildren();
+            }
+        }
+
+        final long extId;
+        if (idFromDocumentId) {
+            // Prefer explicit fields.documentid (populated by "select documentid") when present;
+            // fall back to top-level hit.id if it is a Vespa document URI ("id:...::...").
+            String candidateUri = (fieldsDocumentId != null && fieldsDocumentId.isEmpty() == false)
+                ? fieldsDocumentId
+                : topId;
+            if (candidateUri == null || candidateUri.indexOf("::") < 0) {
+                // Non-document child (e.g. group/metadata node or internal GID without documentid)
+                return null;
+            }
+            extId = extractNumericIdFromDocumentId(candidateUri);
+        } else {
+            if (hasFieldId == false) {
+                return null;
+            }
+            extId = fieldId;
+        }
+        return new ParsedHit(extId, scoreMode.normalize(relevance));
+    }
+
+    /**
+     * Extracts the trailing non-negative numeric document ID after the last {@code "::"} in a Vespa
+     * document URI (for example, {@code id:catalog:product::12345} -&gt; {@code 12345L}).
+     */
+    public static long extractNumericIdFromDocumentId(String documentId) throws VespaProtocolException {
+        if (documentId == null || documentId.isEmpty()) {
+            throw new VespaProtocolException("Empty Vespa document id");
+        }
+        int sep = documentId.lastIndexOf("::");
+        String suffix = sep >= 0 ? documentId.substring(sep + 2) : documentId;
+        return parseNonNegativeLong(suffix, "document id suffix");
+    }
+
+    private static long parseNonNegativeLong(String raw, String label) throws VespaProtocolException {
+        if (raw == null || raw.isEmpty()) {
+            throw new VespaProtocolException("Missing numeric value in Vespa " + label);
+        }
+        final long val;
+        try {
+            val = Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new VespaProtocolException("Invalid long value [" + raw + "] in Vespa " + label, ex);
+        }
+        if (val < 0L) {
+            throw new VespaProtocolException("Negative long value [" + val + "] in Vespa " + label);
+        }
+        return val;
+    }
+}

@@ -1,2 +1,0 @@
-ALL-UNNAMED:
-  - outbound_network # required for async TCP connections to external Redis server

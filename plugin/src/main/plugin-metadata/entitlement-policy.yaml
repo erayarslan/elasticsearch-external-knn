@@ -1,0 +1,2 @@
+ALL-UNNAMED:
+  - outbound_network # required for async TCP (Redis) and HTTP/2 (Vespa) connections

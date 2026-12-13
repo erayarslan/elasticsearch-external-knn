@@ -1,0 +1,426 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.vespa;
+
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
+import org.elasticsearch.test.ESTestCase;
+
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+
+@ThreadLeakFilters(defaultFilters = true, filters = ForkJoinCommonPoolThreadFilter.class)
+public class AsyncVespaClientTests extends ESTestCase {
+
+    private ExecutorService executor;
+    private ScheduledExecutorService scheduler;
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        executor = Executors.newFixedThreadPool(4);
+        scheduler = Executors.newSingleThreadScheduledExecutor();
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        scheduler.shutdownNow();
+        executor.shutdownNow();
+        super.tearDown();
+    }
+
+    public void testGlobalSearchBearerAuthAndCredentialReload() throws Exception {
+        try (
+            MockVespaServer vespa = MockVespaServer.http(req -> {
+                String auth = req.header("Authorization");
+                if ("Bearer secret-v1".equals(auth)) {
+                    return MockVespaServer.MockResponse.okJson(
+                        MockVespaServer.searchResponseJson(new long[] { 10L, 20L }, new double[] { 0.9d, 0.7d }, "ext_id")
+                    );
+                }
+                if ("Bearer secret-v2".equals(auth)) {
+                    return MockVespaServer.MockResponse.okJson(
+                        MockVespaServer.searchResponseJson(new long[] { 30L }, new double[] { 0.99d }, "ext_id")
+                    );
+                }
+                return MockVespaServer.MockResponse.statusJson(401, "{\"error\":\"unauthorized\"}");
+            });
+            SecureString initialKey = new SecureString("secret-v1".toCharArray());
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(vespa.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                "semantic_hnsw",
+                "q_vec",
+                "id_only",
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                initialKey,
+                null
+            )
+        ) {
+            KnnHitList first = searchGlobalSync(client, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(first.size(), equalTo(2));
+            assertThat(first.ids()[0], equalTo(10L));
+            assertThat(vespa.lastRequest().body(), containsString("\"ranking.profile\":\"semantic_hnsw\""));
+            assertThat(vespa.lastRequest().body(), containsString("\"presentation.summary\":\"id_only\""));
+
+            // Hot-reload API key to v2 without recreating the client
+            try (SecureString rotatedKey = new SecureString("secret-v2".toCharArray())) {
+                client.reloadCredentials(rotatedKey, null);
+            }
+            KnnHitList second = searchGlobalSync(client, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(second.size(), equalTo(1));
+            assertThat(second.ids()[0], equalTo(30L));
+        }
+    }
+
+    public void testGlobalSearchFailoverOn503AndShardModeDeterministicTargeting() throws Exception {
+        try (
+            MockVespaServer node0 = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.statusJson(503, "{\"error\":\"overloaded\"}")
+            );
+            MockVespaServer node1 = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 111L }, new double[] { 0.85d }, "ext_id")
+                )
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(node0.baseUrl(), node1.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            // Coordinator global search starts at node0 (503) and automatically fails over to node1
+            KnnHitList global = searchGlobalSync(client, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(global.size(), equalTo(1));
+            assertThat(global.ids()[0], equalTo(111L));
+            assertThat(node0.requestCount(), equalTo(1));
+            assertThat(node1.requestCount(), equalTo(1));
+
+            node0.resetCounts();
+            node1.resetCounts();
+
+            // Shard mode targets endpoints[shardId % 2] strictly with zero cross-shard spillover!
+            KnnHitList shard1 = searchShardSync(client, 1, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(shard1.size(), equalTo(1));
+            assertThat(node0.requestCount(), equalTo(0));
+            assertThat(node1.requestCount(), equalTo(1));
+
+            ExecutionException shard0Err = expectThrows(
+                ExecutionException.class,
+                () -> searchShardSync(client, 0, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+            assertThat(shard0Err.getCause(), instanceOf(VespaProtocolException.class));
+            assertThat(node0.requestCount(), equalTo(1));
+            assertThat(node1.requestCount(), equalTo(1)); // zero spillover to shard 1's endpoint!
+        }
+    }
+
+    public void testHttpsWithInMemoryPemCaCertTruststore() throws Exception {
+        Path tmpDir = createTempDir();
+        MockVespaServer.TlsMaterial tls = MockVespaServer.generateSelfSignedTls(tmpDir);
+
+        try (
+            MockVespaServer httpsVespa = MockVespaServer.https(
+                tls.serverSslContext(),
+                req -> {
+                    assertThat(req.header("X-Api-Key"), equalTo("raw-token-99"));
+                    return MockVespaServer.MockResponse.okJson(
+                        MockVespaServer.searchResponseJson(new long[] { 777L }, new double[] { 0.91d }, "ext_id")
+                    );
+                }
+            );
+            SecureString apiKey = new SecureString("raw-token-99".toCharArray());
+            SecureString caCert = new SecureString(tls.caCertPem().toCharArray());
+            AsyncVespaClient trustedClient = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(httpsVespa.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.HEX,
+                VespaTargetHitsMode.TARGET_HITS,
+                "X-Api-Key",
+                "",
+                apiKey,
+                caCert
+            );
+            AsyncVespaClient untrustedClient = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(httpsVespa.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "X-Api-Key",
+                "",
+                null,
+                null
+            )
+        ) {
+            // Trusted client using in-memory PEM CA cert succeeds over HTTPS
+            KnnHitList hits = searchGlobalSync(
+                trustedClient,
+                "products",
+                "embedding",
+                new float[] { 1f, 0f },
+                5,
+                null,
+                VespaQueryOptions.EMPTY
+            );
+            assertThat(hits.size(), equalTo(1));
+            assertThat(hits.ids()[0], equalTo(777L));
+
+            // Untrusted client (no custom CA) fails TLS handshake
+            expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(untrustedClient, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+        }
+    }
+
+    public void testTimeoutAndConcurrencySaturationBackpressure() throws Exception {
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+
+        try (
+            MockVespaServer slowVespa = MockVespaServer.http(req -> {
+                slowStarted.countDown();
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5d }, "ext_id")
+                );
+            });
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(slowVespa.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueMillis(250),
+                TimeValue.timeValueSeconds(2),
+                1, // maxConcurrentRequests = 1
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            CompletableFuture<KnnHitList> first = new CompletableFuture<>();
+            client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, VespaQueryOptions.EMPTY, futureListener(first));
+            assertTrue("slow request should reach server", slowStarted.await(3, TimeUnit.SECONDS));
+
+            // Second concurrent request immediately rejected with VespaSaturatedException
+            CompletableFuture<KnnHitList> second = new CompletableFuture<>();
+            client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, VespaQueryOptions.EMPTY, futureListener(second));
+            ExecutionException satEx = expectThrows(ExecutionException.class, () -> second.get(2, TimeUnit.SECONDS));
+            assertThat(satEx.getCause(), instanceOf(AsyncVespaClient.VespaSaturatedException.class));
+
+            // First request times out cleanly as TimeoutException
+            ExecutionException timeoutEx = expectThrows(ExecutionException.class, () -> first.get(3, TimeUnit.SECONDS));
+            assertThat(timeoutEx.getCause(), instanceOf(TimeoutException.class));
+            releaseSlow.countDown();
+            assertThat(client.inFlightRequests(), equalTo(0));
+        }
+    }
+
+    /**
+     * Regression test for CRITICAL #1: verifies that a server sending HTTP 200 headers and then
+     * stalling mid-body hits the end-to-end deadline timer cleanly (no infinite read hang, zero
+     * leaked {@code inFlight} permits) and that concurrent requests exceeding executor thread count
+     * never self-deadlock the shared worker pool.
+     */
+    public void testMidBodyStallTimesOutAndDoesNotDeadlockSmallPool() throws Exception {
+        CountDownLatch releaseSocket = new CountDownLatch(1);
+        ExecutorService tinyPool = Executors.newFixedThreadPool(2);
+        try (ServerSocket rawServer = new ServerSocket()) {
+            rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int port = rawServer.getLocalPort();
+            Thread acceptThread = new Thread(() -> {
+                try (Socket sock = rawServer.accept()) {
+                    sock.getInputStream().read(new byte[1024]);
+                    OutputStream out = sock.getOutputStream();
+                    // Send HTTP 200 headers with Content-Length: 5000, send 10 bytes, then stall!
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{\"root\":{")
+                            .getBytes(StandardCharsets.US_ASCII)
+                    );
+                    out.flush();
+                    releaseSocket.await(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // closed by test
+                }
+            }, "vespa-midbody-stall-test");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+
+            try (
+                AsyncVespaClient client = new AsyncVespaClient(
+                    tinyPool,
+                    null,
+                    scheduler,
+                    List.of("http://127.0.0.1:" + port),
+                    VespaHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueMillis(250),
+                    TimeValue.timeValueSeconds(2),
+                    16,
+                    null,
+                    "q",
+                    null,
+                    true,
+                    ScoreNormalization.CLAMP_ZERO,
+                    VespaVectorEncoding.ARRAY,
+                    VespaTargetHitsMode.TARGET_HITS,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                assertThat("inFlight permit must not leak on mid-body timeout", client.inFlightRequests(), equalTo(0));
+            } finally {
+                releaseSocket.countDown();
+                acceptThread.join(2000);
+            }
+        } finally {
+            tinyPool.shutdownNow();
+        }
+    }
+
+    private static KnnHitList searchGlobalSync(
+        AsyncVespaClient client,
+        String schema,
+        String field,
+        float[] vec,
+        int k,
+        String filter,
+        VespaQueryOptions opts
+    ) throws Exception {
+        CompletableFuture<KnnHitList> future = new CompletableFuture<>();
+        client.searchGlobal(schema, field, vec, "ext_id", k, filter, opts, futureListener(future));
+        return future.get(5, TimeUnit.SECONDS);
+    }
+
+    private static KnnHitList searchShardSync(
+        AsyncVespaClient client,
+        int shardId,
+        String schema,
+        String field,
+        float[] vec,
+        int k,
+        String filter,
+        VespaQueryOptions opts
+    ) throws Exception {
+        CompletableFuture<KnnHitList> future = new CompletableFuture<>();
+        client.searchShard(shardId, schema, field, vec, "ext_id", k, filter, opts, futureListener(future));
+        return future.get(5, TimeUnit.SECONDS);
+    }
+
+    private static ActionListener<KnnHitList> futureListener(CompletableFuture<KnnHitList> future) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(KnnHitList hits) {
+                future.complete(hits);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                future.completeExceptionally(e);
+            }
+        };
+    }
+}

@@ -1,9 +1,9 @@
 x-es-common: &es-common
-  image: redis-knn-bench-es:${PLUGIN_VERSION:-9.2.1}
+  image: external-knn-bench-es:${PLUGIN_VERSION:-9.2.1}
   cpus: "${CPUS_PER_NODE:-2}"
   mem_limit: "${ES_MEM_LIMIT:-4g}"
   environment: &es-env
-    cluster.name: redis-knn-bench
+    cluster.name: external-knn-bench
     discovery.seed_hosts: es-node-1,es-node-2,es-node-3
     cluster.initial_master_nodes: es-node-1,es-node-2,es-node-3
     node.processors: "${CPUS_PER_NODE:-2}"
@@ -12,14 +12,16 @@ x-es-common: &es-common
     xpack.ml.enabled: "false"
     cluster.routing.allocation.disk.threshold_enabled: "false"
     ES_JAVA_OPTS: "-Xms${ES_HEAP_SIZE:-2g} -Xmx${ES_HEAP_SIZE:-2g}"
-    redis_knn.cluster.enabled: "false"
-    redis_knn.nodes: "redis-1:6379,redis-2:6379,redis-3:6379"
-    redis_knn.channels_per_node: "${REDIS_CHANNELS_PER_NODE:-4}"
-    redis_knn.max_in_flight_per_channel: "256"
-    redis_knn.max_connections: "16"
-    redis_knn.timeout: "5s"
-    redis_knn.fallback_on_error: "false"
-    redis_knn.cluster.allow_partial_results: "false"
+    external_knn.default_provider: "redis"
+    external_knn.fallback_on_error: "false"
+    external_knn.providers.redis.type: "redis"
+    external_knn.providers.redis.cluster.enabled: "false"
+    external_knn.providers.redis.nodes: "redis-1:6379,redis-2:6379,redis-3:6379"
+    external_knn.providers.redis.channels_per_node: "${REDIS_CHANNELS_PER_NODE:-4}"
+    external_knn.providers.redis.max_in_flight_per_channel: "256"
+    external_knn.providers.redis.max_connections: "16"
+    external_knn.providers.redis.timeout: "5s"
+    external_knn.providers.redis.cluster.allow_partial_results: "false"
   healthcheck:
     test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null || exit 1"]
     interval: 2s
@@ -105,7 +107,7 @@ services:
       - --maxmemory-policy
       - noeviction
 
-  # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, redis-knn Pre-Installed) ---
+  # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, external-knn Pre-Installed) ---
   # Only es-node-1 declares build: so the custom ES+plugin image is built once and shared.
   es-node-1:
     <<: *es-common
@@ -114,7 +116,7 @@ services:
       dockerfile: benchmark/Dockerfile.elasticsearch
       args:
         ES_IMAGE: ${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:9.2.1}
-        PLUGIN_ZIP: build/distributions/redis-knn-${PLUGIN_VERSION:-9.2.1}.zip
+        PLUGIN_ZIP: build/distributions/external-knn-${PLUGIN_VERSION:-9.2.1}.zip
     ports:
       - "127.0.0.1:${ES1_PORT:-19201}:9200"
     environment:

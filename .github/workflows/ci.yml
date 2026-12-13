@@ -41,5 +41,5 @@ jobs:
         if: matrix.java == '21'
         uses: actions/upload-artifact@v4
         with:
-          name: redis-knn-plugin-zip
-          path: build/distributions/redis-knn-*.zip
+          name: external-knn-plugin-zip
+          path: build/distributions/external-knn-*.zip
