@@ -1,6 +1,6 @@
 # Milvus Driver Guide (`type: "milvus"`)
 
-> Back to [README](../README.md) · Other drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Vespa](VESPA.md) · [Benchmarks](../benchmark/README.md)
+> Back to [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Configuration](CONFIGURATION.md) · [Query Reference](QUERY_REFERENCE.md) · Drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Vespa](VESPA.md) · [Benchmarks](../benchmark/README.md)
 
 Zero-dependency non-blocking HTTP/2 multiplexed driver built on JDK 21's `java.net.http.HttpClient` + streaming Elasticsearch `XContentParser` targeting Milvus 2.4+/2.5+ v2 REST (`POST /v2/vectordb/entities/search`). Supports both native distributed Milvus / Zilliz Cloud clusters (`scatter_gather: false`) and direct 2-hop standalone shard scatter-gather (`scatter_gather: true`), Bearer token / TLS PEM keystore auth, zero-scalar-fetch `Int64` primary keys (`id_from_primary_key`), `{shard_id}` partition templates, `consistency_level` control, and exact Elasticsearch score conversion.
 
@@ -72,6 +72,8 @@ In `execution_mode: "shard"`, each ES shard `s` executes **1 targeted Milvus RPC
 2. **Per-shard Milvus collections:** `"index": "products_shard_{shard_id}"`
 3. **Per-shard Milvus partitions or scalar shard filter:** `"milvus": { "partition_names": ["shard_{shard_id}"] }` or `"filter": "es_shard_id == {shard_id} and category == \"audio\""`
 
+> **Local Top-`k` Semantics:** In `shard` mode, each of the `N` ES shards retrieves up to **`k` local hits** from its aligned Milvus shard/collection/partition/slice (up to `N × k` total candidates across the index, matching Elasticsearch's query-DSL `knn` inside `bool.should`), whereas `coordinator` mode gathers a single **global top-`k`** (`<= k` total hits across the index, matching top-level Elasticsearch `knn`). See [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard).
+
 ---
 
 ## 3. Complete Milvus Settings Reference (`external_knn.providers.<name>.*`)
@@ -92,7 +94,7 @@ In `execution_mode: "shard"`, each ES shard `s` executes **1 targeted Milvus RPC
 | `api_key` | *(keystore)* | Reloadable | Milvus auth token (`user:password` or Zilliz Cloud API key). |
 | `tls.ca_cert` | *(keystore)* | Reloadable | Optional PEM-encoded X.509 CA certificate(s) loaded into an in-memory `SSLContext`. |
 
-Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [README](../README.md#core--multi-provider-configuration).
+Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [Configuration & Operations](CONFIGURATION.md#common-provider-settings).
 
 ---
 

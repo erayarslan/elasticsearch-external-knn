@@ -1,6 +1,6 @@
 # Vespa Driver Guide (`type: "vespa"`)
 
-> Back to [README](../README.md) · Other drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Benchmarks](../benchmark/README.md)
+> Back to [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Configuration](CONFIGURATION.md) · [Query Reference](QUERY_REFERENCE.md) · Drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Benchmarks](../benchmark/README.md)
 
 Zero-dependency non-blocking HTTP/2 multiplexed driver built on JDK 21's `java.net.http.HttpClient` + streaming Elasticsearch `XContentParser` targeting self-hosted Vespa Search API (`POST /search/`). Supports HTTP/TLS (including in-memory PEM CA bundles in the ES keystore), Bearer / API-key authentication, JSON array or big-endian IEEE-754 hex query tensors, `id_from_match_features` (Phase-1 zero-fill) / `id_from_document_id`, and `root.coverage` partial degradation reporting.
 
@@ -57,7 +57,9 @@ external_knn.providers.vespa_local.timeout: 80ms
 In `execution_mode: "shard"`, each ES shard `s` executes 1 targeted Vespa RPC (`endpoints[s % N]`, zero cross-shard failover spillover) supporting all three layouts:
 1. **Shard-aligned Vespa clusters/containers:** `endpoints: ["https://vespa-s0:8443", "https://vespa-s1:8443", "https://vespa-s2:8443"]`
 2. **Per-shard Vespa schemas:** `"index": "products_shard_{shard_id}"`
-3. **Shared Vespa cluster with shard attribute pre-filter:** `"filter": "es_shard_id = {shard_id} and in_stock = true"` (each ES shard retrieves a full local `k` candidates instead of sharing a single global `k`)
+3. **Shared Vespa cluster with shard attribute pre-filter:** `"filter": "es_shard_id = {shard_id} and in_stock = true"`
+
+> **Local Top-`k` Semantics:** Across all three `shard`-mode layouts, each of the `N` ES shards issues a Vespa RPC with `hits = k` and retrieves up to **`k` local hits** (up to `N × k` total candidates across the index, matching Elasticsearch's query-DSL `knn` inside `bool.should`), whereas `coordinator` mode issues a single global Vespa RPC returning **`<= k` total hits** across the index (matching top-level Elasticsearch `knn`). *(Note: `vespa.target_hits_mode` controls Vespa's internal per-content-node `targetHits` vs. cluster-wide `totalTargetHits` HNSW candidate budget within each RPC, not the ES coordinator-vs-shard top-`k` split.)* See [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard).
 
 ---
 
@@ -80,7 +82,7 @@ In `execution_mode: "shard"`, each ES shard `s` executes 1 targeted Vespa RPC (`
 | `api_key` | *(keystore)* | Reloadable | Bearer token or API key. |
 | `tls.ca_cert` | *(keystore)* | Reloadable | Optional PEM-encoded X.509 CA certificate(s) loaded into an in-memory `SSLContext`. |
 
-Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [README](../README.md#core--multi-provider-configuration).
+Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [Configuration & Operations](CONFIGURATION.md#common-provider-settings).
 
 ---
 

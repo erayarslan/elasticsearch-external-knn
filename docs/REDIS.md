@@ -1,6 +1,6 @@
 # Redis / RediSearch Driver Guide (`type: "redis"`)
 
-> Back to [README](../README.md) · Other drivers: [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Vespa](VESPA.md) · [Benchmarks](../benchmark/README.md)
+> Back to [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Configuration](CONFIGURATION.md) · [Query Reference](QUERY_REFERENCE.md) · Drivers: [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Vespa](VESPA.md) · [Benchmarks](../benchmark/README.md)
 
 Zero-dependency non-blocking NIO `Selector` multiplexed/auto-pipelined RESP2 TCP driver supporting sharded standalone Redis, Redis Sentinel auto-discovery (`SENTINEL MASTERS` + healthy replicas), open-source Redis Cluster (`CLUSTER SLOTS` + Redis 8+ cluster search coordinator auto-detection), and standalone Redis.
 
@@ -94,6 +94,8 @@ In `execution_mode: "shard"`, align each document into Redis shard/index `s = Sh
 2. **Per-shard RediSearch indexes:** `"index": "idx:products:shard_{shard_id}"`
 3. **Shared RediSearch index with shard pre-filter:** `"filter": "@es_shard_id:[{shard_id} {shard_id}] @category:{audio}"` (for a `NUMERIC` `es_shard_id` field, or `"@es_shard:{{shard_id}}"` for a `TAG` field)
 
+> **Local Top-`k` Semantics:** In `shard` mode, each of the `N` ES shards retrieves up to **`k` local hits** from its aligned Redis shard/index/slice (up to `N × k` total candidates across the index, matching Elasticsearch's query-DSL `knn` inside `bool.should`), whereas `coordinator` mode gathers a single **global top-`k`** (`<= k` total hits across the index, matching top-level Elasticsearch `knn`). See [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard).
+
 ---
 
 ## 3. Complete Redis Settings Reference (`external_knn.providers.<name>.*`)
@@ -115,7 +117,7 @@ In `execution_mode: "shard"`, align each document into Redis shard/index `s = Sh
 | `sentinel.nodes` | `[]` | Dynamic | Sentinel `host:port` endpoints (falls back to `nodes` or `host:port` if empty). |
 | `sentinel.username` / `sentinel.password` | *(keystore)* | Reloadable | Separate Sentinel ACL credentials. |
 
-Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [README](../README.md#core--multi-provider-configuration).
+Common provider settings (`type`, `timeout`, `execution_mode`, `fallback_on_error`) are documented in [Configuration & Operations](CONFIGURATION.md#common-provider-settings).
 
 ---
 
