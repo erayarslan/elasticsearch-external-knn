@@ -321,8 +321,11 @@ public final class ExternalSliceQuery extends Query {
     private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
 
     private static float sanitizeBoost(float queryBoost, float weightBoost) {
-        if (Float.isFinite(weightBoost) == false || weightBoost <= 0.0f || queryBoost <= 0.0f) {
+        if (Float.isNaN(queryBoost) || Float.isNaN(weightBoost) || weightBoost <= 0.0f || queryBoost <= 0.0f) {
             return 0.0f;
+        }
+        if (Float.isInfinite(weightBoost) || Float.isInfinite(queryBoost)) {
+            return Float.MAX_VALUE;
         }
         float prod = queryBoost * weightBoost;
         if (Float.isFinite(prod)) {

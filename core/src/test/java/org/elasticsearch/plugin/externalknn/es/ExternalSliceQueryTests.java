@@ -470,6 +470,15 @@ public class ExternalSliceQueryTests extends ESTestCase {
                 assertThat(td.totalHits.value(), equalTo(1L));
                 assertTrue(Float.isFinite(td.scoreDocs[0].score));
                 assertThat(td.scoreDocs[0].score, equalTo(Float.MAX_VALUE));
+
+                // Verify upstream +Infinity weightBoost clamps effectiveBoost to Float.MAX_VALUE instead of zeroing scores
+                ExternalSliceQuery normalQuery = new ExternalSliceQuery("ext_id", new long[] { 5L }, new float[] { 0.5f }, 0, 1, 1.0f);
+                Weight infWeight = normalQuery.createWeight(searcher, ScoreMode.COMPLETE, Float.POSITIVE_INFINITY);
+                Scorer infScorer = infWeight.scorer(reader.leaves().get(0));
+                assertNotNull(infScorer);
+                assertTrue(infScorer.iterator().nextDoc() != DocIdSetIterator.NO_MORE_DOCS);
+                assertTrue(Float.isFinite(infScorer.score()));
+                assertThat(infScorer.score(), equalTo(0.5f * Float.MAX_VALUE));
             }
         }
     }

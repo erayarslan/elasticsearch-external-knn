@@ -236,7 +236,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                             "[external_knn.vespa] [explore_additional_hits] must be an integer, got [" + token + "]"
                         );
                     }
-                    exploreAdditionalHits = parser.intValue();
+                    exploreAdditionalHits = parser.intValue(false);
                 } else if (APPROXIMATE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     approximate = requireBoolean(parser, token, currentFieldName);
                 } else if (SUMMARY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -332,7 +332,8 @@ public final class VespaQueryOptions implements DriverQueryOptions {
     }
 
     /**
-     * Validates strict Vespa identifier characters ({@code [a-zA-Z0-9_.-]}) to prevent YQL injection.
+     * Validates strict Vespa identifier segments ({@code [a-zA-Z_][a-zA-Z0-9_-]*} separated by single {@code .})
+     * to prevent YQL injection and malformed dotted identifiers.
      */
     public static void validateVespaIdentifier(String fieldName, String value) {
         if (value == null || value.isBlank()) {
@@ -343,19 +344,38 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                 "[" + fieldName + "] exceeds max length [" + QueryValidation.MAX_IDENTIFIER_LENGTH + "]"
             );
         }
+        boolean atSegmentStart = true;
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            boolean allowed = (c >= 'a' && c <= 'z')
-                || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9')
-                || c == '_'
-                || c == '-'
-                || c == '.';
-            if (allowed == false) {
-                throw new IllegalArgumentException(
-                    "[" + fieldName + "] contains invalid Vespa identifier character [" + c + "]"
-                );
+            if (c == '.') {
+                if (atSegmentStart) {
+                    throw new IllegalArgumentException("[" + fieldName + "] contains invalid leading or consecutive '.'");
+                }
+                atSegmentStart = true;
+                continue;
             }
+            if (atSegmentStart) {
+                if (isAsciiIdentStart(c) == false) {
+                    throw new IllegalArgumentException(
+                        "[" + fieldName + "] segment must start with [a-zA-Z_], got [" + c + "]"
+                    );
+                }
+                atSegmentStart = false;
+            } else {
+                boolean allowed = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_'
+                    || c == '-';
+                if (allowed == false) {
+                    throw new IllegalArgumentException(
+                        "[" + fieldName + "] contains invalid Vespa identifier character [" + c + "]"
+                    );
+                }
+            }
+        }
+        if (atSegmentStart) {
+            throw new IllegalArgumentException("[" + fieldName + "] must not end with '.'");
         }
     }
 
@@ -415,6 +435,18 @@ public final class VespaQueryOptions implements DriverQueryOptions {
             if (c == '|') {
                 throw new IllegalArgumentException("[external_knn] Vespa [filter] must not contain YQL grouping/pipe operator '|'");
             }
+            if (c == '#') {
+                throw new IllegalArgumentException("[external_knn] Vespa [filter] must not contain YQL comment '#'");
+            }
+            if (c == '/' && i + 1 < len) {
+                char next = filter.charAt(i + 1);
+                if (next == '*' || next == '/') {
+                    throw new IllegalArgumentException("[external_knn] Vespa [filter] must not contain YQL comment syntax");
+                }
+            }
+            if (c == '*' && i + 1 < len && filter.charAt(i + 1) == '/') {
+                throw new IllegalArgumentException("[external_knn] Vespa [filter] must not contain YQL comment syntax");
+            }
             if (c == '"') {
                 inDoubleQuotes = true;
             } else if (c == '\'') {
@@ -457,7 +489,10 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                     end++;
                 }
                 String word = filter.substring(i, end).toLowerCase(Locale.ROOT);
-                if ("nearestneighbor".equals(word) || "userinput".equals(word)) {
+                if ("nearestneighbor".equals(word)
+                    || "userinput".equals(word)
+                    || "userquery".equals(word)
+                    || "select".equals(word)) {
                     throw new IllegalArgumentException(
                         "[external_knn] Vespa [filter] must not embed disallowed operator [" + filter.substring(i, end) + "]"
                     );

@@ -20,7 +20,7 @@ bin/elasticsearch-keystore add-file external_knn.providers.milvus_prod.tls.ca_ce
 
 - By default, `api_key` is sent as `Authorization: Bearer <key>` (`auth_header: "Authorization"`, `auth_scheme: "Bearer"`).
 - For custom auth headers, override `auth_header` and `auth_scheme`.
-- JDK restricted HTTP headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`) are rejected at validation time.
+- Restricted HTTP/1.1 & RFC 9113 HTTP/2 headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`, `Keep-Alive`, `Proxy-Connection`, `TE`) are rejected at validation time.
 - Configuring `api_key` with any plaintext `http://` endpoint emits an operator `WARN` log; prefer `https://` in production.
 
 ---
@@ -78,10 +78,10 @@ In `execution_mode: "shard"`, each ES shard `s` executes **1 targeted Milvus RPC
 
 | Setting | Default | Scope | Description |
 |---|---|---|---|
-| `endpoints` | `["http://127.0.0.1:19530"]` | Dynamic | Milvus v2 REST HTTP/HTTPS base URLs (normalized & deduplicated). Round-robin + failover when `scatter_gather: false`; parallel fanout when `scatter_gather: true`; `endpoints[shard_id % N]` in `shard` mode. |
+| `endpoints` | `["http://127.0.0.1:19530"]` | Dynamic | Milvus v2 REST HTTP/HTTPS base URLs (`1..256`, normalized & deduplicated). Round-robin + failover when `scatter_gather: false`; parallel fanout when `scatter_gather: true`; `endpoints[shard_id % N]` in `shard` mode. |
 | `http_version` | `http2` | Dynamic | HTTP protocol version: `http2` (ALPN-multiplexed over `https://`; automatically uses keep-alive HTTP/1.1 on plaintext `http://` POSTs to avoid JDK `Upgrade: h2c` fallback overhead) or `http1_1`. |
 | `connect_timeout` | `2s` | Dynamic | TCP/TLS connect timeout (`100ms..60s`). |
-| `max_concurrent_requests` | `256` | Dynamic | Bounded in-flight concurrency backpressure limit (`1..4096`). |
+| `max_concurrent_requests` | `256` | Dynamic | Bounded in-flight concurrency backpressure limit (`1..4096`; must be `>= endpoints.size()` when `scatter_gather: true`). |
 | `scatter_gather` | `false` | Dynamic | `false` for native distributed Milvus / Zilliz Cloud routing (1 RPC round-robin + failover); `true` for plugin-side async scatter-gather across independent standalone Milvus shards. |
 | `allow_partial_results` | `true` | Dynamic | When `scatter_gather: true`, gather partial shard results with degradation headers when a subset of shards fail (`true`) or fail the clause (`false`). |
 | `db_name` | `""` *(Milvus default)* | Dynamic | Optional default Milvus database name (`dbName` in REST v2 requests). |
@@ -261,9 +261,9 @@ GET /catalog/_search
 | `milvus.range_filter` | `float` | `null` | Range search inner `range_filter` boundary (in Milvus's raw distance/score space). |
 | `milvus.partition_names` | `string[]` | `null` | Target Milvus `partitionNames` (up to `64`). Supports `{shard_id}` template substitution in `shard` mode. |
 | `milvus.consistency_level` | `string` | *(provider default)* | Per-query consistency override: `Eventually`, `Bounded`, `Session`, or `Strong`. |
-| `milvus.id_from_primary_key` | `boolean` | *(provider default `true`)* | `true`: extract ES `ext_id` from integer `Int64` primary key `id` (no `outputFields`); `false`: request `outputFields: [id_field]` and read `hit.<id_field>`. |
+| `milvus.id_from_primary_key` | `boolean` | *(provider default `true`)* | `true`: extract ES `ext_id` strictly from non-negative `Int64` primary key `id` (no `outputFields`; non-integer/UUID or negative IDs fail loudly with `MilvusProtocolException`); `false`: request `outputFields: [id_field]` and read `hit.<id_field>`. |
 
-Milvus `filter` validation enforces balanced quotes/parentheses/brackets, max nesting depth `16`, max length `4096`, and rejects control characters and `;` statement terminators (HTTP 400).
+Milvus `filter` validation enforces strictly nested balanced quotes/parentheses/brackets (rejecting crossed delimiters like `([)]`), max nesting depth `16`, max length `4096`, and rejects control characters and `;` statement terminators (HTTP 400). Collection, field, database, and partition identifiers match `[a-zA-Z_][a-zA-Z0-9_]*` (`<= 255` chars; up to `64` partition names).
 
 ---
 

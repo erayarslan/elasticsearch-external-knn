@@ -1,6 +1,8 @@
 build/
 .gradle/
 benchmark/results/*.json
+benchmark/certs/
+benchmark/__pycache__/
 .idea/
 *.iml
 .DS_Store

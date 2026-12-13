@@ -297,8 +297,12 @@ public class RedisSentinelTests extends ESTestCase {
             }
 
             MockRedisServer sentinel = new MockRedisServer(args -> {
+                String sub = new String(args.get(1), StandardCharsets.US_ASCII);
                 String masterName = new String(args.get(2), StandardCharsets.UTF_8);
                 RedisEndpoint ep = shardMasters.get(masterName);
+                if ("MASTER".equals(sub)) {
+                    return MockRedisServer.encodeSentinelMasterReply(new MockRedisServer.SentinelMasterEntry(masterName, ep, "master"));
+                }
                 return MockRedisServer.encodeSentinelMasterAddrReply(ep);
             });
             servers.add(sentinel);

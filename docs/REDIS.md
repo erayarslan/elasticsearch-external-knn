@@ -101,10 +101,10 @@ In `execution_mode: "shard"`, align each document into Redis shard/index `s = Sh
 | Setting | Default | Scope | Description |
 |---|---|---|---|
 | `host` / `port` | `127.0.0.1` / `6379` | Dynamic | Single Redis endpoint when `nodes` is empty. |
-| `nodes` | `[]` | Dynamic | List of `host:port` (or `[ipv6]:port`) endpoints for static scatter-gather, Cluster seeds, or shard-aligned routing (`nodes[shard_id % N]`). |
+| `nodes` | `[]` | Dynamic | List of `host:port` (or `[ipv6]:port`) endpoints (`<= 256`) for static scatter-gather, Cluster seeds, or shard-aligned routing (`nodes[shard_id % N]`). |
 | `username` / `password` | *(keystore)* | Reloadable | Redis ACL credentials. |
-| `max_connections` | `16` | Node | Max pooled connections per endpoint (`1..1024`). |
-| `channels_per_node` | `2` | Node | Striped multiplexed/auto-pipelined TCP channels per endpoint (`1..32`). |
+| `max_connections` | `16` | Node | Upper bound on multiplexed TCP channels per endpoint (`1..1024`). Effective striped channel count per node is `min(channels_per_node, max_connections)`. |
+| `channels_per_node` | `2` | Node | Desired striped multiplexed/auto-pipelined TCP channels per endpoint (`1..32`, clamped to `min(channels_per_node, max_connections)`). |
 | `max_in_flight_per_channel` | `128` | Node | Max pipelined commands queued per channel before backpressure rejection (`1..4096`). |
 | `cluster.enabled` | `false` | Dynamic | Enable `CLUSTER SLOTS` discovery + Redis 8+ coordinator detection. Mutually exclusive with `sentinel.enabled`. |
 | `cluster.topology_refresh_interval` | `30s` | Dynamic | Topology cache TTL for Cluster and Sentinel modes (`100ms..24h`). |
@@ -251,11 +251,11 @@ GET /catalog/_search
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `redis.ef_runtime` | `int` | *(index default)* | Per-query HNSW `EF_RUNTIME` search width (`1..100000`). |
-| `redis.hybrid_policy` | `string` | *(auto)* | RediSearch filtered-KNN execution strategy: `adhoc_bf` or `batches`. |
+| `redis.ef_runtime` | `int` | *(index default)* | Per-query HNSW `EF_RUNTIME` search width (`1..100000`, strict integer). |
+| `redis.hybrid_policy` | `string` | *(auto)* | Optional RediSearch filtered-KNN override: `adhoc_bf` or `batches`. Omit to let RediSearch automatically select brute-force vs. batched HNSW based on filter selectivity. |
 | `redis.key_id_prefix` | `string` | `null` | Strips prefix from Redis document keys to parse `ext_id` directly (`RETURN 1 __vec_dist`). |
 
-RediSearch `filter` validation enforces balanced quotes/parentheses/braces/brackets, max depth `16`, and rejects control characters, `$vec`, and `=>` breakout attempts (HTTP 400).
+RediSearch `filter` validation (max length `4096`, max nesting depth `16`) enforces balanced double-quoted phrases (`"..."`), parentheses, braces, and brackets—supporting apostrophes and DIALECT 2 `w'...'` tag wildcards while forbidding unescaped grouping breakouts (`(`/`)`/`]`/`}`), control characters, `$vec`, and `=>` injection attempts (HTTP 400). Index, vector field, and ID field identifiers must not contain `*`, whitespace, or control characters (`<= 256` chars).
 
 ---
 

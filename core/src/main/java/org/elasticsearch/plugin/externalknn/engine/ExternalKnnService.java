@@ -40,9 +40,9 @@ import org.elasticsearch.plugin.externalknn.spi.DriverQueryValidationException;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriver;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriverFactory;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 
-import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -56,6 +56,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -172,12 +173,20 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         this.driverRegistry = Objects.requireNonNull(driverRegistry, "driverRegistry must not be null");
         this.dynamicAffixSettings = ExternalKnnSettings.getDynamicProviderAffixSettings(driverRegistry);
         this.nodeSettings = settings;
-        this.maxWorkerThreads = ExternalKnnSettings.MAX_WORKER_THREADS.get(settings);
+        this.maxWorkerThreads = resolveMaxWorkerThreads(threadPool, settings);
         this.latestSecureSettings = new AtomicReference<>(settings);
+        int maxPossibleSelectors = Math.min(
+            ExternalKnnSettings.MAX_PROVIDERS,
+            Math.max(0, this.maxWorkerThreads - RESERVED_CALLBACK_THREADS)
+        );
+        int guaranteedNonSelectorThreads = Math.max(1, this.maxWorkerThreads - maxPossibleSelectors);
+        int sharedDnsPermits = Math.max(1, Math.min(8, guaranteedNonSelectorThreads - 2));
         this.driverContext = new DriverContext(
             threadPool.executor(EXECUTOR_NAME),
             threadPool.getThreadContext(),
-            threadPool.scheduler()
+            threadPool.scheduler(),
+            this.maxWorkerThreads,
+            new Semaphore(sharedDnsPermits)
         );
         this.clusterStateSupplier = clusterService::state;
         this.threadContext = threadPool.getThreadContext();
@@ -363,20 +372,32 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         enforceProviderLimits(activeCount, redisCount);
     }
 
+    private static int resolveMaxWorkerThreads(ThreadPool threadPool, Settings settings) {
+        try {
+            ThreadPool.Info info = threadPool.info(EXECUTOR_NAME);
+            if (info != null && info.getMax() > 0) {
+                return info.getMax();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Fall back to plugin setting if executor info is unavailable in minimal test ThreadPools.
+        }
+        return ExternalKnnSettings.MAX_WORKER_THREADS.get(settings);
+    }
+
     private void enforceProviderLimits(int activeCount, int redisCount) {
         if (activeCount > ExternalKnnSettings.MAX_PROVIDERS) {
             throw new IllegalArgumentException(
                 "Configured external_knn providers [" + activeCount + "] exceed maximum [" + ExternalKnnSettings.MAX_PROVIDERS + "]"
             );
         }
-        int maxRedisProviders = Math.max(1, maxWorkerThreads - RESERVED_CALLBACK_THREADS);
+        int maxRedisProviders = Math.max(0, maxWorkerThreads - RESERVED_CALLBACK_THREADS);
         if (redisCount > maxRedisProviders) {
             throw new IllegalArgumentException(
                 "Configured Redis providers ["
                     + redisCount
                     + "] exceed safe limit ["
                     + maxRedisProviders
-                    + "] for external_knn.max_worker_threads=["
+                    + "] for external_knn thread pool max ["
                     + maxWorkerThreads
                     + "] (each Redis provider pins 1 selector thread; increase external_knn.max_worker_threads)"
             );
@@ -407,35 +428,60 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             if (stopped.get()) {
                 return;
             }
-            Settings merged = mergeProviderSettings(providerName, dynamicForProvider);
-            String type = ExternalKnnSettings.PROVIDER_TYPE.getConcreteSettingForNamespace(providerName).get(merged);
-            ManagedProvider existing = providers.get(providerName);
-            if (type.isEmpty()) {
-                if (existing != null) {
-                    providers.remove(providerName);
-                    driverToClose = existing.driver();
-                }
-            } else {
-                KnnDriverFactory factory = driverRegistry.requireFactory(type);
-                Boolean fallbackOverride = ExternalKnnSettings.parseOptionalBoolean(
-                    ExternalKnnSettings.PROVIDER_FALLBACK_ON_ERROR.getConcreteSettingForNamespace(providerName).get(merged)
-                );
-                ExecutionMode modeOverride = ExternalKnnSettings.parseOptionalExecutionMode(
-                    ExternalKnnSettings.PROVIDER_EXECUTION_MODE.getConcreteSettingForNamespace(providerName).get(merged)
-                );
-                if (existing != null && existing.type().equals(factory.type())) {
-                    // Apply driver settings BEFORE updating overrides so a failed update leaves state consistent.
-                    existing.driver().updateDynamicSettings(merged);
-                    existing.updateOverrides(fallbackOverride, modeOverride);
-                } else {
-                    Settings secure = latestSecureSettings.get();
-                    KnnDriver replacement = factory.create(providerName, nodeSettings, merged, secure, driverContext);
-                    ManagedProvider managed = new ManagedProvider(providerName, factory.type(), replacement, fallbackOverride, modeOverride);
-                    providers.put(providerName, managed);
+            try {
+                Settings merged = mergeProviderSettings(providerName, dynamicForProvider);
+                String type = ExternalKnnSettings.PROVIDER_TYPE.getConcreteSettingForNamespace(providerName).get(merged);
+                ManagedProvider existing = providers.get(providerName);
+                if (type.isEmpty()) {
                     if (existing != null) {
+                        providers.remove(providerName);
                         driverToClose = existing.driver();
                     }
+                } else {
+                    KnnDriverFactory factory = driverRegistry.requireFactory(type);
+                    Boolean fallbackOverride = ExternalKnnSettings.parseOptionalBoolean(
+                        ExternalKnnSettings.PROVIDER_FALLBACK_ON_ERROR.getConcreteSettingForNamespace(providerName).get(merged)
+                    );
+                    ExecutionMode modeOverride = ExternalKnnSettings.parseOptionalExecutionMode(
+                        ExternalKnnSettings.PROVIDER_EXECUTION_MODE.getConcreteSettingForNamespace(providerName).get(merged)
+                    );
+                    if (existing != null && existing.type().equals(factory.type())) {
+                        // Apply driver settings BEFORE updating overrides so a failed update leaves state consistent.
+                        factory.validateProviderSettings(providerName, merged);
+                        existing.driver().updateDynamicSettings(merged);
+                        existing.updateOverrides(fallbackOverride, modeOverride);
+                    } else {
+                        int projectedActive = providers.size() + (existing == null ? 1 : 0);
+                        int projectedRedis = 0;
+                        for (ManagedProvider mp : providers.values()) {
+                            if ("redis".equals(mp.type())) {
+                                projectedRedis++;
+                            }
+                        }
+                        if (existing != null && "redis".equals(existing.type())) {
+                            projectedRedis--;
+                        }
+                        if ("redis".equals(factory.type())) {
+                            projectedRedis++;
+                        }
+                        enforceProviderLimits(projectedActive, projectedRedis);
+                        factory.validateProviderSettings(providerName, merged);
+                        Settings secure = latestSecureSettings.get();
+                        factory.validateSecureSettings(providerName, secure);
+                        KnnDriver replacement = factory.create(providerName, nodeSettings, merged, secure, driverContext);
+                        ManagedProvider managed = new ManagedProvider(providerName, factory.type(), replacement, fallbackOverride, modeOverride);
+                        providers.put(providerName, managed);
+                        if (existing != null) {
+                            driverToClose = existing.driver();
+                        }
+                    }
                 }
+            } catch (Exception ex) {
+                logger.error(
+                    "Failed to apply dynamic settings update for external_knn provider [{}]; retaining previous state",
+                    providerName,
+                    ex
+                );
             }
         }
         // Close replaced/removed driver outside providerLifecycleLock and off the cluster applier thread.
@@ -612,7 +658,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             hits = future.get(outerWaitNanos, TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new InterruptedIOException(
+            throw new TaskCancelledException(
                 "Interrupted waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
             );
         } catch (TimeoutException e) {
@@ -629,10 +675,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             }
             throw new IllegalStateException("Unexpected external_knn shard search failure", cause);
         }
-        if (hits == null || hits.isEmpty()) {
-            return ShardPartitioner.PartitionedHits.EMPTY;
-        }
-        if (hits.partialFailureMessage() != null) {
+        if (hits != null && hits.partialFailureMessage() != null) {
             logger.warn(
                 "external_knn provider [{}] partial degradation on shard [{}], index [{}], field [{}]: {}",
                 provider.name(),
@@ -641,6 +684,20 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                 request.vectorField(),
                 hits.partialFailureMessage()
             );
+            recordDegradationWarning(
+                "external_knn provider ["
+                    + provider.name()
+                    + "] shard ["
+                    + shard.shardId()
+                    + "] partial degradation for index ["
+                    + request.index()
+                    + "], field ["
+                    + request.vectorField()
+                    + "]: partial backend coverage"
+            );
+        }
+        if (hits == null || hits.isEmpty()) {
+            return ShardPartitioner.PartitionedHits.EMPTY;
         }
         return ShardPartitioner.sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
     }
@@ -694,10 +751,29 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                 KnnDriverFactory factory = driverRegistry.requireFactory(managed.type());
                 factory.validateSecureSettings(managed.name(), settingsToLoad);
             }
-            for (ManagedProvider managed : providers.values()) {
-                managed.driver().reloadCredentials(settingsToLoad);
+            Settings previousSecure = latestSecureSettings.get();
+            List<ManagedProvider> rotated = new ArrayList<>(providers.size());
+            try {
+                for (ManagedProvider managed : providers.values()) {
+                    managed.driver().reloadCredentials(settingsToLoad);
+                    rotated.add(managed);
+                }
+                latestSecureSettings.set(settingsToLoad);
+            } catch (Throwable ex) {
+                for (ManagedProvider managed : rotated) {
+                    try {
+                        managed.driver().reloadCredentials(previousSecure);
+                    } catch (Throwable rollbackEx) {
+                        ex.addSuppressed(rollbackEx);
+                        logger.error(
+                            "Failed to roll back credentials for external_knn provider [{}] after reload failure",
+                            managed.name(),
+                            rollbackEx
+                        );
+                    }
+                }
+                throw ex;
             }
-            latestSecureSettings.set(settingsToLoad);
         }
     }
 

@@ -18,8 +18,11 @@ package org.elasticsearch.plugin.externalknn;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugin.externalknn.driver.milvus.ForkJoinCommonPoolThreadFilter;
@@ -36,6 +39,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -43,7 +47,12 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.closeTo;
@@ -60,6 +69,8 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
 
     private final MockMilvusServer[] milvusShards = new MockMilvusServer[3];
     private final AtomicBoolean failAll = new AtomicBoolean(false);
+    private final AtomicBoolean failShard1 = new AtomicBoolean(false);
+    private final AtomicBoolean entityFieldIdMode = new AtomicBoolean(false);
     private final long[] shardRepresentativeId = new long[3];
 
     @Override
@@ -67,7 +78,7 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
         for (int s = 0; s < 3; s++) {
             final int shardIdx = s;
             milvusShards[s] = MockMilvusServer.http(req -> {
-                if (failAll.get()) {
+                if (failAll.get() || (shardIdx == 1 && failShard1.get())) {
                     return MockMilvusServer.MockResponse.statusJson(500, "{\"code\":500,\"message\":\"10.77.88.99 internal_secret\"}");
                 }
                 long repId = shardRepresentativeId[shardIdx];
@@ -75,6 +86,16 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
                     return MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[0], new double[0]));
                 }
                 double rawCos = 0.96d - (shardIdx * 0.18d);
+                if (entityFieldIdMode.get()) {
+                    String entityJson = "{\"code\":0,\"data\":[{\"id\":\"pk-uuid-"
+                        + repId
+                        + "\",\"distance\":"
+                        + rawCos
+                        + ",\"ext_id\":"
+                        + repId
+                        + "}]}";
+                    return MockMilvusServer.MockResponse.okJson(entityJson);
+                }
                 return MockMilvusServer.MockResponse.okJson(
                     MockMilvusServer.searchResponseJson(new long[] { repId }, new double[] { rawCos })
                 );
@@ -253,7 +274,8 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
         );
         assertThat(badOptEx.getMessage(), containsString("milvus"));
 
-        // 4. Outage: fallback_on_error=true degrades to lexical clause; fallback_on_error=false fails sanitized 500
+        // 4. Outage: coordinator fallback_on_error=true degrades to lexical clause WITH sanitized headers
+        //    and H7 protocol-error classification; fallback_on_error=false fails sanitized 500
         failAll.set(true);
         BoolQueryBuilder hybridFallback = QueryBuilders.boolQuery()
             .should(QueryBuilders.matchQuery("title", "wireless"))
@@ -274,10 +296,17 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
                     () -> service
                 )
             );
-        assertResponse(
-            client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(hybridFallback).size(10)),
-            degradedResp -> assertThat(degradedResp.getHits().getHits().length, equalTo(3))
+        Map<String, List<String>> coordHeaders = executeCapturingHeaders(
+            new SearchSourceBuilder().query(hybridFallback).size(10),
+            3L,
+            false
         );
+        assertThat(coordHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+        String coordReason = coordHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0);
+        assertTrue("H7: MilvusProtocolException must classify as backend protocol error: " + coordReason, coordReason.contains("backend protocol error"));
+        assertFalse(coordReason.contains("10.77.88.99"));
+        assertFalse(coordReason.contains("internal_secret"));
+        assertTrue(coordHeaders.get(ExternalKnnService.WARNING_HEADER).get(0).startsWith("299 Elasticsearch-external-knn "));
 
         ElasticsearchException failFast = expectThrows(
             ElasticsearchException.class,
@@ -286,6 +315,133 @@ public class ExternalKnnMilvusSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(failFast.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
         assertFalse(failFast.getMessage().contains("10.77.88.99"));
         assertFalse(failFast.getMessage().contains("internal_secret"));
+        failAll.set(false);
+
+        // 5. Shard-mode outage with size:0 + request_cache=true must NOT poison request cache upon recovery,
+        //    and shard-mode outage emits sanitized degradation headers (H4, H7).
+        failShard1.set(true);
+        ExternalKnnQueryBuilder shardFallback = new ExternalKnnQueryBuilder(
+            "milvus_main",
+            "bench_milvus_{shard_id}",
+            "embedding",
+            new float[] { 0.6f, 0.8f },
+            "ext_id",
+            10,
+            null,
+            null,
+            DistanceMetric.COSINE,
+            true,
+            ExecutionMode.SHARD,
+            MilvusQueryOptions.EMPTY,
+            () -> service
+        );
+        assertResponse(
+            client().prepareSearch("catalog").setQuery(shardFallback).setSize(0).setRequestCache(true),
+            degraded -> assertThat(degraded.getHits().getTotalHits().value(), equalTo(2L))
+        );
+        // Route directly to failing shard 1 so ES deterministically carries shard 1's ThreadContext response headers
+        Map<String, List<String>> shardHeaders = executeCapturingHeaders(
+            new SearchSourceBuilder().query(shardFallback).size(10),
+            0L,
+            false,
+            Long.toString(shardRepresentativeId[1])
+        );
+        assertThat("shard-mode fallback must emit X-External-Knn-Degraded", shardHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+        String shardReason = shardHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0);
+        assertTrue("H7: Milvus shard protocol error header: " + shardReason, shardReason.contains("backend protocol error"));
+        assertFalse(shardReason.contains("10.77.88.99"));
+        assertFalse(shardReason.contains("internal_secret"));
+
+        // Recover shard 1 without index refresh -> request_cache must NOT serve stale 2-hit fallback
+        failShard1.set(false);
+        assertResponse(
+            client().prepareSearch("catalog").setQuery(shardFallback).setSize(0).setRequestCache(true),
+            recovered -> assertThat(recovered.getHits().getTotalHits().value(), equalTo(3L))
+        );
+
+        // 6. id_from_primary_key=false entity field extraction + {shard_id} collection name substitution (H16)
+        entityFieldIdMode.set(true);
+        try {
+            for (int s = 0; s < 3; s++) {
+                milvusShards[s].resetRecorded();
+            }
+            ExternalKnnQueryBuilder entityShardQuery = new ExternalKnnQueryBuilder(
+                "milvus_main",
+                "bench_milvus_{shard_id}",
+                "embedding",
+                new float[] { 0.6f, 0.8f },
+                "ext_id",
+                10,
+                null,
+                null,
+                DistanceMetric.COSINE,
+                false,
+                ExecutionMode.SHARD,
+                new MilvusQueryOptions(null, 100, null, null, null, null, "Eventually", false),
+                () -> service
+            );
+            assertResponse(
+                client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(entityShardQuery).size(10)),
+                entityResp -> assertThat(entityResp.getHits().getHits().length, equalTo(3))
+            );
+            for (int s = 0; s < 3; s++) {
+                assertThat(milvusShards[s].lastRequest().body(), containsString("\"collectionName\":\"bench_milvus_" + s + "\""));
+                assertThat(milvusShards[s].lastRequest().body(), containsString("\"outputFields\":[\"ext_id\"]"));
+            }
+        } finally {
+            entityFieldIdMode.set(false);
+        }
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(
+        SearchSourceBuilder source,
+        long expectedTotalHits,
+        boolean requestCache
+    ) throws Exception {
+        return executeCapturingHeaders(source, expectedTotalHits, requestCache, null);
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(
+        SearchSourceBuilder source,
+        long expectedTotalHits,
+        boolean requestCache,
+        String routing
+    ) throws Exception {
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>();
+            Map<String, List<String>> responseHeaders = new ConcurrentHashMap<>();
+            var req = client().prepareSearch("catalog").setSource(source).setRequestCache(requestCache);
+            if (routing != null) {
+                req.setRouting(routing);
+            }
+            req.execute(new ActionListener<>() {
+                @Override
+                public void onResponse(SearchResponse resp) {
+                    try {
+                        responseHeaders.putAll(threadContext.getResponseHeaders());
+                        assertThat(resp.getFailedShards(), equalTo(0));
+                        assertThat(resp.getHits().getTotalHits().value(), equalTo(expectedTotalHits));
+                    } catch (Throwable t) {
+                        errRef.set(t);
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    errRef.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            if (errRef.get() != null) {
+                throw new AssertionError("Search failed", errRef.get());
+            }
+            return responseHeaders;
+        }
     }
 
     private SearchSourceBuilder parseSource(String json) throws Exception {

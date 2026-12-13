@@ -83,4 +83,37 @@ public class HitGathererTests extends ESTestCase {
 
         assertTrue(HitGatherer.gatherTopK(List.of(KnnHitList.EMPTY, KnnHitList.EMPTY), 5).isEmpty());
     }
+
+    public void testGatherPreservesPartialFailureMessageAndSortSanitizesNonFiniteScores() {
+        KnnHitList emptyPartial = KnnHitList.EMPTY.withPartialFailureMessage("shard-0 down");
+        KnnHitList singlePartial = new KnnHitList(new long[] { 5L }, new float[] { 0.7f }, 1, "shard-1 timeout");
+        KnnHitList gatheredEmpty = HitGatherer.gatherTopK(List.of(emptyPartial), 5);
+        assertTrue(gatheredEmpty.isEmpty());
+        assertThat(gatheredEmpty.partialFailureMessage(), equalTo("shard-0 down"));
+
+        KnnHitList gatheredSingle = HitGatherer.gatherTopK(List.of(emptyPartial, singlePartial), 5);
+        assertThat(gatheredSingle.size(), equalTo(1));
+        assertThat(gatheredSingle.partialFailureMessage(), equalTo("shard-0 down; shard-1 timeout"));
+
+        KnnHitList gatheredHeap = HitGatherer.gatherTopK(
+            List.of(
+                new KnnHitList(new long[] { 1L, 2L }, new float[] { 0.8f, 0.4f }, 2, "p1"),
+                new KnnHitList(new long[] { 3L, 4L }, new float[] { 0.9f, 0.3f }, 2, "p2")
+            ),
+            2
+        );
+        assertThat(gatheredHeap.size(), equalTo(2));
+        assertThat(gatheredHeap.partialFailureMessage(), equalTo("p1; p2"));
+
+        KnnHitList messy = new KnnHitList(
+            new long[] { 10L, 20L, 30L, 40L },
+            new float[] { Float.NaN, -0.5f, 0.75f, Float.POSITIVE_INFINITY },
+            4,
+            "partial-warn"
+        );
+        KnnHitList sorted = HitGatherer.sortByScoreDesc(messy);
+        assertThat(sorted.partialFailureMessage(), equalTo("partial-warn"));
+        assertArrayEquals(new long[] { 30L, 10L, 20L, 40L }, sorted.ids());
+        assertArrayEquals(new float[] { 0.75f, 0.0f, 0.0f, 0.0f }, sorted.scores(), 1e-6f);
+    }
 }

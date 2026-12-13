@@ -20,7 +20,7 @@ bin/elasticsearch-keystore add-file external_knn.providers.vespa_prod.tls.ca_cer
 
 - By default, `api_key` is sent as `Authorization: Bearer <key>`.
 - For custom API-key headers (such as `X-Api-Key`), set `auth_header: "X-Api-Key"` and `auth_scheme: ""`.
-- JDK restricted HTTP headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`) are rejected at validation time.
+- Restricted HTTP/1.1 & RFC 9113 HTTP/2 headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`, `Keep-Alive`, `Proxy-Connection`, `TE`) are rejected at validation time.
 - Configuring `api_key` with any plaintext `http://` endpoint emits an operator `WARN` log; prefer `https://` in production.
 
 ---
@@ -65,7 +65,7 @@ In `execution_mode: "shard"`, each ES shard `s` executes 1 targeted Vespa RPC (`
 
 | Setting | Default | Scope | Description |
 |---|---|---|---|
-| `endpoints` | `["http://127.0.0.1:8080"]` | Dynamic | Vespa stateless container HTTP/HTTPS base URLs (normalized & deduplicated). Round-robin + failover in `coordinator` mode; `endpoints[shard_id % N]` in `shard` mode. |
+| `endpoints` | `["http://127.0.0.1:8080"]` | Dynamic | Vespa stateless container HTTP/HTTPS base URLs (`1..256`, normalized & deduplicated). Round-robin + failover in `coordinator` mode; `endpoints[shard_id % N]` in `shard` mode. |
 | `http_version` | `http2` | Dynamic | HTTP protocol version: `http2` (ALPN-multiplexed over `https://`; automatically uses keep-alive HTTP/1.1 on plaintext `http://` POSTs to avoid JDK `Upgrade: h2c` fallback overhead) or `http1_1`. |
 | `connect_timeout` | `2s` | Dynamic | TCP/TLS connect timeout (`100ms..60s`). |
 | `max_concurrent_requests` | `256` | Dynamic | Bounded in-flight concurrency backpressure limit (`1..4096`). |
@@ -135,7 +135,7 @@ schema products {
             expression: closeness(field, embedding)
         }
         # Optional: return ext_id in Phase-1 ranking so vespa.id_from_match_features=true
-        # skips Vespa's Phase-2 docsum fill RPC completely (exact integer IDs <= 2^53).
+        # skips Vespa's Phase-2 docsum fill RPC completely (exact integer IDs <= 2^53 - 1).
         match-features {
             attribute(ext_id)
         }
@@ -274,14 +274,14 @@ GET /catalog/_search
 | `vespa.explore_additional_hits` | `int` | `null` | Sets YQL `hnsw.exploreAdditionalHits` (`0..100000`). |
 | `vespa.approximate` | `boolean` | `null` | Sets YQL `approximate` (`true` = HNSW, `false` = exact scan). |
 | `vespa.summary` | `string` | *(provider default)* | Sets Vespa `presentation.summary`. |
-| `vespa.id_from_document_id` | `boolean` | `false` | Extracts trailing numeric ID after `::` from `fields.documentid` (or hit `id` URI, e.g. `id:ns:products::42` → `42`) using `select documentid`. Mutually exclusive with `id_from_match_features`. |
-| `vespa.id_from_match_features` | `boolean` | `false` | **Lowest Vespa latency (zero Phase-2 docsum fill RPC):** sends `select matchfeatures` and omits provider default `presentation.summary`, extracting `fields.matchfeatures["attribute(<id_field>)"]` (or `<id_field>`) directly from Phase-1 ranking. Requires `match-features { attribute(ext_id) }` in the Vespa `rank-profile`; supports exact integer IDs up to $2^{53}$ (use `id_from_document_id` or summary field for 64-bit IDs $> 2^{53}$). |
+| `vespa.id_from_document_id` | `boolean` | `false` | Extracts trailing numeric ID after the 4th `:` delimiter from `fields.documentid` (or hit `id` URI—supporting standard `id:ns:products::42`, grouped `id:ns:products:g=tenant:42`, and number-scoped `id:ns:products:n=7:42` URIs) using `select documentid`. Mutually exclusive with `id_from_match_features`. |
+| `vespa.id_from_match_features` | `boolean` | `false` | **Lowest Vespa latency (zero Phase-2 docsum fill RPC):** sends `select matchfeatures` and omits provider default `presentation.summary`, extracting `fields.matchfeatures["attribute(<id_field>)"]` (or `<id_field>`) directly from Phase-1 ranking. Requires `match-features { attribute(ext_id) }` in the Vespa `rank-profile`; supports exact integer IDs up to $2^{53} - 1$ (`9007199254740991`; use `id_from_document_id` or summary field for 64-bit IDs $\ge 2^{53}$). |
 | `vespa.target_hits_mode` | `string` | *(provider default)* | `target_hits` (`targetHits:k`) or `total_target_hits` (`totalTargetHits:k`). |
 | `vespa.score_mode` | `string` | *(provider default)* | Per-query override of `clamp_zero`, `sigmoid`, or `positive_shift`. |
 | `vespa.vector_encoding` | `string` | *(provider default)* | Per-query override of `array` or `hex` (`float32` big-endian IEEE-754). |
-| `vespa.soft_timeout` | `boolean` | *(provider `allow_partial_coverage`)* | Sets `ranking.softtimeout.enable`. Setting `true` also permits soft-timeout partial coverage on the response. |
+| `vespa.soft_timeout` | `boolean` | *(provider `allow_partial_coverage`)* | Sets `ranking.softtimeout.enable`. Setting `true` permits soft-timeout-only (`timeout`) partial coverage even when `allow_partial_coverage: false`, while still failing on non-timeout coverage errors (`adaptive-timeout`, down nodes, or `root.errors`). |
 
-Vespa YQL `filter` validation enforces balanced quotes/parentheses/braces/brackets, max depth `16`, and rejects control characters, `;` statement terminators, unquoted `|` grouping pipes, and embedded `nearestNeighbor` / `userInput` operators (HTTP 400).
+Vespa YQL `filter` validation (max length `4096`, max nesting depth `16`) enforces balanced quotes/parentheses/braces/brackets and rejects control characters, `;` statement terminators, unquoted `|` grouping pipes, YQL comments (`/*`, `*/`, `//`, `#`) outside string literals, and embedded `nearestNeighbor` / `userInput` / `userQuery` / `select` operators (HTTP 400). Schema/field/profile/summary identifiers must consist of `[a-zA-Z_][a-zA-Z0-9_-]*` segments separated by single `.` (`<= 256` chars).
 
 ---
 
@@ -304,7 +304,7 @@ Vespa's default `closeness(field, embedding)` computes `1 / (1 + distance)` for 
 | Elasticsearch `similarity` | Vespa `distance-metric` | Vespa `rank-profile` `first-phase` expression | Vespa driver `score_mode` |
 |---|---|---|---|
 | `cosine` | `angular` | `(1.0 + cos(distance(field, embedding))) / 2.0` | `clamp_zero` *(default)* |
-| `cosine` / `dot_product` *(unit vectors)* | `prenormalized-angular` | `max(0.0, 1.0 - distance(field, embedding) / 2.0)` | `clamp_zero` *(default)* |
+| `cosine` / `dot_product` *(unit vectors)* | `prenormalized-angular` | `min(1.0, max(0.0, 1.0 - distance(field, embedding) / 2.0))` | `clamp_zero` *(default)* |
 | `l2_norm` | `euclidean` | `1.0 / (1.0 + pow(distance(field, embedding), 2))` | `clamp_zero` *(default)* |
 | `max_inner_product` | `dotproduct` | `closeness(field, embedding)` | `positive_shift` |
 
@@ -314,4 +314,4 @@ Vespa's default `closeness(field, embedding)` computes `1 / (1 + distance)` for 
 
 - **Backpressure & Response Caps:** `max_concurrent_requests` bounds in-flight HTTP requests per provider before failing fast with `VespaSaturatedException`. Response bodies are streamed non-blockingly with a 16 MiB cap on 2xx responses (4 KiB on non-2xx error snippets) and cancelled end-to-end by ES's `ThreadPool.scheduler()` if headers or body exceed `timeout`.
 - **Partial Coverage Degradation:** With `allow_partial_coverage: true` (default), if Vespa returns `root.coverage` with `coverage < 100`, `full: false`, `resultsFull < results`, any `degraded.*: true` flag, or partial `root.errors` alongside hits, hits are returned with coordinator degradation headers (`partial backend coverage`). Set `allow_partial_coverage: false` to fail on incomplete coverage.
-- **Lowest-Overhead ID Extraction:** Use `vespa.id_from_match_features: true` (with `match-features { attribute(ext_id) }` in your `rank-profile`) to eliminate Vespa's Phase-2 `docsum` fill RPC completely for exact integer IDs $\le 2^{53}$; fall back to `vespa.id_from_document_id: true` + `summary: "id_only"` for 64-bit IDs $> 2^{53}$. Combine with `vector_encoding: "hex"` for compact query tensors.
+- **Lowest-Overhead ID Extraction:** Use `vespa.id_from_match_features: true` (with `match-features { attribute(ext_id) }` in your `rank-profile`) to eliminate Vespa's Phase-2 `docsum` fill RPC completely for exact integer IDs $\le 2^{53} - 1$; fall back to `vespa.id_from_document_id: true` + `summary: "id_only"` for 64-bit IDs $\ge 2^{53}$. Combine with `vector_encoding: "hex"` for compact query tensors.

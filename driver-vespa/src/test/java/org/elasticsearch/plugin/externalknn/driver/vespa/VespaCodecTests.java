@@ -16,10 +16,14 @@
 
 package org.elasticsearch.plugin.externalknn.driver.vespa;
 
+import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -449,5 +453,275 @@ public class VespaCodecTests extends ESTestCase {
                 false
             )
         );
+    }
+
+    public void testYqlCommentInjectionAndSubqueryRejection() {
+        // C2: comments outside string literals must be rejected
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> VespaQueryOptions.validateYqlFilter("/* \" */ true) | all(group(secret) each(output(count()))) # \"")
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> VespaQueryOptions.validateYqlFilter("/* ( */ true) limit 1000000 //")
+        );
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("a = 1 /* comment */"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("a = 1 */"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("a = 1 // trailing"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("a = 1 # hash"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("userQuery()"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("select * from secret"));
+
+        // Comment-like sequences inside quoted string literals remain valid
+        VespaQueryOptions.validateYqlFilter("url contains \"https://example.com/a#frag\" and note contains '/*ok*/'");
+    }
+
+    public void testIdentifierValidationStrictSegmentsAndVectorHexNonFinite() {
+        // L6: identifier segment validation
+        VespaQueryOptions.validateVespaIdentifier("field", "products");
+        VespaQueryOptions.validateVespaIdentifier("field", "a_b.c-d");
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateVespaIdentifier("field", "123bad"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateVespaIdentifier("field", ".leading"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateVespaIdentifier("field", "trailing."));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateVespaIdentifier("field", "a..b"));
+
+        // L6: encodeHex rejects non-finite floats
+        expectThrows(IllegalArgumentException.class, () -> VespaVectorEncoding.encodeHex(new float[] { Float.NaN }));
+        expectThrows(IllegalArgumentException.class, () -> VespaVectorEncoding.encodeHex(new float[] { Float.POSITIVE_INFINITY }));
+        expectThrows(IllegalArgumentException.class, () -> VespaVectorEncoding.encodeHex(new float[] { Float.NEGATIVE_INFINITY }));
+    }
+
+    public void testExploreAdditionalHitsRejectsFloat() throws Exception {
+        // M9 / L6: strict int parsing rejects fractional values
+        String json = "{\"explore_additional_hits\": 10.5}";
+        try (
+            XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)
+        ) {
+            expectThrows(ParsingException.class, () -> VespaQueryOptions.fromXContent(parser));
+        }
+    }
+
+    public void testDocumentIdGroupedAndNumberScopedUris() throws Exception {
+        // H9: g= and n= scoped URIs must parse cleanly; malformed extra "::" must be rejected
+        String scopedJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "id:catalog:product:g=tenantA:12345", "relevance": 0.95, "fields": {} },
+                  { "id": "id:catalog:product:n=42:67890", "relevance": 0.85, "fields": {} },
+                  { "id": "id:catalog:product::999", "relevance": 0.75, "fields": {} },
+                  { "id": "group:root:0", "relevance": 1.0 }
+                ]
+              }
+            }
+            """;
+        KnnHitList hits = VespaCodec.parseSearchResponse(
+            scopedJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            true,
+            ScoreNormalization.CLAMP_ZERO,
+            false
+        );
+        assertThat(hits.size(), equalTo(3));
+        assertThat(hits.ids()[0], equalTo(12345L));
+        assertThat(hits.ids()[1], equalTo(67890L));
+        assertThat(hits.ids()[2], equalTo(999L));
+
+        String malformedUriJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "id:ns:doc::foo::123", "relevance": 0.9, "fields": {} }
+                ]
+              }
+            }
+            """;
+        expectThrows(
+            VespaProtocolException.class,
+            () -> VespaCodec.parseSearchResponse(
+                malformedUriJson.getBytes(StandardCharsets.UTF_8),
+                "ext_id",
+                10,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                false
+            )
+        );
+    }
+
+    public void testPrecisionBoundaryAndStrictSummaryIdParsing() throws Exception {
+        // M9: MAX_SAFE_DOUBLE_INTEGER = (1L << 53) - 1 = 9007199254740991L
+        String maxSafeJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "index:x/0/a", "relevance": 0.9, "fields": { "matchfeatures": { "attribute(ext_id)": 9007199254740991.0 } } }
+                ]
+              }
+            }
+            """;
+        KnnHitList safeHits = VespaCodec.parseSearchResponse(
+            maxSafeJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            true,
+            ScoreNormalization.CLAMP_ZERO,
+            false
+        );
+        assertThat(safeHits.size(), equalTo(1));
+        assertThat(safeHits.ids()[0], equalTo(9007199254740991L));
+
+        // 2^53 (9007199254740992.0) and 2^53+1 (9007199254740993.0) are rejected as lossy doubles
+        for (String val : List.of("9007199254740992.0", "9007199254740993.0")) {
+            String lossyJson = "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":["
+                + "{\"id\":\"index:x/0/a\",\"relevance\":0.9,\"fields\":{\"matchfeatures\":{\"attribute(ext_id)\":" + val + "}}}"
+                + "]}}";
+            expectThrows(
+                VespaProtocolException.class,
+                () -> VespaCodec.parseSearchResponse(
+                    lossyJson.getBytes(StandardCharsets.UTF_8),
+                    "ext_id",
+                    10,
+                    false,
+                    true,
+                    ScoreNormalization.CLAMP_ZERO,
+                    false
+                )
+            );
+        }
+
+        // M9 / L8: summary idField rejects fractional numbers and non-scalar values
+        for (String badFieldVal : List.of("42.9", "[42]", "{\"id\":42}")) {
+            String badSummaryJson = "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":["
+                + "{\"id\":\"id:ns:doc::1\",\"relevance\":0.9,\"fields\":{\"ext_id\":" + badFieldVal + "}}"
+                + "]}}";
+            expectThrows(
+                VespaProtocolException.class,
+                () -> VespaCodec.parseSearchResponse(
+                    badSummaryJson.getBytes(StandardCharsets.UTF_8),
+                    "ext_id",
+                    10,
+                    false,
+                    ScoreNormalization.CLAMP_ZERO,
+                    false
+                )
+            );
+        }
+    }
+
+    public void testStringNonFiniteRelevanceAndPartialErrorDiagnostics() throws Exception {
+        // M10: string "NaN", "-Infinity", "+Infinity" relevance values
+        String nonFiniteJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "id:ns:doc::1", "relevance": "+Infinity", "fields": { "ext_id": 1 } },
+                  { "id": "id:ns:doc::2", "relevance": 0.5, "fields": { "ext_id": 2 } },
+                  { "id": "id:ns:doc::3", "relevance": "NaN", "fields": { "ext_id": 3 } },
+                  { "id": "id:ns:doc::4", "relevance": "-Infinity", "fields": { "ext_id": 4 } }
+                ]
+              }
+            }
+            """;
+        KnnHitList sigmoidHits = VespaCodec.parseSearchResponse(
+            nonFiniteJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            ScoreNormalization.SIGMOID,
+            false
+        );
+        assertThat(sigmoidHits.size(), equalTo(4));
+        assertThat(sigmoidHits.scores()[0], equalTo(1.0f));
+        assertThat(sigmoidHits.scores()[1], greaterThan(0.5f));
+        assertThat(sigmoidHits.scores()[2], equalTo(0.0f)); // NaN must NOT become sigmoid(0) = 0.5
+        assertThat(sigmoidHits.scores()[3], equalTo(0.0f)); // -Infinity must NOT become sigmoid(0) = 0.5
+
+        KnnHitList shiftHits = VespaCodec.parseSearchResponse(
+            nonFiniteJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            ScoreNormalization.POSITIVE_SHIFT,
+            false
+        );
+        assertThat(shiftHits.scores()[0], equalTo(Float.MAX_VALUE));
+        assertThat(shiftHits.scores()[2], equalTo(0.0f)); // NaN must NOT become positive_shift(0) = 1.0
+        assertThat(shiftHits.scores()[3], equalTo(0.0f));
+
+        // L8: soft-timeout-only partial allowance vs non-timeout degradation & true error count + sanitization
+        String timeoutOnlyJson = MockVespaServer.searchResponseJson(new long[] { 10L }, new double[] { 0.8d }, "ext_id", 75, true, null);
+        KnnHitList allowedSoftTimeout = VespaCodec.parseSearchResponse(
+            timeoutOnlyJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            false,
+            ScoreNormalization.CLAMP_ZERO,
+            false,
+            true
+        );
+        assertThat(allowedSoftTimeout.size(), equalTo(1));
+        assertThat(allowedSoftTimeout.partialFailureMessage(), containsString("timeout"));
+
+        String adaptiveTimeoutJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 75, "full": false, "degraded": { "adaptive-timeout": true } },
+                "children": [
+                  { "id": "id:ns:doc::10", "relevance": 0.8, "fields": { "ext_id": 10 } }
+                ]
+              }
+            }
+            """;
+        expectThrows(
+            VespaProtocolException.class,
+            () -> VespaCodec.parseSearchResponse(
+                adaptiveTimeoutJson.getBytes(StandardCharsets.UTF_8),
+                "ext_id",
+                10,
+                false,
+                false,
+                ScoreNormalization.CLAMP_ZERO,
+                false,
+                true
+            )
+        );
+
+        String fiveErrorsJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 80, "full": false },
+                "errors": [
+                  { "code": 12, "summary": "node0\\r\\nfailed", "message": "disk\\tfull" },
+                  { "code": 13, "summary": "err2" },
+                  { "code": 14, "summary": "err3" },
+                  { "code": 15, "summary": "err4" },
+                  { "code": 16, "summary": "err5" }
+                ],
+                "children": [
+                  { "id": "id:ns:doc::10", "relevance": 0.8, "fields": { "ext_id": 10 } }
+                ]
+              }
+            }
+            """;
+        KnnHitList withErrors = VespaCodec.parseSearchResponse(
+            fiveErrorsJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            ScoreNormalization.CLAMP_ZERO,
+            true
+        );
+        assertThat(withErrors.partialFailureMessage(), containsString("errors: 5"));
+        assertThat(withErrors.partialFailureMessage(), containsString("node0"));
+        assertFalse(withErrors.partialFailureMessage().contains("\r"));
+        assertFalse(withErrors.partialFailureMessage().contains("\n"));
     }
 }

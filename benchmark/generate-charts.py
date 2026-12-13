@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Generate publication-grade 6-configuration (5 engines + compute-matched 12-CPU ES) production SVG
-benchmark charts from ExternalVsEsKnnLocalBenchmark merged JSON output.
+Generate publication-grade production SVG benchmark charts from ExternalVsEsKnnLocalBenchmark
+merged JSON output. Handles full 6-configuration dual-mode runs as well as single-mode (*_knn,
+*_coord, *_shard), engine-subset, and read-only (--live-write-rate=0) reports without hardcoded
+numbers or labels.
 
 Usage:
     python3 benchmark/generate-charts.py [input_json] [output_dir]
@@ -18,8 +20,8 @@ import sys
 from pathlib import Path
 
 COLORS = {
-    "es": "#1e293b",          # Charcoal Slate (ES Native 6-CPU baseline)
-    "es_matched": "#64748b",  # Steel Gray (ES Native 12-CPU compute-matched)
+    "es": "#1e293b",          # Charcoal Slate (ES Native base)
+    "es_matched": "#64748b",  # Steel Gray (ES Native compute-matched)
     "redis": "#dc2626",       # Crimson Red (ES + Redis AOF)
     "qdrant": "#2563eb",      # Cobalt Blue (ES + Qdrant HTTPS/H2)
     "milvus": "#f59e0b",      # Amber Gold (ES + Milvus HTTPS)
@@ -37,34 +39,11 @@ COLORS = {
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
 
-SCENARIO_SHORT = [
-    ("1. Pure KNN", "Pure KNN", "k=10, ef=100"),
-    ("2. High-K KNN", "High-K", "k=100, ef=100"),
-    ("3. Filtered", "Filtered 1%", "cat+stock+price"),
-    ("4. Hybrid (", "Hybrid", "BM25+KNN"),
-    ("5. Hybrid Full", "Hybrid Full", "+Aggs+Rescore"),
-    ("6. Live Traffic", "Live 60w/s", "Hybrid+Writes"),
-]
-
-ENGINES_META = [
-    ("es", "ES Native (6c)"),
-    ("es_matched", "ES Matched (12c)"),
-    ("redis", "ES + Redis"),
-    ("qdrant", "ES + Qdrant"),
-    ("milvus", "ES + Milvus"),
-    ("vespa", "ES + Vespa"),
-]
+ENGINE_KEYS = ["es", "es_matched", "redis", "qdrant", "milvus", "vespa"]
 
 
 def esc(s: str) -> str:
     return html.escape(str(s), quote=True)
-
-
-def match_scenario(scenarios: list[str], prefix: str) -> str:
-    for s in scenarios:
-        if s.startswith(prefix):
-            return s
-    raise KeyError(f"Scenario starting with {prefix!r} not found in {scenarios}")
 
 
 def nice_axis_max(val: float, n_ticks: int) -> float:
@@ -78,6 +57,95 @@ def nice_axis_max(val: float, n_ticks: int) -> float:
         if step >= raw_step:
             return step * n_ticks
     return math.ceil(raw_step) * n_ticks
+
+
+def engine_display_labels(cfg: dict) -> dict[str, str]:
+    es_nodes = max(1, int(cfg.get("es_nodes", 3) or 3))
+    base_c = max(1, int(cfg.get("es_processors", 2) or 2)) * es_nodes
+    matched_c = int(cfg.get("es_matched_processors", (base_c // es_nodes) * 2) or ((base_c // es_nodes) * 2)) * es_nodes
+    return {
+        "es": f"ES Native ({base_c}c)",
+        "es_matched": f"ES Matched ({matched_c}c)",
+        "redis": "ES + Redis",
+        "qdrant": "ES + Qdrant",
+        "milvus": "ES + Milvus",
+        "vespa": "ES + Vespa",
+    }
+
+
+def engine_short_labels(cfg: dict) -> dict[str, str]:
+    es_nodes = max(1, int(cfg.get("es_nodes", 3) or 3))
+    base_c = max(1, int(cfg.get("es_processors", 2) or 2)) * es_nodes
+    matched_c = int(cfg.get("es_matched_processors", (base_c // es_nodes) * 2) or ((base_c // es_nodes) * 2)) * es_nodes
+    return {
+        "es": f"ES {base_c}c",
+        "es_matched": f"ES {matched_c}c",
+        "redis": "Redis",
+        "qdrant": "Qdrant",
+        "milvus": "Milvus",
+        "vespa": "Vespa",
+    }
+
+
+def lookup_result(results: dict, scen: str, conc: int, ek: str, mode: str) -> dict | None:
+    """Resolve an engine result across dual-mode (*_coord / *_shard) and single-mode (*_knn) naming."""
+    if mode == "coord":
+        return results.get((scen, conc, f"{ek}_coord")) or results.get((scen, conc, f"{ek}_knn"))
+    return results.get((scen, conc, f"{ek}_shard"))
+
+
+def detect_modes(results: dict, scenarios: list[str], conc: int) -> tuple[bool, bool]:
+    has_coord = any(
+        (s, conc, f"{ek}_coord") in results or (s, conc, f"{ek}_knn") in results
+        for s in scenarios
+        for ek in ENGINE_KEYS
+    )
+    has_shard = any((s, conc, f"{ek}_shard") in results for s in scenarios for ek in ENGINE_KEYS)
+    return has_coord, has_shard
+
+
+def active_scenarios(scenarios: list[str], cfg: dict) -> tuple[list[tuple[str, str]], list[str]]:
+    ef = int(cfg.get("ef_search", 100) or 100)
+    live_rate = int(cfg.get("live_write_rate", 0) or 0)
+    live_lbl = f"Live {live_rate}w/s" if live_rate > 0 else "Live Traffic"
+    spec = [
+        ("1. Pure KNN", "Pure KNN", f"k=10, ef={ef}"),
+        ("2. High-K KNN", "High-K", f"k=100, ef={max(100, ef)}"),
+        ("3. Filtered", "Filtered 1%", "cat+stock+price"),
+        ("4. Hybrid (", "Hybrid", "BM25+KNN"),
+        ("5. Hybrid Full", "Hybrid Full", "+Aggs+Rescore"),
+        ("6. Live Traffic", live_lbl, "Hybrid+Writes"),
+    ]
+    cats = []
+    keys = []
+    for pref, short, sub in spec:
+        for s in scenarios:
+            if s.startswith(pref):
+                cats.append((short, sub))
+                keys.append(s)
+                break
+    return cats, keys
+
+
+def pick_high_concurrency(results: dict) -> int:
+    concs = sorted({k[1] for k in results.keys()})
+    return concs[-1] if concs else 1
+
+
+def format_recall_summary(rec: dict) -> str:
+    vals = []
+    if rec.get("es_recall_at_10", 0) > 0:
+        vals.append(rec["es_recall_at_10"])
+    for ek in ("redis", "qdrant", "milvus", "vespa"):
+        v = rec.get(f"{ek}_recall_at_10", 0)
+        if v > 0:
+            vals.append(v)
+    if not vals:
+        return "n/a"
+    lo, hi = min(vals) * 100.0, max(vals) * 100.0
+    if abs(hi - lo) < 0.05:
+        return f"{hi:.1f}%" if abs(hi - round(hi)) >= 0.05 else f"{hi:.0f}%"
+    return f"{lo:.1f}-{hi:.1f}%"
 
 
 def svg_header(width: int, height: int, title: str) -> list[str]:
@@ -106,6 +174,8 @@ def svg_header(width: int, height: int, title: str) -> list[str]:
 
 
 def draw_legend(out: list[str], cx: float, y: float, items: list[tuple[str, str]]) -> None:
+    if not items:
+        return
     spacing = 18
     item_widths = [18 + len(label) * 6.7 for label, _ in items]
     total_w = sum(item_widths) + spacing * (len(items) - 1)
@@ -156,6 +226,10 @@ def draw_grouped_bar_panel(
 
     n_cats = len(categories)
     n_ser = len(series)
+    if n_cats == 0 or n_ser == 0:
+        out.append(f'  <text x="{cx0 + cw / 2:.1f}" y="{cy0 + ch / 2:.1f}" text-anchor="middle" class="subtitle">No data for this mode</text>')
+        return
+
     group_w = cw / n_cats
     if n_ser >= 6:
         inner_pad = group_w * 0.045
@@ -166,7 +240,7 @@ def draw_grouped_bar_panel(
     else:
         inner_pad = group_w * 0.12
         bar_gap = 3.5
-    bar_w = (group_w - 2 * inner_pad - bar_gap * (n_ser - 1)) / n_ser
+    bar_w = max(4.0, (group_w - 2 * inner_pad - bar_gap * (n_ser - 1)) / n_ser)
 
     for ci, (cat_lbl, cat_sub) in enumerate(categories):
         gx = cx0 + ci * group_w
@@ -175,7 +249,6 @@ def draw_grouped_bar_panel(
         if cat_sub:
             out.append(f'  <text x="{mid_x:.1f}" y="{cy0 + ch + 31:.1f}" text-anchor="middle" class="cat-sub">{esc(cat_sub)}</text>')
 
-        # Track previous label position within the group to stagger vertically if two adjacent bars are very close
         prev_label_y = None
         for si, (_sname, color, vals) in enumerate(series):
             val = vals[ci]
@@ -191,21 +264,21 @@ def draw_grouped_bar_panel(
             out.append(f'  <text x="{bx + bar_w / 2.0:.1f}" y="{ly_txt:.1f}" text-anchor="middle" class="val">{val_txt}</text>')
 
 
-def active_scenarios(scenarios: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
-    cats = []
-    keys = []
-    for pref, short, sub in SCENARIO_SHORT:
-        for s in scenarios:
-            if s.startswith(pref):
-                cats.append((short, sub))
-                keys.append(s)
-                break
-    return cats, keys
-
-
-def pick_high_concurrency(results: dict) -> int:
-    concs = sorted({k[1] for k in results.keys()})
-    return concs[-1]
+def build_subtitle_parts(cfg: dict, rec: dict) -> str:
+    seg_mode = "1-seg force-merged ES" if cfg.get("force_merge") else "Multi-segment ES"
+    tls_str = "HTTPS/HTTP2 TLS" if cfg.get("tls_enabled") else "Plaintext HTTP"
+    live_rate = int(cfg.get("live_write_rate", 0) or 0)
+    parts = [
+        f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32",
+        f"M={cfg['hnsw_m']}, ef_construction={cfg['ef_construction']}, ef_search={cfg['ef_search']}",
+        seg_mode,
+        tls_str,
+        "Redis AOF everysec",
+    ]
+    if live_rate > 0:
+        parts.append(f"{live_rate} live writes/s")
+    parts.append(f"Recall@10={format_recall_summary(rec)}")
+    return " · ".join(parts)
 
 
 def generate_throughput_svg(data: dict, out_path: Path) -> None:
@@ -213,62 +286,102 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
     rec = data["recall"]
     results = {(r["scenario"], r["concurrency"], r["engine"]): r for r in data["results"]}
     scenarios = list(dict.fromkeys(r["scenario"] for r in data["results"]))
-    cats, scen_keys = active_scenarios(scenarios)
+    cats, scen_keys = active_scenarios(scenarios, cfg)
     hi_c = pick_high_concurrency(results)
+    labels = engine_display_labels(cfg)
+    has_coord, has_shard = detect_modes(results, scen_keys, hi_c)
 
-    present = [(ek, lbl) for ek, lbl in ENGINES_META if (scen_keys[0], hi_c, f"{ek}_coord") in results]
-    coord_series = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_coord")]["qps"] for s in scen_keys]) for ek, _ in present]
-    shard_series = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_shard")]["qps"] for s in scen_keys]) for ek, _ in present]
+    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in scen_keys)] if has_coord else []
+    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in scen_keys)] if has_shard else []
+    present_all = list(dict.fromkeys(present_coord + present_shard))
+
+    coord_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["qps"] for s in scen_keys]) for ek in present_coord]
+    shard_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["qps"] for s in scen_keys]) for ek in present_shard]
 
     all_vals = [v for _, _, vs in coord_series + shard_series for v in vs]
-    y_max = nice_axis_max(max(all_vals) * 1.12, 4)
-    base_cpus = cfg.get("es_processors", 2)
-    matched_cpus = cfg.get("es_matched_processors", base_cpus * 2)
+    y_max = nice_axis_max((max(all_vals) if all_vals else 100.0) * 1.12, 4)
 
-    w, h = 1480, 520
-    out = svg_header(w, h, f"Production Search Throughput (QPS) at Concurrency {hi_c}: 5 Engines + Compute-Matched ES")
+    es_nodes = max(1, int(cfg.get("es_nodes", 3) or 3))
+    base_cpus = max(1, int(cfg.get("es_processors", 2) or 2))
+    matched_cpus = int(cfg.get("es_matched_processors", base_cpus * 2) or (base_cpus * 2))
+    base_total = base_cpus * es_nodes
+    matched_total = matched_cpus * es_nodes
+
+    dual_mode = bool(coord_series and shard_series)
+    w = 1480 if dual_mode else 780
+    h = 520
+    mode_title = "Coordinator vs. Shard Mode" if dual_mode else ("Coordinator Mode" if coord_series else "Shard Mode")
+    out = svg_header(w, h, f"Production Search Throughput (QPS) at Concurrency {hi_c} — {mode_title}")
     out.append(
-        f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Search Throughput (QPS) — Coordinator vs. Shard Mode (Concurrency {hi_c})</text>'
+        f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Search Throughput (QPS) — {esc(mode_title)} (Concurrency {hi_c})</text>'
     )
-    subtitle = (
-        f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32 · M={cfg['hnsw_m']}, ef_construction={cfg['ef_construction']}, "
-        f"ef_search={cfg['ef_search']} · Multi-segment ES · HTTPS/HTTP2 TLS · Redis AOF everysec · 60 live writes/s · Recall@10={rec['es_recall_at_10']*100:.0f}%"
-    )
-    out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
+    out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(build_subtitle_parts(cfg, rec))}</text>')
 
-    draw_legend(out, w / 2.0, 78, [(lbl, COLORS[ek]) for ek, lbl in present])
+    draw_legend(out, w / 2.0, 78, [(labels[ek], COLORS[ek]) for ek in present_all])
 
-    draw_grouped_bar_panel(
-        out,
-        20,
-        96,
-        710,
-        382,
-        "Coordinator Mode (2-Hop Global Top-k; Vespa 3-Hop)",
-        f"ES Base={base_cpus*3}c vs ES Matched={matched_cpus*3}c vs External={base_cpus*3}c ES + {base_cpus*3}c Vector (12c total)",
-        "Throughput (QPS) — Higher is Better",
-        cats,
-        coord_series,
-        y_max,
-        4,
-        "{:.0f}",
-    )
-
-    draw_grouped_bar_panel(
-        out,
-        750,
-        96,
-        710,
-        382,
-        "Shard Mode (1-Hop Shard-Local)",
-        "Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard",
-        "Throughput (QPS) — Higher is Better",
-        cats,
-        shard_series,
-        y_max,
-        4,
-        "{:.0f}",
-    )
+    if dual_mode:
+        draw_grouped_bar_panel(
+            out,
+            20,
+            96,
+            710,
+            382,
+            "Coordinator Mode (2-Hop Global Top-k; Vespa 3-Hop)",
+            f"ES Base={base_total}c vs ES Matched={matched_total}c vs External={base_total}c ES + {base_total}c Vector ({base_total * 2}c total)",
+            "Throughput (QPS) — Higher is Better",
+            cats,
+            coord_series,
+            y_max,
+            4,
+            "{:.0f}",
+        )
+        draw_grouped_bar_panel(
+            out,
+            750,
+            96,
+            710,
+            382,
+            "Shard Mode (1-Hop Shard-Local)",
+            "Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard",
+            "Throughput (QPS) — Higher is Better",
+            cats,
+            shard_series,
+            y_max,
+            4,
+            "{:.0f}",
+        )
+    elif coord_series:
+        draw_grouped_bar_panel(
+            out,
+            20,
+            96,
+            w - 40,
+            382,
+            "Coordinator Mode (Async Global Top-k)",
+            f"ES Base={base_total}c vs ES Matched={matched_total}c vs External={base_total}c ES + {base_total}c Vector",
+            "Throughput (QPS) — Higher is Better",
+            cats,
+            coord_series,
+            y_max,
+            4,
+            "{:.0f}",
+        )
+    else:
+        draw_grouped_bar_panel(
+            out,
+            20,
+            96,
+            w - 40,
+            382,
+            "Shard Mode (1-Hop Shard-Local)",
+            "Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard",
+            "Throughput (QPS) — Higher is Better",
+            cats,
+            shard_series,
+            y_max,
+            4,
+            "{:.0f}",
+        )
 
     max_delta = max(
         rec.get("redis_max_score_delta", 0.0),
@@ -276,9 +389,11 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
         rec.get("milvus_max_score_delta", 0.0),
         rec.get("vespa_max_score_delta", 0.0),
     )
+    policy_str = cfg.get("redis_hybrid_policy", "auto")
     foot = (
-        f"Sequential isolated runs (1 active competitor at a time, exclusive pinned CPUs). "
-        f"Exact ES cosine parity on 50 unseen queries: max |Δscore| ≤ {max_delta:.2e}, 0 degradation headers, 0 live-write errors."
+        f"Sequential isolated runs (1 active competitor at a time). "
+        f"Redis filtered policy={policy_str}. "
+        f"Exact ES cosine parity: max |Δscore| ≤ {max_delta:.2e}, 0 degradation headers, 0 live-write errors."
     )
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
@@ -289,102 +404,159 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     cfg = data["config"]
     results = {(r["scenario"], r["concurrency"], r["engine"]): r for r in data["results"]}
     scenarios = list(dict.fromkeys(r["scenario"] for r in data["results"]))
-    cats, scen_keys = active_scenarios(scenarios)
+    cats, scen_keys = active_scenarios(scenarios, cfg)
     hi_c = pick_high_concurrency(results)
+    labels = engine_display_labels(cfg)
+    short_lbl = engine_short_labels(cfg)
+    has_coord, has_shard = detect_modes(results, scen_keys, hi_c)
 
-    present = [(ek, lbl) for ek, lbl in ENGINES_META if (scen_keys[0], hi_c, f"{ek}_coord") in results]
+    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in scen_keys)] if has_coord else []
+    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in scen_keys)] if has_shard else []
+    present_all = list(dict.fromkeys(present_coord + present_shard))
 
-    p50_coord = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_coord")]["p50_ms"] for s in scen_keys]) for ek, _ in present]
-    p50_shard = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_shard")]["p50_ms"] for s in scen_keys]) for ek, _ in present]
-    y_max_p50 = nice_axis_max(max(v for _, _, vs in p50_coord + p50_shard for v in vs) * 1.15, 4)
+    p50_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p50_ms"] for s in scen_keys]) for ek in present_coord]
+    p50_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p50_ms"] for s in scen_keys]) for ek in present_shard]
+    p50_all = [v for _, _, vs in p50_coord + p50_shard for v in vs]
+    y_max_p50 = nice_axis_max((max(p50_all) if p50_all else 50.0) * 1.15, 4)
 
-    p99_coord = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_coord")]["p99_ms"] for s in scen_keys]) for ek, _ in present]
-    p99_shard = [(ek, COLORS[ek], [results[(s, hi_c, f"{ek}_shard")]["p99_ms"] for s in scen_keys]) for ek, _ in present]
-    y_max_p99 = nice_axis_max(max(v for _, _, vs in p99_coord + p99_shard for v in vs) * 1.12, 4)
+    p99_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p99_ms"] for s in scen_keys]) for ek in present_coord]
+    p99_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p99_ms"] for s in scen_keys]) for ek in present_shard]
+    p99_all = [v for _, _, vs in p99_coord + p99_shard for v in vs]
+    y_max_p99 = nice_axis_max((max(p99_all) if p99_all else 100.0) * 1.12, 4)
 
-    base_cpus = cfg.get("es_processors", 2)
+    base_cpus = max(1, int(cfg.get("es_processors", 2) or 2))
     search_threads = int(base_cpus * 3 / 2) + 1
+    live_rate = int(cfg.get("live_write_rate", 0) or 0)
 
-    w, h = 1480, 845
+    # Dynamically summarize the highest-stress scenario's coordinator p99 leaders/trailers
+    stress_scen = scen_keys[-1] if scen_keys else ""
+    coord_p99_sub = "Lower tail latency under concurrent load"
+    if present_coord and stress_scen:
+        stress_pairs = sorted(
+            ((lookup_result(results, stress_scen, hi_c, ek, "coord")["p99_ms"], short_lbl[ek]) for ek in present_coord),
+            key=lambda x: x[0],
+        )
+        best = " & ".join(f"{name} ({val:.0f}ms)" for val, name in stress_pairs[:2])
+        worst = stress_pairs[-1]
+        stress_name = cats[-1][0] if cats else stress_scen
+        coord_p99_sub = f"Lowest {stress_name} p99: {best} vs highest {worst[1]} ({worst[0]:.0f}ms)"
+
+    dual_mode = bool(p50_coord and p50_shard)
+    w = 1480 if dual_mode else 780
+    h = 845
     out = svg_header(w, h, f"Production Latency Comparison (p50 & p99 ms at Concurrency {hi_c})")
     out.append(
         f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Latency (p50 &amp; p99 ms at Concurrency {hi_c}) — Lower is Better</text>'
     )
+    seg_mode = "1-seg ES" if cfg.get("force_merge") else "Multi-segment ES"
+    tls_str = "HTTPS/HTTP2" if cfg.get("tls_enabled") else "HTTP"
+    live_str = f" · {live_rate} live writes/s" if live_rate > 0 else ""
     subtitle = (
         f"Top: Median latency (p50 ms) · Bottom: Tail latency (p99 ms) · "
-        f"{cfg['docs']:,} × {cfg['dims']}d FLOAT32 · Multi-segment ES · Redis AOF · HTTPS/HTTP2 · 60 live writes/s"
+        f"{cfg['docs']:,} × {cfg['dims']}d FLOAT32 · {seg_mode} · Redis AOF · {tls_str}{live_str}"
     )
     out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
 
-    draw_legend(out, w / 2.0, 78, [(lbl, COLORS[ek]) for ek, lbl in present])
+    draw_legend(out, w / 2.0, 78, [(labels[ek], COLORS[ek]) for ek in present_all])
 
-    draw_grouped_bar_panel(
-        out,
-        20,
-        96,
-        710,
-        342,
-        f"Coordinator Mode — Median Latency p50 (Concurrency {hi_c})",
-        "Async non-blocking rewrite keeps ES search threads free under high concurrency",
-        "p50 Latency (ms) — Lower is Better",
-        cats,
-        p50_coord,
-        y_max_p50,
-        4,
-        "{:.0f}",
-    )
-
-    draw_grouped_bar_panel(
-        out,
-        750,
-        96,
-        710,
-        342,
-        f"Shard Mode — Median Latency p50 (Concurrency {hi_c})",
-        f"Blocking shard RPC competes for ES search pool ({search_threads} threads/node at {base_cpus} CPU/node)",
-        "p50 Latency (ms) — Lower is Better",
-        cats,
-        p50_shard,
-        y_max_p50,
-        4,
-        "{:.0f}",
-    )
-
-    draw_grouped_bar_panel(
-        out,
-        20,
-        458,
-        710,
-        342,
-        f"Coordinator Mode — Tail Latency p99 (Concurrency {hi_c})",
-        "Notice Vespa (169ms) & Redis (198ms) vs ES 12-CPU (382ms) & Milvus (458ms) under live 60 writes/s",
-        "p99 Latency (ms) — Lower is Better",
-        cats,
-        p99_coord,
-        y_max_p99,
-        4,
-        "{:.0f}",
-    )
-
-    draw_grouped_bar_panel(
-        out,
-        750,
-        458,
-        710,
-        342,
-        f"Shard Mode — Tail Latency p99 (Concurrency {hi_c})",
-        "1-hop ES Matched leads shard p99; external engines strongly prefer async coordinator mode at c=32",
-        "p99 Latency (ms) — Lower is Better",
-        cats,
-        p99_shard,
-        y_max_p99,
-        4,
-        "{:.0f}",
-    )
+    if dual_mode:
+        draw_grouped_bar_panel(
+            out,
+            20,
+            96,
+            710,
+            342,
+            f"Coordinator Mode — Median Latency p50 (Concurrency {hi_c})",
+            "Async non-blocking rewrite keeps ES search threads free under high concurrency",
+            "p50 Latency (ms) — Lower is Better",
+            cats,
+            p50_coord,
+            y_max_p50,
+            4,
+            "{:.0f}",
+        )
+        draw_grouped_bar_panel(
+            out,
+            750,
+            96,
+            710,
+            342,
+            f"Shard Mode — Median Latency p50 (Concurrency {hi_c})",
+            f"Blocking shard RPC competes for ES search pool ({search_threads} threads/node at {base_cpus} CPU/node)",
+            "p50 Latency (ms) — Lower is Better",
+            cats,
+            p50_shard,
+            y_max_p50,
+            4,
+            "{:.0f}",
+        )
+        draw_grouped_bar_panel(
+            out,
+            20,
+            458,
+            710,
+            342,
+            f"Coordinator Mode — Tail Latency p99 (Concurrency {hi_c})",
+            coord_p99_sub,
+            "p99 Latency (ms) — Lower is Better",
+            cats,
+            p99_coord,
+            y_max_p99,
+            4,
+            "{:.0f}",
+        )
+        draw_grouped_bar_panel(
+            out,
+            750,
+            458,
+            710,
+            342,
+            f"Shard Mode — Tail Latency p99 (Concurrency {hi_c})",
+            f"1-hop local shard execution at concurrency {hi_c}; external drivers benefit from async coordinator mode",
+            "p99 Latency (ms) — Lower is Better",
+            cats,
+            p99_shard,
+            y_max_p99,
+            4,
+            "{:.0f}",
+        )
+    else:
+        is_coord = bool(p50_coord)
+        mode_lbl = "Coordinator Mode" if is_coord else "Shard Mode"
+        draw_grouped_bar_panel(
+            out,
+            20,
+            96,
+            w - 40,
+            342,
+            f"{mode_lbl} — Median Latency p50 (Concurrency {hi_c})",
+            "Median end-to-end Elasticsearch HTTP search latency",
+            "p50 Latency (ms) — Lower is Better",
+            cats,
+            p50_coord if is_coord else p50_shard,
+            y_max_p50,
+            4,
+            "{:.0f}",
+        )
+        draw_grouped_bar_panel(
+            out,
+            20,
+            458,
+            w - 40,
+            342,
+            f"{mode_lbl} — Tail Latency p99 (Concurrency {hi_c})",
+            coord_p99_sub if is_coord else f"Tail latency at concurrency {hi_c}",
+            "p99 Latency (ms) — Lower is Better",
+            cats,
+            p99_coord if is_coord else p99_shard,
+            y_max_p99,
+            4,
+            "{:.0f}",
+        )
 
     foot = (
         "All external_knn runs use zero-cache Lucene BKD intersection, binary/$vec (Redis AOF), u64 point IDs (Qdrant HTTPS/H2), "
-        "Int64 PK + Eventually (Milvus HTTPS), Phase-1 match-features + hex tensors (Vespa HTTPS/H2), and sequential isolated CPU pinning."
+        "Int64 PK + Eventually (Milvus HTTPS), Phase-1 match-features + hex tensors (Vespa HTTPS/H2), and sequential isolated runs."
     )
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
@@ -394,53 +566,109 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
 def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     cfg = data["config"]
     idx = data["indexing"]
+    rec = data["recall"]
     results = {(r["scenario"], r["concurrency"], r["engine"]): r for r in data["results"]}
     scenarios = list(dict.fromkeys(r["scenario"] for r in data["results"]))
     hi_c = pick_high_concurrency(results)
+    short_names = engine_short_labels(cfg)
+    has_coord, has_shard = detect_modes(results, scenarios, hi_c)
 
-    s_filt = match_scenario(scenarios, "3. Filtered")
-    s_live = match_scenario(scenarios, "6. Live Traffic")
+    # Pick up to two highlight stress scenarios present in this report (prefer Filtered 1% and Live Traffic, fallback to last 2)
+    live_rate = int(cfg.get("live_write_rate", 0) or 0)
+    highlight_specs: list[tuple[str, str]] = []
+    for pref, lbl in [
+        ("3. Filtered", "Filtered 1%"),
+        ("6. Live Traffic", f"Live {live_rate}w/s" if live_rate > 0 else "Live"),
+    ]:
+        match = next((s for s in scenarios if s.startswith(pref)), None)
+        if match:
+            highlight_specs.append((match, lbl))
+    if len(highlight_specs) < 2:
+        for pref, lbl in [("5. Hybrid Full", "Hybrid Full"), ("4. Hybrid (", "Hybrid"), ("1. Pure KNN", "Pure KNN")]:
+            match = next((s for s in scenarios if s.startswith(pref)), None)
+            if match and all(m != match for m, _ in highlight_specs):
+                highlight_specs.append((match, lbl))
+            if len(highlight_specs) >= 2:
+                break
 
-    present = [(ek, lbl) for ek, lbl in ENGINES_META if (s_filt, hi_c, f"{ek}_coord") in results]
-    short_names = {
-        "es": "ES 6c",
-        "es_matched": "ES 12c",
-        "redis": "Redis",
-        "qdrant": "Qdrant",
-        "milvus": "Milvus",
-        "vespa": "Vespa",
-    }
-
-    cats = [(short_names[ek], "Filtered 1%") for ek, _ in present] + [(short_names[ek], "Live 60w/s") for ek, _ in present]
-    coord_vals = [results[(s_filt, hi_c, f"{ek}_coord")]["qps"] for ek, _ in present] + [
-        results[(s_live, hi_c, f"{ek}_coord")]["qps"] for ek, _ in present
+    present = [
+        ek
+        for ek in ENGINE_KEYS
+        if all(
+            (not has_coord or lookup_result(results, s, hi_c, ek, "coord") is not None)
+            and (not has_shard or lookup_result(results, s, hi_c, ek, "shard") is not None)
+            for s, _ in highlight_specs
+        )
     ]
-    shard_vals = [results[(s_filt, hi_c, f"{ek}_shard")]["qps"] for ek, _ in present] + [
-        results[(s_live, hi_c, f"{ek}_shard")]["qps"] for ek, _ in present
-    ]
 
-    y_max = nice_axis_max(max(coord_vals + shard_vals) * 1.15, 4)
+    cats: list[tuple[str, str]] = []
+    coord_vals: list[float] = []
+    shard_vals: list[float] = []
+    for s_key, s_lbl in highlight_specs:
+        for ek in present:
+            cats.append((short_names[ek], s_lbl))
+            if has_coord:
+                coord_vals.append(lookup_result(results, s_key, hi_c, ek, "coord")["qps"])
+            if has_shard:
+                shard_vals.append(lookup_result(results, s_key, hi_c, ek, "shard")["qps"])
 
+    mode_series: list[tuple[str, str, list[float]]] = []
+    legend_items: list[tuple[str, str]] = []
+    if has_coord and coord_vals:
+        mode_series.append(("coord", "#2563eb", coord_vals))
+        legend_items.append(("Coordinator Mode (Async Global Top-k)", "#2563eb"))
+    if has_shard and shard_vals:
+        mode_series.append(("shard", "#f59e0b", shard_vals))
+        legend_items.append(("Shard Mode (1-Hop Local)", "#f59e0b"))
+
+    all_mode_vals = coord_vals + shard_vals
+    y_max = nice_axis_max((max(all_mode_vals) if all_mode_vals else 100.0) * 1.15, 4)
+
+    # Dynamic panel subtitle from actual highlight QPS values
+    panel_sub_parts = []
+    for s_key, s_lbl in highlight_specs:
+        mode_pref = "coord" if has_coord else "shard"
+        ext_present = [ek for ek in present if ek not in ("es", "es_matched")]
+        pool = ext_present if ext_present else present
+        if pool:
+            best_ek = max(pool, key=lambda ek: lookup_result(results, s_key, hi_c, ek, mode_pref)["qps"])
+            best_qps = lookup_result(results, s_key, hi_c, best_ek, mode_pref)["qps"]
+            panel_sub_parts.append(f"{s_lbl} external leader: {short_names[best_ek]} ({best_qps:.0f} QPS)")
+    left_sub = " · ".join(panel_sub_parts) if panel_sub_parts else "Throughput comparison across execution modes"
+
+    es_disk_mb = idx.get("es_knn_store_bytes", 0) / (1024 * 1024)
+    ext_disk_mb = idx.get("es_ext_store_bytes", 0) / (1024 * 1024)
+    disk_saved_pct = (1.0 - ext_disk_mb / es_disk_mb) * 100.0 if es_disk_mb > 0 and ext_disk_mb > 0 else 0.0
+
+    es_idx_s = float(idx.get("es_knn_index_sec", 0) or 0)
+    es_m_idx_s = float(idx.get("es_matched_knn_index_sec", 0) or 0)
+    ext_idx_s = float(idx.get("es_ext_index_sec", 0) or 0)
+    idx_speedup = es_idx_s / ext_idx_s if ext_idx_s > 0 and es_idx_s > 0 else 0.0
+
+    redis_idx_s = float(idx.get("redis_index_sec", 0) or 0)
+    redis_rss_mb = idx.get("redis_rss_memory_bytes", 0) / (1024 * 1024)
+    qdrant_idx_s = float(idx.get("qdrant_index_sec", 0) or 0)
+    qdrant_rss_mb = idx.get("qdrant_rss_memory_bytes", 0) / (1024 * 1024)
+    milvus_idx_s = float(idx.get("milvus_index_sec", 0) or 0)
+    milvus_rss_mb = idx.get("milvus_rss_memory_bytes", 0) / (1024 * 1024)
+    vespa_idx_s = float(idx.get("vespa_index_sec", 0) or 0)
+    vespa_deploy_s = float(idx.get("vespa_deploy_sec", 0) or 0)
+    vespa_alloc_mb = idx.get("vespa_allocated_memory_bytes", 0) / (1024 * 1024)
+
+    hl_title = " & ".join(lbl for _, lbl in highlight_specs) if highlight_specs else "Throughput"
     w, h = 1480, 545
-    out = svg_header(w, h, "Production Mode Tradeoff (Filtered 1% & Live Writes) & Elasticsearch Offload Savings")
+    out = svg_header(w, h, f"Production Mode Tradeoff ({hl_title}) & Elasticsearch Offload Savings")
     out.append(
-        f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Mode Tradeoff (Filtered 1% &amp; Live 60w/s) &amp; ES Offload Savings</text>'
+        f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Mode Tradeoff ({esc(hl_title)}) &amp; ES Offload Savings</text>'
     )
+    seg_mode = "1-seg ES" if cfg.get("force_merge") else "Multi-segment ES"
     subtitle = (
-        f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32 · Multi-segment ES · {cfg['shards']} shards · "
+        f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32 · {seg_mode} · {cfg['shards']} shards · "
         f"ES vector offload eliminates dense_vector from Lucene segments"
     )
     out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
 
-    draw_legend(
-        out,
-        420,
-        78,
-        [
-            ("Coordinator Mode (Async Global Top-k)", "#2563eb"),
-            ("Shard Mode (1-Hop Local)", "#f59e0b"),
-        ],
-    )
+    draw_legend(out, 420, 78, legend_items)
 
     draw_grouped_bar_panel(
         out,
@@ -448,11 +676,11 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
         96,
         810,
         410,
-        f"Coordinator vs. Shard Throughput at Concurrency {hi_c} (Production Stress Tests)",
-        "Async coordinator beats shard across every external driver; Qdrant leads external 1% filter (873 QPS), Redis/Vespa lead live writes",
+        f"Execution Mode Throughput at Concurrency {hi_c} (Production Stress Tests)",
+        left_sub,
         "Throughput (QPS) — Higher is Better",
         cats,
-        [("coord", "#2563eb", coord_vals), ("shard", "#f59e0b", shard_vals)],
+        mode_series,
         y_max,
         4,
         "{:.0f}",
@@ -461,25 +689,12 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     px, py, pw, ph = 850, 96, 610, 410
     out.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="10" fill="{COLORS["panel_bg"]}" stroke="{COLORS["border"]}" stroke-width="1"/>')
     out.append(f'  <text x="{px + 18}" y="{py + 26}" class="panel-title">Elasticsearch Offload Savings &amp; External Tier Footprint</text>')
-    out.append(f'  <text x="{px + 18}" y="{py + 43}" class="panel-sub">Vector-less ES index (20.2 MiB) shared identically by Redis, Qdrant, Milvus &amp; Vespa</text>')
-
-    es_disk_mb = idx["es_knn_store_bytes"] / (1024 * 1024)
-    ext_disk_mb = idx["es_ext_store_bytes"] / (1024 * 1024)
-    disk_saved_pct = (1.0 - ext_disk_mb / es_disk_mb) * 100.0 if es_disk_mb > 0 else 0.0
-
-    es_idx_s = idx["es_knn_index_sec"]
-    es_m_idx_s = idx.get("es_matched_knn_index_sec", 0.0)
-    ext_idx_s = idx["es_ext_index_sec"]
-    idx_speedup = es_idx_s / ext_idx_s if ext_idx_s > 0 else 0.0
-
-    redis_idx_s = idx["redis_index_sec"]
-    redis_rss_mb = idx["redis_rss_memory_bytes"] / (1024 * 1024)
-    qdrant_idx_s = idx["qdrant_index_sec"]
-    qdrant_rss_mb = idx["qdrant_rss_memory_bytes"] / (1024 * 1024)
-    milvus_idx_s = idx["milvus_index_sec"]
-    milvus_rss_mb = idx["milvus_rss_memory_bytes"] / (1024 * 1024)
-    vespa_idx_s = idx["vespa_index_sec"]
-    vespa_alloc_mb = idx["vespa_allocated_memory_bytes"] / (1024 * 1024)
+    offload_sub = (
+        f"Vector-less ES index ({ext_disk_mb:.1f} MiB) shared identically across external_knn drivers"
+        if ext_disk_mb > 0
+        else "Elasticsearch index storage and external vector tier memory footprint"
+    )
+    out.append(f'  <text x="{px + 18}" y="{py + 43}" class="panel-sub">{esc(offload_sub)}</text>')
 
     def hbar_section(sy: float, heading: str, badge_txt: str, badge_col: str, rows: list[tuple[str, float, float, str, str]]) -> None:
         out.append(f'  <text x="{px + 20}" y="{sy}" class="cat">{esc(heading)}</text>')
@@ -498,55 +713,80 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
             out.append(f'  <text x="{bar_x + bar_max_w + 8}" y="{ry + 11.5}" class="val">{esc(val_str)}</text>')
             ry += 22
 
-    hbar_section(
-        py + 70,
-        f"Elasticsearch Disk Size ({cfg['shards']} Shards, Multi-Seg)",
-        f"-{disk_saved_pct:.1f}% ES Disk",
-        COLORS["offload"],
-        [
-            ("ES Native (dense_vector)", es_disk_mb, es_disk_mb, COLORS["es"], f"{es_disk_mb:.1f} MiB"),
-            ("ES external_knn (no vec)", ext_disk_mb, es_disk_mb, COLORS["offload"], f"{ext_disk_mb:.1f} MiB"),
-        ],
-    )
+    disk_rows = []
+    max_disk = max(es_disk_mb, ext_disk_mb, 1.0)
+    if es_disk_mb > 0:
+        disk_rows.append(("ES Native (dense_vector)", es_disk_mb, max_disk, COLORS["es"], f"{es_disk_mb:.1f} MiB"))
+    if ext_disk_mb > 0:
+        disk_rows.append(("ES external_knn (no vec)", ext_disk_mb, max_disk, COLORS["offload"], f"{ext_disk_mb:.1f} MiB"))
+    if disk_rows:
+        disk_badge = f"-{disk_saved_pct:.1f}% ES Disk" if disk_saved_pct > 0 else f"{max_disk:.1f} MiB"
+        hbar_section(py + 70, f"Elasticsearch Disk Size ({cfg['shards']} Shards, {seg_mode})", disk_badge, COLORS["offload"], disk_rows)
 
-    idx_rows = [
-        ("ES Native 6c HNSW Build", es_idx_s, es_idx_s, COLORS["es"], f"{es_idx_s:.1f} s"),
-    ]
+    es_nodes = max(1, int(cfg.get("es_nodes", 3) or 3))
+    base_c = max(1, int(cfg.get("es_processors", 2) or 2)) * es_nodes
+    matched_c = int(cfg.get("es_matched_processors", (base_c // es_nodes) * 2) or ((base_c // es_nodes) * 2)) * es_nodes
+    max_es_idx = max(es_idx_s, es_m_idx_s, ext_idx_s, 1.0)
+    idx_rows = []
+    if es_idx_s > 0:
+        idx_rows.append((f"ES Native {base_c}c HNSW Build", es_idx_s, max_es_idx, COLORS["es"], f"{es_idx_s:.1f} s"))
     if es_m_idx_s > 0:
-        idx_rows.append(("ES Matched 12c HNSW Build", es_m_idx_s, es_idx_s, COLORS["es_matched"], f"{es_m_idx_s:.1f} s"))
-    idx_rows.append(("ES external_knn (text+id)", ext_idx_s, es_idx_s, COLORS["offload"], f"{ext_idx_s:.1f} s"))
+        idx_rows.append((f"ES Matched {matched_c}c HNSW Build", es_m_idx_s, max_es_idx, COLORS["es_matched"], f"{es_m_idx_s:.1f} s"))
+    if ext_idx_s > 0:
+        idx_rows.append(("ES external_knn (text+id)", ext_idx_s, max_es_idx, COLORS["offload"], f"{ext_idx_s:.1f} s"))
+    if idx_rows:
+        idx_badge = f"{idx_speedup:.1f}x Faster ES" if idx_speedup > 0 else f"{max_es_idx:.1f} s"
+        hbar_section(py + 148, f"Elasticsearch Bulk Indexing ({cfg['docs']:,} × {cfg['dims']}d)", idx_badge, COLORS["offload"], idx_rows)
 
-    hbar_section(
-        py + 148,
-        f"Elasticsearch Bulk Indexing ({cfg['docs']:,} × {cfg['dims']}d)",
-        f"{idx_speedup:.1f}x Faster ES",
-        COLORS["offload"],
-        idx_rows,
-    )
+    ext_tier_candidates = []
+    if redis_idx_s > 0:
+        ext_tier_candidates.append(("redis", f"Redis AOF ({redis_rss_mb/1024:.2f} GiB RSS)", redis_idx_s, redis_rss_mb))
+    if qdrant_idx_s > 0:
+        ext_tier_candidates.append(("qdrant", f"Qdrant ({qdrant_rss_mb:.0f} MiB RSS)", qdrant_idx_s, qdrant_rss_mb))
+    if milvus_idx_s > 0:
+        ext_tier_candidates.append(("milvus", f"Milvus ({milvus_rss_mb/1024:.2f} GiB RSS)", milvus_idx_s, milvus_rss_mb))
+    if vespa_idx_s > 0:
+        ext_tier_candidates.append(("vespa", f"Vespa ({vespa_alloc_mb/1024:.2f} GiB alloc*)", vespa_idx_s, vespa_alloc_mb))
 
-    max_ext_s = max(redis_idx_s, qdrant_idx_s, milvus_idx_s, vespa_idx_s)
-    hbar_section(
-        py + 248,
-        f"External Tier Ingest & RAM ({cfg['shards']} Shards, {cfg['dims']}d)",
-        f"{data['recall']['es_recall_at_10']*100:.0f}% Recall@10",
-        "#0f172a",
-        [
-            (f"Redis AOF ({redis_rss_mb/1024:.2f} GiB RSS)", redis_idx_s, max_ext_s, COLORS["redis"], f"{redis_idx_s:.1f} s"),
-            (f"Qdrant ({qdrant_rss_mb:.0f} MiB RSS — lowest!)", qdrant_idx_s, max_ext_s, COLORS["qdrant"], f"{qdrant_idx_s:.1f} s"),
-            (f"Milvus ({milvus_rss_mb/1024:.2f} GiB RSS)", milvus_idx_s, max_ext_s, COLORS["milvus"], f"{milvus_idx_s:.1f} s"),
-            (f"Vespa ({vespa_alloc_mb/1024:.2f} GiB alloc*)", vespa_idx_s, max_ext_s, COLORS["vespa"], f"{vespa_idx_s:.1f} s"),
-        ],
-    )
+    if ext_tier_candidates:
+        max_ext_s = max(v[2] for v in ext_tier_candidates)
+        ext_rows = [(lbl, sec, max_ext_s, COLORS[ek], f"{sec:.1f} s") for ek, lbl, sec, _ in ext_tier_candidates]
+        hbar_section(
+            py + 248,
+            f"External Tier Ingest & RAM ({cfg['shards']} Shards, {cfg['dims']}d)",
+            f"{format_recall_summary(rec)} Recall@10",
+            "#0f172a",
+            ext_rows,
+        )
 
-    out.append(
-        f'  <text x="{px + 20}" y="{py + ph - 12}" class="footnote">*Vespa Proton allocated memory (excludes container/configserver JVM heap; +71s app deploy).</text>'
-    )
+    if vespa_idx_s > 0:
+        deploy_note = f"; +{vespa_deploy_s:.0f}s app deploy" if vespa_deploy_s > 0 else ""
+        out.append(
+            f'  <text x="{px + 20}" y="{py + ph - 12}" class="footnote">*Vespa Proton allocated memory (excludes container/configserver JVM heap{deploy_note}).</text>'
+        )
 
-    foot = (
-        f"Production takeaway: Qdrant wins tight 1% filters (873 QPS) & RAM ({qdrant_rss_mb:.0f} MiB); "
-        f"Vespa HTTPS/H2 beats 12-CPU ES on Hybrid & Live p99 (169 vs 382 ms); "
-        f"Redis AOF leads unfiltered throughput (up to 1,050 QPS) at {redis_rss_mb/1024:.2f} GiB RAM but drops 5.2× on 1% range filters."
-    )
+    # Dynamic takeaway footnote computed strictly from JSON
+    takeaway_parts = []
+    mode_pref = "coord" if has_coord else "shard"
+    s_filt = next((s for s in scenarios if s.startswith("3. Filtered")), None)
+    s_live = next((s for s in scenarios if s.startswith("6. Live Traffic")), None)
+    ext_in_data = [ek for ek in present if ek not in ("es", "es_matched")]
+    if s_filt and ext_in_data:
+        f_best = max(ext_in_data, key=lambda ek: lookup_result(results, s_filt, hi_c, ek, mode_pref)["qps"])
+        f_qps = lookup_result(results, s_filt, hi_c, f_best, mode_pref)["qps"]
+        takeaway_parts.append(f"1% filter leader: {short_names[f_best]} ({f_qps:.0f} QPS)")
+    if s_live and present:
+        l_best = min(present, key=lambda ek: lookup_result(results, s_live, hi_c, ek, mode_pref)["p99_ms"])
+        l_p99 = lookup_result(results, s_live, hi_c, l_best, mode_pref)["p99_ms"]
+        takeaway_parts.append(f"Lowest live-traffic p99: {short_names[l_best]} ({l_p99:.0f} ms)")
+    if ext_tier_candidates:
+        low_ram = min((c for c in ext_tier_candidates if c[3] > 0), key=lambda c: c[3], default=None)
+        if low_ram:
+            ram_str = f"{low_ram[3]:.0f} MiB" if low_ram[3] < 1024 else f"{low_ram[3]/1024:.2f} GiB"
+            takeaway_parts.append(f"Lowest vector RAM: {short_names[low_ram[0]]} ({ram_str})")
+    if disk_saved_pct > 0 and idx_speedup > 0:
+        takeaway_parts.append(f"ES offload: -{disk_saved_pct:.1f}% ES disk, {idx_speedup:.1f}x faster ES indexing")
+    foot = "Production takeaway: " + " · ".join(takeaway_parts) + "." if takeaway_parts else "Production offload & execution mode comparison."
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
     out_path.write_text("\n".join(out), encoding="utf-8")

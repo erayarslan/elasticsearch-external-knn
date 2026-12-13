@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -43,6 +44,7 @@ import java.util.concurrent.TimeoutException;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
 
 @ThreadLeakFilters(defaultFilters = true, filters = ForkJoinCommonPoolThreadFilter.class)
 public class AsyncVespaClientTests extends ESTestCase {
@@ -463,6 +465,263 @@ public class AsyncVespaClientTests extends ESTestCase {
             assertThat(hits.ids()[0], equalTo(12345L));
             assertThat(vespa.lastRequest().body(), containsString("select matchfeatures from products"));
             assertFalse("presentation.summary must be omitted to skip Phase-2 fill", vespa.lastRequest().body().contains("presentation.summary"));
+        }
+    }
+
+    public void testLargeErrorAndOversizedResponseFailNonRetryablyWithoutFailover() throws Exception {
+        // H1: >4 KiB 400 error and >16 MiB 200 response must throw non-retryable VespaProtocolException without hitting node1
+        String bigErrorJson = "{\"error\":\"" + "x".repeat(8192) + "\"}";
+        byte[] huge2xx = ("{\"root\":{\"pad\":\"" + "a".repeat(VespaCodec.MAX_RESPONSE_BYTES + 1024) + "\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+
+        try (
+            MockVespaServer bad400 = MockVespaServer.http(req -> MockVespaServer.MockResponse.statusJson(400, bigErrorJson));
+            MockVespaServer backup = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 1L }, new double[] { 0.9d }, "ext_id")
+                )
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(bad400.baseUrl(), backup.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                false,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            ExecutionException ex = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+            assertThat(ex.getCause(), instanceOf(VespaProtocolException.class));
+            assertThat(ex.getCause().getMessage(), containsString("status [400]"));
+            assertThat(bad400.requestCount(), equalTo(1));
+            assertThat("Non-retryable 400 must not fail over", backup.requestCount(), equalTo(0));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        }
+
+        try (
+            MockVespaServer oversized = MockVespaServer.http(
+                req -> new MockVespaServer.MockResponse(200, huge2xx, "application/json")
+            );
+            MockVespaServer backup = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 2L }, new double[] { 0.9d }, "ext_id")
+                )
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(oversized.baseUrl(), backup.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(5),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                false,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            ExecutionException ex = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+            assertThat(ex.getCause(), instanceOf(VespaProtocolException.class));
+            assertThat(ex.getCause().getMessage(), containsString("exceeded maximum allowed size"));
+            assertThat(oversized.requestCount(), equalTo(1));
+            assertThat("Oversized 2xx must not fail over", backup.requestCount(), equalTo(0));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        }
+    }
+
+    public void testSoftTimeoutIsolationAndRejectedSchedulerAndLiveTransportReload() throws Exception {
+        // L8: soft_timeout=true permits timeout-only degradation when allow_partial_coverage=false,
+        // but still rejects non-timeout degradation (adaptive-timeout).
+        String softTimeoutJson = MockVespaServer.searchResponseJson(new long[] { 11L }, new double[] { 0.8d }, "ext_id", 70, true, null);
+        String nonTimeoutJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 70, "full": false, "degraded": { "non-ideal-state": true } },
+                "children": [
+                  { "id": "id:ns:doc::12", "relevance": 0.8, "fields": { "ext_id": 12 } }
+                ]
+              }
+            }
+            """;
+        VespaQueryOptions softTimeoutOpts = new VespaQueryOptions(null, null, null, null, null, null, null, null, null, null, true);
+
+        try (
+            MockVespaServer server = MockVespaServer.http(
+                req -> req.body().contains("soft_ok")
+                    ? MockVespaServer.MockResponse.okJson(softTimeoutJson)
+                    : MockVespaServer.MockResponse.okJson(nonTimeoutJson)
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(server.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                false, // allow_partial_coverage=false
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            KnnHitList ok = searchGlobalSync(client, "soft_ok", "embedding", new float[] { 1f }, 5, null, softTimeoutOpts);
+            assertThat(ok.size(), equalTo(1));
+            assertThat(ok.partialFailureMessage(), notNullValue());
+
+            ExecutionException err = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "other_schema", "embedding", new float[] { 1f }, 5, null, softTimeoutOpts)
+            );
+            assertThat(err.getCause(), instanceOf(VespaProtocolException.class));
+        }
+
+        // M11: rejected deadline scheduler fails fast instead of hanging indefinitely
+        ScheduledExecutorService shutdownScheduler = Executors.newSingleThreadScheduledExecutor();
+        shutdownScheduler.shutdownNow();
+        try (
+            MockVespaServer server = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 1L }, new double[] { 0.9d }, "ext_id")
+                )
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                shutdownScheduler,
+                List.of(server.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            ExecutionException ex = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+            assertThat(ex.getCause(), instanceOf(java.io.IOException.class));
+            assertThat(ex.getCause().getCause(), instanceOf(RejectedExecutionException.class));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        }
+
+        // H2: live updateSettings transport rebuild while a request is in flight must not fail the active request
+        CountDownLatch inFlightStarted = new CountDownLatch(1);
+        CountDownLatch releaseInFlight = new CountDownLatch(1);
+        try (
+            MockVespaServer server = MockVespaServer.http(req -> {
+                inFlightStarted.countDown();
+                try {
+                    releaseInFlight.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 55L }, new double[] { 0.9d }, "ext_id")
+                );
+            });
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(server.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(5),
+                TimeValue.timeValueSeconds(2),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            CompletableFuture<KnnHitList> inflight = new CompletableFuture<>();
+            client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, VespaQueryOptions.EMPTY, futureListener(inflight));
+            assertTrue(inFlightStarted.await(3, TimeUnit.SECONDS));
+
+            client.updateSettings(
+                List.of(server.baseUrl()),
+                VespaHttpVersion.HTTP_2,
+                TimeValue.timeValueSeconds(5),
+                TimeValue.timeValueSeconds(3),
+                16,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer"
+            );
+            releaseInFlight.countDown();
+            KnnHitList first = inflight.get(5, TimeUnit.SECONDS);
+            assertThat(first.size(), equalTo(1));
+            assertThat(first.ids()[0], equalTo(55L));
+
+            KnnHitList after = searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(after.size(), equalTo(1));
+            assertThat(after.ids()[0], equalTo(55L));
+        }
+
+        // M1: non-ASCII corrupted PEM in tls.ca_cert must fail validation instead of silently falling back to JVM truststore
+        try (SecureString corruptedPem = new SecureString("\u00e9\u00e9\u00e9".toCharArray())) {
+            expectThrows(IllegalArgumentException.class, () -> AsyncVespaClient.validateCredentials(null, corruptedPem));
         }
     }
 

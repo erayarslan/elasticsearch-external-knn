@@ -112,7 +112,7 @@ public final class RedisQueryOptions implements DriverQueryOptions {
                             "[external_knn.redis] [ef_runtime] must be an integer, got [" + token + "]"
                         );
                     }
-                    efRuntime = parser.intValue();
+                    efRuntime = parser.intValue(false);
                 } else if (HYBRID_POLICY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     if (token != XContentParser.Token.VALUE_STRING) {
                         throw new ParsingException(
@@ -205,8 +205,8 @@ public final class RedisQueryOptions implements DriverQueryOptions {
         }
         int parenDepth = 0;
         boolean inDoubleQuotes = false;
-        boolean inSingleQuotes = false;
         boolean inBraces = false;
+        boolean inTagWildcard = false;
         boolean inBrackets = false;
         boolean escaped = false;
         int len = filter.length();
@@ -232,11 +232,29 @@ public final class RedisQueryOptions implements DriverQueryOptions {
                     throw new IllegalArgumentException("[external_knn] Redis [filter] must not reference reserved [$vec]");
                 }
             }
+            if (inTagWildcard) {
+                if (c == '\'') {
+                    inTagWildcard = false;
+                } else if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"') {
+                    throw new IllegalArgumentException(
+                        "[external_knn] Redis [filter] contains disallowed unescaped character inside tag wildcard w'...'"
+                    );
+                }
+                continue;
+            }
             if (inBraces) {
                 if (c == '}') {
                     inBraces = false;
                 } else if (c == '{') {
                     throw new IllegalArgumentException("[external_knn] Redis [filter] must not contain nested unescaped '{'");
+                } else if ((c == 'w' || c == 'W') && i + 1 < len && filter.charAt(i + 1) == '\'') {
+                    char prev = i > 0 ? filter.charAt(i - 1) : '{';
+                    if (prev == '{' || prev == '|' || Character.isWhitespace(prev)) {
+                        inTagWildcard = true;
+                        i++;
+                        continue;
+                    }
+                    throw new IllegalArgumentException("[external_knn] Redis [filter] must escape quotes inside '{...}'");
                 } else if (c == '"' || c == '\'') {
                     throw new IllegalArgumentException("[external_knn] Redis [filter] must escape quotes inside '{...}'");
                 } else if (c == '(' || c == ')') {
@@ -260,16 +278,8 @@ public final class RedisQueryOptions implements DriverQueryOptions {
                 }
                 continue;
             }
-            if (inSingleQuotes) {
-                if (c == '\'') {
-                    inSingleQuotes = false;
-                }
-                continue;
-            }
             if (c == '"') {
                 inDoubleQuotes = true;
-            } else if (c == '\'') {
-                inSingleQuotes = true;
             } else if (c == '{') {
                 inBraces = true;
             } else if (c == '}') {
@@ -295,7 +305,7 @@ public final class RedisQueryOptions implements DriverQueryOptions {
         if (escaped) {
             throw new IllegalArgumentException("[external_knn] Redis [filter] must not end with trailing escape");
         }
-        if (inDoubleQuotes || inSingleQuotes) {
+        if (inDoubleQuotes || inTagWildcard) {
             throw new IllegalArgumentException("[external_knn] Redis [filter] has unclosed quote");
         }
         if (inBraces) {

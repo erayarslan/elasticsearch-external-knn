@@ -23,12 +23,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.plugin.externalknn.http.BoundedByteArraySubscriber;
+import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -36,18 +36,11 @@ import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.KeyStore;
 import java.security.MessageDigest;
-import java.security.cert.Certificate;
-import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,10 +49,9 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -69,7 +61,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Fully non-blocking Qdrant REST client built purely on JDK 21's {@link java.net.http.HttpClient}
@@ -115,7 +106,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
         String authScheme,
         @Nullable String apiKey,
         @Nullable byte[] caCertDigest,
-        HttpClient httpClient
+        HttpClientSupport.ClientLease clientLease
     ) {}
 
     private record QuerySpec(
@@ -164,15 +155,22 @@ public final class AsyncQdrantClient implements AutoCloseable {
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.threadContext = threadContext;
         this.scheduler = scheduler;
+        Objects.requireNonNull(httpVersion, "httpVersion must not be null");
+        Objects.requireNonNull(timeout, "timeout must not be null");
+        Objects.requireNonNull(connectTimeout, "connectTimeout must not be null");
+        Objects.requireNonNull(authHeader, "authHeader must not be null");
+        if (maxConcurrentRequests < 1) {
+            throw new IllegalArgumentException("maxConcurrentRequests must be >= 1, got [" + maxConcurrentRequests + "]");
+        }
 
         List<QdrantEndpoint> endpoints = parseNonEmptyEndpoints(endpointSpecs);
         String resolvedApiKey = extractOptionalApiKey(apiKey);
-        byte[] caCertPem = extractOptionalPemBytes(tlsCaCert);
+        byte[] caCertPem = HttpClientSupport.extractOptionalPemBytes(tlsCaCert);
         byte[] caDigest = caCertPem != null ? sha256(caCertPem) : null;
         SSLContext sslContext = null;
         try {
             if (caCertPem != null) {
-                sslContext = buildSslContextFromPem(caCertPem);
+                sslContext = HttpClientSupport.buildSslContextFromPem(caCertPem, "qdrant tls.ca_cert");
             }
         } finally {
             if (caCertPem != null) {
@@ -197,21 +195,21 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 defaultIndexedOnly,
                 defaultIdFromPointId,
                 normalizeOptional(defaultConsistency),
-                Objects.requireNonNull(authHeader, "authHeader must not be null"),
+                authHeader,
                 authScheme != null ? authScheme : "",
                 resolvedApiKey,
                 caDigest,
-                client
+                new HttpClientSupport.ClientLease(client)
             )
         );
     }
 
     public static void validateCredentials(@Nullable SecureString apiKey, @Nullable SecureString tlsCaCert) {
         extractOptionalApiKey(apiKey);
-        byte[] caCertPem = extractOptionalPemBytes(tlsCaCert);
+        byte[] caCertPem = HttpClientSupport.extractOptionalPemBytes(tlsCaCert);
         if (caCertPem != null) {
             try {
-                buildSslContextFromPem(caCertPem);
+                HttpClientSupport.buildSslContextFromPem(caCertPem, "qdrant tls.ca_cert");
             } finally {
                 Arrays.fill(caCertPem, (byte) 0);
             }
@@ -243,7 +241,12 @@ public final class AsyncQdrantClient implements AutoCloseable {
         String authScheme
     ) {
         List<QdrantEndpoint> endpoints = parseNonEmptyEndpoints(endpointSpecs);
-        HttpClient oldClientToRetire = null;
+        Objects.requireNonNull(httpVersion, "httpVersion must not be null");
+        Objects.requireNonNull(timeout, "timeout must not be null");
+        Objects.requireNonNull(connectTimeout, "connectTimeout must not be null");
+        Objects.requireNonNull(authHeader, "authHeader must not be null");
+        HttpClientSupport.ClientLease oldLeaseToRetire = null;
+        long prevTimeoutNanos = 0L;
         synchronized (configLock) {
             if (closed.get()) {
                 return;
@@ -251,12 +254,13 @@ public final class AsyncQdrantClient implements AutoCloseable {
             ConfigSnapshot prev = configRef.get();
             warnIfPlaintextApiKey(endpoints, prev.apiKey());
             boolean rebuildTransport = prev.httpVersion() != httpVersion || prev.connectTimeoutNanos() != connectTimeout.nanos();
-            HttpClient nextClient = prev.httpClient();
+            HttpClientSupport.ClientLease nextLease = prev.clientLease();
             if (rebuildTransport) {
-                SSLContext existingSsl = prev.httpClient().sslContext();
-                nextClient = buildHttpClient(httpVersion, connectTimeout.nanos(), prev.caCertDigest() != null ? existingSsl : null);
-                oldClientToRetire = prev.httpClient();
-                retiringClients.add(oldClientToRetire);
+                SSLContext existingSsl = prev.clientLease().client().sslContext();
+                HttpClient nextClient = buildHttpClient(httpVersion, connectTimeout.nanos(), prev.caCertDigest() != null ? existingSsl : null);
+                nextLease = new HttpClientSupport.ClientLease(nextClient);
+                oldLeaseToRetire = prev.clientLease();
+                prevTimeoutNanos = prev.timeoutNanos();
             }
             configRef.set(
                 new ConfigSnapshot(
@@ -276,20 +280,28 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     authScheme != null ? authScheme : "",
                     prev.apiKey(),
                     prev.caCertDigest(),
-                    nextClient
+                    nextLease
                 )
             );
         }
-        if (oldClientToRetire != null) {
-            retireClientGracefully(oldClientToRetire);
+        if (oldLeaseToRetire != null) {
+            HttpClientSupport.retireClientGracefully(
+                oldLeaseToRetire,
+                retiringClients,
+                scheduler,
+                prevTimeoutNanos,
+                "qdrant",
+                logger
+            );
         }
     }
 
     public void reloadCredentials(@Nullable SecureString apiKey, @Nullable SecureString tlsCaCert) {
         String resolvedApiKey = extractOptionalApiKey(apiKey);
-        byte[] caCertPem = extractOptionalPemBytes(tlsCaCert);
+        byte[] caCertPem = HttpClientSupport.extractOptionalPemBytes(tlsCaCert);
         byte[] nextDigest = caCertPem != null ? sha256(caCertPem) : null;
-        HttpClient oldClientToRetire = null;
+        HttpClientSupport.ClientLease oldLeaseToRetire = null;
+        long prevTimeoutNanos = 0L;
         try {
             synchronized (configLock) {
                 if (closed.get()) {
@@ -298,12 +310,15 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 ConfigSnapshot prev = configRef.get();
                 warnIfPlaintextApiKey(prev.endpoints(), resolvedApiKey);
                 boolean caChanged = Arrays.equals(prev.caCertDigest(), nextDigest) == false;
-                HttpClient nextClient = prev.httpClient();
+                HttpClientSupport.ClientLease nextLease = prev.clientLease();
                 if (caChanged) {
-                    SSLContext nextSsl = caCertPem != null ? buildSslContextFromPem(caCertPem) : null;
-                    nextClient = buildHttpClient(prev.httpVersion(), prev.connectTimeoutNanos(), nextSsl);
-                    oldClientToRetire = prev.httpClient();
-                    retiringClients.add(oldClientToRetire);
+                    SSLContext nextSsl = caCertPem != null
+                        ? HttpClientSupport.buildSslContextFromPem(caCertPem, "qdrant tls.ca_cert")
+                        : null;
+                    HttpClient nextClient = buildHttpClient(prev.httpVersion(), prev.connectTimeoutNanos(), nextSsl);
+                    nextLease = new HttpClientSupport.ClientLease(nextClient);
+                    oldLeaseToRetire = prev.clientLease();
+                    prevTimeoutNanos = prev.timeoutNanos();
                 }
                 configRef.set(
                     new ConfigSnapshot(
@@ -323,7 +338,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                         prev.authScheme(),
                         resolvedApiKey,
                         nextDigest,
-                        nextClient
+                        nextLease
                     )
                 );
             }
@@ -332,26 +347,15 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 Arrays.fill(caCertPem, (byte) 0);
             }
         }
-        if (oldClientToRetire != null) {
-            retireClientGracefully(oldClientToRetire);
-        }
-    }
-
-    private void retireClientGracefully(HttpClient oldClient) {
-        oldClient.shutdown();
-        if (scheduler != null) {
-            try {
-                scheduler.schedule(() -> {
-                    if (retiringClients.remove(oldClient)) {
-                        if (oldClient.isTerminated() == false) {
-                            oldClient.shutdownNow();
-                        }
-                    }
-                }, 5, TimeUnit.SECONDS);
-                return;
-            } catch (RuntimeException ignored) {
-                // Keep tracked in retiringClients until close()
-            }
+        if (oldLeaseToRetire != null) {
+            HttpClientSupport.retireClientGracefully(
+                oldLeaseToRetire,
+                retiringClients,
+                scheduler,
+                prevTimeoutNanos,
+                "qdrant",
+                logger
+            );
         }
     }
 
@@ -405,6 +409,8 @@ public final class AsyncQdrantClient implements AutoCloseable {
         boolean doScatterGather = shardId == null && cfg.scatterGather() && endpoints.size() > 1;
         int requiredPermits = doScatterGather ? endpoints.size() : 1;
 
+        Supplier<ThreadContext.StoredContext> restorableContext = threadContext != null ? threadContext.newRestorableContext(true) : null;
+
         if (tryAcquirePermits(requiredPermits, cfg.maxConcurrentRequests()) == false) {
             listener.onFailure(
                 new QdrantSaturatedException(
@@ -414,7 +420,6 @@ public final class AsyncQdrantClient implements AutoCloseable {
             return;
         }
 
-        Supplier<ThreadContext.StoredContext> restorableContext = threadContext != null ? threadContext.newRestorableContext(true) : null;
         AtomicBoolean completed = new AtomicBoolean(false);
         ActionListener<KnnHitList> guardedListener = new ActionListener<>() {
             @Override
@@ -506,7 +511,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 public void onResponse(KnnHitList hits) {
                     shardHits[idx] = hits;
                     if (remaining.decrementAndGet() == 0) {
-                        completeScatterGather(shardHits, shardErrors, allowPartialResults, spec.k(), listener);
+                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), listener);
                     }
                 }
 
@@ -514,7 +519,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 public void onFailure(Exception e) {
                     shardErrors[idx] = e;
                     if (remaining.decrementAndGet() == 0) {
-                        completeScatterGather(shardHits, shardErrors, allowPartialResults, spec.k(), listener);
+                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), listener);
                     }
                 }
             });
@@ -522,6 +527,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
     }
 
     private static void completeScatterGather(
+        List<QdrantEndpoint> endpoints,
         KnnHitList[] shardHits,
         Exception[] shardErrors,
         boolean allowPartialResults,
@@ -542,6 +548,13 @@ public final class AsyncQdrantClient implements AutoCloseable {
         if (failed == total || (failed > 0 && allowPartialResults == false)) {
             listener.onFailure(firstErr != null ? firstErr : new IOException("All Qdrant shards failed"));
             return;
+        }
+        if (failed > 0) {
+            for (int i = 0; i < total; i++) {
+                if (shardErrors[i] != null) {
+                    logger.warn("Qdrant scatter-gather shard [{}] failed (returning partial results)", endpoints.get(i), shardErrors[i]);
+                }
+            }
         }
         String partialWarning = failed > 0
             ? "Qdrant scatter-gather partial results (" + failed + "/" + total + " shards failed)"
@@ -765,8 +778,10 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 int status = responseInfo.statusCode();
                 boolean success = status >= 200 && status < 300;
                 BoundedByteArraySubscriber sub = new BoundedByteArraySubscriber(
+                    status,
                     success ? QdrantCodec.MAX_RESPONSE_BYTES : QdrantCodec.MAX_ERROR_BODY_BYTES,
-                    success
+                    success,
+                    QdrantProtocolException::new
                 );
                 activeSubscriberRef.set(sub);
                 if (timedOutByDeadline.get()) {
@@ -775,31 +790,56 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 return sub;
             };
 
-            CompletableFuture<HttpResponse<byte[]>> responseFuture = cfg.httpClient().sendAsync(httpRequest, bodyHandler);
+            CompletableFuture<HttpResponse<byte[]>> responseFuture = sendWithActiveLease(httpRequest, bodyHandler);
+            if (responseFuture == null) {
+                listener.onFailure(new ClientClosedException("Qdrant KNN client is closed"));
+                return;
+            }
 
-            ScheduledFuture<?> deadlineTask = scheduleDeadline(remainingNanos, () -> {
-                if (timedOutByDeadline.compareAndSet(false, true)) {
-                    Runnable abortAction = () -> {
-                        BoundedByteArraySubscriber sub = activeSubscriberRef.get();
-                        if (sub != null) {
-                            sub.abort(new TimeoutException("Qdrant HTTP response body timed out"));
+            final ScheduledFuture<?> deadlineTask;
+            try {
+                deadlineTask = scheduleDeadline(remainingNanos, () -> {
+                    if (timedOutByDeadline.compareAndSet(false, true)) {
+                        Runnable abortAction = () -> {
+                            BoundedByteArraySubscriber sub = activeSubscriberRef.get();
+                            if (sub != null) {
+                                sub.abort(new TimeoutException("Qdrant HTTP response body timed out"));
+                            }
+                            responseFuture.cancel(true);
+                        };
+                        try {
+                            executor.execute(abortAction);
+                        } catch (RuntimeException ignored) {
+                            abortAction.run();
                         }
-                        responseFuture.cancel(true);
-                    };
-                    try {
-                        executor.execute(abortAction);
-                    } catch (RuntimeException ignored) {
-                        abortAction.run();
                     }
+                });
+            } catch (RejectedExecutionException rex) {
+                BoundedByteArraySubscriber sub = activeSubscriberRef.get();
+                if (sub != null) {
+                    sub.abort(rex);
                 }
-            });
+                responseFuture.cancel(true);
+                listener.onFailure(new IOException("Qdrant deadline scheduler rejected request", rex));
+                return;
+            }
 
             responseFuture.whenComplete((response, throwable) -> {
                 if (deadlineTask != null) {
                     deadlineTask.cancel(false);
                 }
+                final KnnHitList hits;
                 try {
+                    BoundedByteArraySubscriber sub = activeSubscriberRef.get();
+                    if (sub != null && sub.overflowError() != null) {
+                        listener.onFailure(sub.overflowError());
+                        return;
+                    }
                     if (throwable != null) {
+                        if (sub != null && sub.truncatedBody() != null && (sub.statusCode() < 200 || sub.statusCode() >= 300)) {
+                            listener.onFailure(buildHttpStatusError(sub.statusCode(), sub.truncatedBody()));
+                            return;
+                        }
                         Exception failure = timedOutByDeadline.get()
                             ? new TimeoutException("Qdrant HTTP request timed out")
                             : unwrapAndTranslate(throwable);
@@ -810,30 +850,62 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     int status = response.statusCode();
                     byte[] bodyBytes = response.body();
                     if (status < 200 || status >= 300) {
-                        boolean retryableStatus = status == 502 || status == 503 || status == 504;
-                        String snippet = QdrantCodec.sanitizeErrorSnippet(bodyBytes);
-                        String message = snippet.isEmpty()
-                            ? "Qdrant HTTP error status [" + status + "]"
-                            : "Qdrant HTTP error status [" + status + "]: " + snippet;
-                        listener.onFailure(new QdrantProtocolException(message, status, retryableStatus));
+                        listener.onFailure(buildHttpStatusError(status, bodyBytes));
                         return;
                     }
 
-                    KnnHitList hits = QdrantCodec.parseQueryResponse(
+                    hits = QdrantCodec.parseQueryResponse(
                         bodyBytes,
                         spec.idField(),
                         spec.k(),
                         spec.idFromPointId(),
                         spec.metric()
                     );
-                    listener.onResponse(hits);
-                } catch (Throwable ex) {
-                    listener.onFailure(asException(ex));
+                } catch (Exception ex) {
+                    listener.onFailure(ex);
+                    return;
+                } catch (Error err) {
+                    listener.onFailure(new IllegalStateException("Qdrant fatal error: " + err.getClass().getSimpleName(), err));
+                    throw err;
                 }
+                listener.onResponse(hits);
             });
-        } catch (Throwable ex) {
-            listener.onFailure(asException(ex));
+        } catch (Exception ex) {
+            listener.onFailure(ex);
+        } catch (Error err) {
+            listener.onFailure(new IllegalStateException("Qdrant fatal error: " + err.getClass().getSimpleName(), err));
+            throw err;
         }
+    }
+
+    @Nullable
+    private CompletableFuture<HttpResponse<byte[]>> sendWithActiveLease(
+        HttpRequest httpRequest,
+        HttpResponse.BodyHandler<byte[]> bodyHandler
+    ) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (closed.get()) {
+                return null;
+            }
+            HttpClientSupport.ClientLease lease = configRef.get().clientLease();
+            if (lease.tryAcquireDispatch()) {
+                try {
+                    return lease.client().sendAsync(httpRequest, bodyHandler);
+                } finally {
+                    lease.releaseDispatch();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static QdrantProtocolException buildHttpStatusError(int status, @Nullable byte[] bodyBytes) {
+        boolean retryableStatus = status == 502 || status == 503 || status == 504;
+        String snippet = QdrantCodec.sanitizeErrorSnippet(bodyBytes);
+        String message = snippet.isEmpty()
+            ? "Qdrant HTTP error status [" + status + "]"
+            : "Qdrant HTTP error status [" + status + "]: " + snippet;
+        return new QdrantProtocolException(message, status, retryableStatus);
     }
 
     @Nullable
@@ -841,142 +913,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
         if (scheduler == null) {
             return null;
         }
-        try {
-            return scheduler.schedule(onTimeout, Math.max(1L, delayNanos), TimeUnit.NANOSECONDS);
-        } catch (RuntimeException ignored) {
-            return null;
-        }
-    }
-
-    private static final class BoundedByteArraySubscriber implements HttpResponse.BodySubscriber<byte[]> {
-        private final int maxBytes;
-        private final boolean failOnOverflow;
-        private final CompletableFuture<byte[]> bodyFuture = new CompletableFuture<>();
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(1024);
-        private final Object lock = new Object();
-        private volatile Flow.Subscription subscription;
-        private int totalBytes;
-        private boolean finished;
-
-        BoundedByteArraySubscriber(int maxBytes, boolean failOnOverflow) {
-            this.maxBytes = maxBytes;
-            this.failOnOverflow = failOnOverflow;
-        }
-
-        @Override
-        public CompletionStage<byte[]> getBody() {
-            return bodyFuture;
-        }
-
-        @Override
-        public void onSubscribe(Flow.Subscription sub) {
-            synchronized (lock) {
-                if (finished) {
-                    sub.cancel();
-                    return;
-                }
-                this.subscription = sub;
-            }
-            sub.request(Long.MAX_VALUE);
-        }
-
-        @Override
-        public void onNext(List<ByteBuffer> buffers) {
-            Flow.Subscription toCancel = null;
-            Throwable overflowError = null;
-            byte[] truncatedResult = null;
-            synchronized (lock) {
-                if (finished) {
-                    return;
-                }
-                for (ByteBuffer bb : buffers) {
-                    int remaining = bb.remaining();
-                    if (remaining <= 0) {
-                        continue;
-                    }
-                    if (totalBytes + remaining > maxBytes) {
-                        if (failOnOverflow) {
-                            finished = true;
-                            toCancel = subscription;
-                            overflowError = new QdrantProtocolException(
-                                "Qdrant response body exceeded maximum size [" + maxBytes + "] bytes"
-                            );
-                            break;
-                        } else {
-                            int allowed = maxBytes - totalBytes;
-                            if (allowed > 0) {
-                                appendBytes(bb, allowed);
-                                totalBytes += allowed;
-                            }
-                            finished = true;
-                            toCancel = subscription;
-                            truncatedResult = buffer.toByteArray();
-                            break;
-                        }
-                    }
-                    appendBytes(bb, remaining);
-                    totalBytes += remaining;
-                }
-            }
-            if (toCancel != null) {
-                toCancel.cancel();
-            }
-            if (overflowError != null) {
-                bodyFuture.completeExceptionally(overflowError);
-            } else if (truncatedResult != null) {
-                bodyFuture.complete(truncatedResult);
-            }
-        }
-
-        private void appendBytes(ByteBuffer bb, int count) {
-            if (bb.hasArray()) {
-                buffer.write(bb.array(), bb.arrayOffset() + bb.position(), count);
-                bb.position(bb.position() + count);
-            } else {
-                byte[] tmp = new byte[count];
-                bb.get(tmp);
-                buffer.write(tmp, 0, count);
-            }
-        }
-
-        @Override
-        public void onError(Throwable throwable) {
-            synchronized (lock) {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-            }
-            bodyFuture.completeExceptionally(throwable);
-        }
-
-        @Override
-        public void onComplete() {
-            byte[] result;
-            synchronized (lock) {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-                result = buffer.toByteArray();
-            }
-            bodyFuture.complete(result);
-        }
-
-        void abort(Throwable cause) {
-            Flow.Subscription toCancel;
-            synchronized (lock) {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-                toCancel = subscription;
-            }
-            if (toCancel != null) {
-                toCancel.cancel();
-            }
-            bodyFuture.completeExceptionally(cause);
-        }
+        return scheduler.schedule(onTimeout, Math.max(1L, delayNanos), TimeUnit.NANOSECONDS);
     }
 
     private static Exception unwrapAndTranslate(Throwable t) {
@@ -999,14 +936,14 @@ public final class AsyncQdrantClient implements AutoCloseable {
         if (cur instanceof Exception ex) {
             return ex;
         }
-        return new IOException("Qdrant HTTP request failed: " + cur.getClass().getSimpleName(), cur);
+        return new IllegalStateException("Qdrant HTTP request failed: " + cur.getClass().getSimpleName(), cur);
     }
 
     private static Exception asException(Throwable t) {
         if (t instanceof Exception ex) {
             return ex;
         }
-        return new IOException("Qdrant execution error: " + t.getClass().getSimpleName(), t);
+        return new IllegalStateException("Qdrant execution error: " + t.getClass().getSimpleName(), t);
     }
 
     private static boolean isRetryableFailure(Exception failure) {
@@ -1104,54 +1041,6 @@ public final class AsyncQdrantClient implements AutoCloseable {
         return value;
     }
 
-    @Nullable
-    private static byte[] extractOptionalPemBytes(@Nullable SecureString secret) {
-        if (secret == null || secret.length() == 0) {
-            return null;
-        }
-        var bb = StandardCharsets.UTF_8.encode(CharBuffer.wrap(secret.getChars()));
-        byte[] bytes = new byte[bb.remaining()];
-        bb.get(bytes);
-        if (bb.hasArray()) {
-            Arrays.fill(bb.array(), (byte) 0);
-        }
-        boolean allWhitespace = true;
-        for (byte b : bytes) {
-            if (b > 0x20) {
-                allWhitespace = false;
-                break;
-            }
-        }
-        if (allWhitespace) {
-            Arrays.fill(bytes, (byte) 0);
-            return null;
-        }
-        return bytes;
-    }
-
-    private static SSLContext buildSslContextFromPem(byte[] pemBytes) {
-        try {
-            CertificateFactory cf = CertificateFactory.getInstance("X.509");
-            Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
-            if (certs == null || certs.isEmpty()) {
-                throw new IllegalArgumentException("Qdrant tls.ca_cert contained no valid X.509 certificates");
-            }
-            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
-            ks.load(null, null);
-            int idx = 0;
-            for (Certificate cert : certs) {
-                ks.setCertificateEntry("qdrant-ca-" + (idx++), cert);
-            }
-            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            tmf.init(ks);
-            SSLContext sslContext = SSLContext.getInstance("TLS");
-            sslContext.init(null, tmf.getTrustManagers(), null);
-            return sslContext;
-        } catch (GeneralSecurityException | IOException ex) {
-            throw new IllegalArgumentException("Invalid Qdrant tls.ca_cert PEM bundle: " + ex.getMessage(), ex);
-        }
-    }
-
     private static byte[] sha256(byte[] data) {
         try {
             return MessageDigest.getInstance("SHA-256").digest(data);
@@ -1167,17 +1056,12 @@ public final class AsyncQdrantClient implements AutoCloseable {
             if (closed.compareAndSet(false, true) == false) {
                 return;
             }
-            toClose.add(configRef.get().httpClient());
+            HttpClientSupport.ClientLease activeLease = configRef.get().clientLease();
+            activeLease.markRetired();
+            toClose.add(activeLease.client());
             toClose.addAll(retiringClients);
             retiringClients.clear();
         }
-        for (HttpClient client : toClose) {
-            client.shutdownNow();
-            try {
-                client.awaitTermination(Duration.ofSeconds(2));
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        HttpClientSupport.closeAllClients(toClose, 2_000L, "qdrant", logger);
     }
 }

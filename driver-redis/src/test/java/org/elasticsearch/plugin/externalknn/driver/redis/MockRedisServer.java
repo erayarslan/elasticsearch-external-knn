@@ -328,6 +328,25 @@ public final class MockRedisServer implements Closeable {
     public record SentinelMasterEntry(String name, RedisEndpoint endpoint, String flags) {}
 
     /**
+     * Helper to build a RESP2 {@code SENTINEL MASTER <name>} flat key-value reply with explicit flags.
+     */
+    public static byte[] encodeSentinelMasterReply(SentinelMasterEntry m) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeLine(out, "*10");
+        writeBulk(out, "name");
+        writeBulk(out, m.name());
+        writeBulk(out, "ip");
+        writeBulk(out, m.endpoint().host());
+        writeBulk(out, "port");
+        writeBulk(out, Integer.toString(m.endpoint().port()));
+        writeBulk(out, "flags");
+        writeBulk(out, m.flags());
+        writeBulk(out, "role-reported");
+        writeBulk(out, "master");
+        return out.toByteArray();
+    }
+
+    /**
      * Helper to build a RESP2 {@code SENTINEL MASTERS} reply with explicit per-master flags.
      */
     public static byte[] encodeSentinelMastersReply(List<SentinelMasterEntry> masters) {

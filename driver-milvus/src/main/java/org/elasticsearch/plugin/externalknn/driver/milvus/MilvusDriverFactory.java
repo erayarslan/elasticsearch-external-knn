@@ -53,7 +53,21 @@ public final class MilvusDriverFactory implements KnnDriverFactory {
     @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
         List<String> endpoints = MilvusDriverSettings.resolveEndpoints(providerName, providerSettings);
-        MilvusEndpoint.parseList(endpoints);
+        List<MilvusEndpoint> parsed = MilvusEndpoint.parseList(endpoints);
+        boolean scatterGather = MilvusDriverSettings.SCATTER_GATHER.getConcreteSettingForNamespace(providerName).get(providerSettings);
+        int maxConcurrent = MilvusDriverSettings.MAX_CONCURRENT_REQUESTS.getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        if (scatterGather && parsed.size() > maxConcurrent) {
+            throw new IllegalArgumentException(
+                "Milvus provider ["
+                    + providerName
+                    + "] max_concurrent_requests ["
+                    + maxConcurrent
+                    + "] must be >= endpoint count ["
+                    + parsed.size()
+                    + "] when scatter_gather is enabled"
+            );
+        }
     }
 
     @Override

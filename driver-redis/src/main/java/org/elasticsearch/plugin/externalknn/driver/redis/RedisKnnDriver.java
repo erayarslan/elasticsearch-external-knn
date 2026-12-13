@@ -74,6 +74,9 @@ public final class RedisKnnDriver implements KnnDriver {
             this.client = new AsyncRedisKnnClient(
                 context.executor(),
                 context.threadContext(),
+                context.scheduler(),
+                context.maxWorkerThreads(),
+                context.dnsPermits(),
                 RedisDriverSettings.HOST.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 RedisDriverSettings.PORT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 RedisDriverSettings.NODES.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
@@ -136,6 +139,16 @@ public final class RedisKnnDriver implements KnnDriver {
         if (request.index().indexOf('*') >= 0) {
             throw new DriverQueryValidationException(
                 "[external_knn] Redis [index] must not contain wildcard '*'"
+            );
+        }
+        if (request.vectorField().indexOf('*') >= 0) {
+            throw new DriverQueryValidationException(
+                "[external_knn] Redis [field] must not contain wildcard '*'"
+            );
+        }
+        if (request.idField().indexOf('*') >= 0) {
+            throw new DriverQueryValidationException(
+                "[external_knn] Redis [id_field] must not contain wildcard '*'"
             );
         }
         String rawFilter = request.filter();

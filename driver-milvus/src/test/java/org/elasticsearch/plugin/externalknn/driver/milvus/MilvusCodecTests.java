@@ -18,8 +18,10 @@ package org.elasticsearch.plugin.externalknn.driver.milvus;
 
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.spi.BackendProtocolException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -201,5 +203,83 @@ public class MilvusCodecTests extends ESTestCase {
                 assertThat(fromJson, equalTo(orig));
             }
         }
+    }
+
+    public void testHardenedProtocolClassificationExactIdsAndValidation() throws Exception {
+        // H7: MilvusProtocolException must extend BackendProtocolException
+        assertTrue(new MilvusProtocolException("bad") instanceof BackendProtocolException);
+
+        // H8: Long.MAX_VALUE succeeds; > Long.MAX_VALUE, float IDs, VarChar PKs, and negative PKs throw MilvusProtocolException
+        String maxLongJson = "{\"code\":0,\"data\":[{\"id\":9223372036854775807,\"distance\":0.5}]}";
+        KnnHitList maxLongHits = MilvusCodec.parseSearchResponse(
+            maxLongJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            true,
+            DistanceMetric.COSINE
+        );
+        assertThat(maxLongHits.ids()[0], equalTo(Long.MAX_VALUE));
+
+        String overflowIdJson = "{\"code\":0,\"data\":[{\"id\":9223372036854775808,\"distance\":0.5}]}";
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse(overflowIdJson.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+        String floatIdJson = "{\"code\":0,\"data\":[{\"id\":9007199254740993.0,\"distance\":0.5}]}";
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse(floatIdJson.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+        String uuidPkJson = "{\"code\":0,\"data\":[{\"id\":\"uuid-abc\",\"distance\":0.5}]}";
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse(uuidPkJson.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+        String negativePkJson = "{\"code\":0,\"data\":[{\"id\":-5,\"distance\":0.5}]}";
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse(negativePkJson.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+
+        // L6: non-numeric code and non-array data rejected
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse("{\"code\":\"0\",\"data\":[]}".getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+        expectThrows(
+            MilvusProtocolException.class,
+            () -> MilvusCodec.parseSearchResponse("{\"code\":0,\"data\":{}}".getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+
+        // L6: mismatched nesting ([)] rejected; > 64 partitions rejected in XContent; float ef rejected
+        expectThrows(IllegalArgumentException.class, () -> MilvusQueryOptions.validateFilterExpression("a in ([1, 2)]"));
+        StringBuilder tooManyParts = new StringBuilder("{\"partition_names\":[");
+        for (int i = 0; i <= MilvusQueryOptions.MAX_PARTITIONS; i++) {
+            if (i > 0) tooManyParts.append(',');
+            tooManyParts.append("\"p").append(i).append('"');
+        }
+        tooManyParts.append("]}");
+        try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, tooManyParts.toString())) {
+            assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            expectThrows(Exception.class, () -> MilvusQueryOptions.fromXContent(p));
+        }
+        try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, "{\"ef\": 64.5}")) {
+            assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            expectThrows(Exception.class, () -> MilvusQueryOptions.fromXContent(p));
+        }
+
+        // M7: scatter_gather with max_concurrent_requests < endpoints.size() rejected at config validation
+        MilvusDriverFactory factory = new MilvusDriverFactory();
+        Settings badScatter = Settings.builder()
+            .putList("external_knn.providers.m1.endpoints", "http://127.0.0.1:19530", "http://127.0.0.1:19531")
+            .put("external_knn.providers.m1.scatter_gather", true)
+            .put("external_knn.providers.m1.max_concurrent_requests", 1)
+            .build();
+        expectThrows(IllegalArgumentException.class, () -> factory.validateProviderSettings("m1", badScatter));
+
+        // Score converter non-finite edge cases return 0.0f
+        assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.COSINE, Double.NaN), equalTo(0.0f));
+        assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.L2, Double.POSITIVE_INFINITY), equalTo(0.0f));
+        assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.IP, Double.NEGATIVE_INFINITY), equalTo(0.0f));
     }
 }

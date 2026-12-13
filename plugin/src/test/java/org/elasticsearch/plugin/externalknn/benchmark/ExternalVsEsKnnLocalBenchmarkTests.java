@@ -356,4 +356,42 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
         assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field in_stock type bool"));
         assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field price type float"));
     }
+
+    public void testRedisHybridPolicyCustomEsLabelAndResponseHealthValidation() throws Exception {
+        ExternalVsEsKnnLocalBenchmark.Config defaults = ExternalVsEsKnnLocalBenchmark.Config.parse(new String[0]);
+        assertNull("default --redis-hybrid-policy must be auto (null)", defaults.redisHybridPolicy());
+
+        ExternalVsEsKnnLocalBenchmark.Config batches = ExternalVsEsKnnLocalBenchmark.Config.parse(
+            new String[] { "--redis-hybrid-policy=batches", "--es-label=baseline", "--modes=coordinator,shard", "--docs=100" }
+        );
+        assertThat(batches.redisHybridPolicy(), equalTo("batches"));
+        assertTrue(batches.isEsEngineLabel("baseline_coord"));
+        assertTrue(batches.isEsEngineLabel("baseline_shard"));
+        assertFalse(batches.isEsEngineLabel("redis_coord"));
+
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--redis-hybrid-policy=bogus" })
+        );
+
+        // Structured _shards.failed check rejects failed shards even if doc source contains "failed":0
+        ExternalVsEsKnnLocalBenchmark.verifySearchResponseHealthy(
+            "{\"took\":1,\"timed_out\":false,\"_shards\":{\"total\":3,\"successful\":3,\"skipped\":0,\"failed\":0},\"hits\":{\"hits\":[]}}",
+            "redis_coord"
+        );
+        expectThrows(
+            IllegalStateException.class,
+            () -> ExternalVsEsKnnLocalBenchmark.verifySearchResponseHealthy(
+                "{\"took\":1,\"timed_out\":false,\"_shards\":{\"total\":3,\"successful\":2,\"failed\":1},\"hits\":{\"hits\":[{\"_source\":{\"note\":\"\\\"failed\\\":0\"}}]}}",
+                "redis_coord"
+            )
+        );
+        expectThrows(
+            IllegalStateException.class,
+            () -> ExternalVsEsKnnLocalBenchmark.verifySearchResponseHealthy(
+                "{\"took\":1,\"timed_out\":true,\"_shards\":{\"total\":3,\"successful\":3,\"failed\":0},\"hits\":{\"hits\":[]}}",
+                "redis_coord"
+            )
+        );
+    }
 }

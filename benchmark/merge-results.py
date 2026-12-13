@@ -40,11 +40,33 @@ def engine_rank(name: str) -> int:
         return len(ENGINE_ORDER)
 
 
-def merge_reports(parts: list[dict], cpu_pin_override: str = "") -> dict:
+PARITY_CONFIG_KEYS = (
+    "docs",
+    "dims",
+    "clusters",
+    "shards",
+    "hnsw_m",
+    "ef_construction",
+    "ef_search",
+    "force_merge",
+    "live_write_rate",
+)
+
+
+def merge_reports(parts: list[dict], cpu_pin_override: str = "", allow_config_mismatch: bool = False) -> dict:
     if not parts:
         raise ValueError("At least one partial JSON report is required")
 
     first_cfg = parts[0]["config"]
+    if not allow_config_mismatch:
+        for idx, p in enumerate(parts[1:], start=1):
+            cfg = p["config"]
+            for key in PARITY_CONFIG_KEYS:
+                if first_cfg.get(key) != cfg.get(key):
+                    raise ValueError(
+                        f"Benchmark config mismatch for [{key}] between part 0 ({first_cfg.get(key)!r}) "
+                        f"and part {idx} ({cfg.get(key)!r}); pass --allow-config-mismatch to override"
+                    )
     merged_engines: list[str] = []
     for p in parts:
         for eng in p["config"].get("engines", []):
@@ -56,11 +78,21 @@ def merge_reports(parts: list[dict], cpu_pin_override: str = "") -> dict:
     merged_cfg["engines"] = merged_engines
     merged_cfg["execution_strategy"] = "sequential_isolated"
     merged_cfg["redis_masters"] = max((p["config"].get("redis_masters", 0) for p in parts), default=0)
+    redis_policies = [p["config"].get("redis_hybrid_policy") for p in parts if p["config"].get("redis_masters", 0) > 0 and p["config"].get("redis_hybrid_policy")]
+    if redis_policies:
+        merged_cfg["redis_hybrid_policy"] = redis_policies[-1]
     merged_cfg["qdrant_nodes"] = max((p["config"].get("qdrant_nodes", 0) for p in parts), default=0)
     merged_cfg["vespa_nodes"] = max((p["config"].get("vespa_nodes", 0) for p in parts), default=0)
     merged_cfg["vespa_shard_aligned"] = any(p["config"].get("vespa_shard_aligned", False) for p in parts)
     merged_cfg["milvus_nodes"] = max((p["config"].get("milvus_nodes", 0) for p in parts), default=0)
     merged_cfg["tls_enabled"] = any(p["config"].get("tls_enabled", False) for p in parts)
+    achieved_wps = [
+        p["config"].get("live_write_achieved_wps", 0.0)
+        for p in parts
+        if p["config"].get("live_write_achieved_wps", 0.0) > 0
+    ]
+    if achieved_wps:
+        merged_cfg["live_write_achieved_wps"] = round(sum(achieved_wps) / len(achieved_wps), 2)
 
     # Preserve base es_processors (from non-matched parts) and record es_matched_processors separately
     base_procs = [
@@ -127,6 +159,7 @@ def merge_reports(parts: list[dict], cpu_pin_override: str = "") -> dict:
     if matched_parts:
         mp_idx = matched_parts[0].get("indexing", {})
         merged_idx["es_matched_knn_index_sec"] = mp_idx.get("es_knn_index_sec", 0)
+        merged_idx["es_matched_knn_forcemerge_sec"] = mp_idx.get("es_knn_forcemerge_sec", 0)
         merged_idx["es_matched_knn_store_bytes"] = mp_idx.get("es_knn_store_bytes", 0)
 
     # Merge recall metrics
@@ -199,11 +232,18 @@ def print_summary_table(merged: dict) -> None:
         elif eng == "es_matched_shard":
             es_matched_qps[(r["scenario"], r["concurrency"], "shard")] = r["qps"]
 
+    cfg = merged.get("config", {})
+    es_nodes = max(1, int(cfg.get("es_nodes", 3) or 3))
+    base_procs = max(1, int(cfg.get("es_processors", 2) or 2))
+    matched_procs = int(cfg.get("es_matched_processors", base_procs * 2) or (base_procs * 2))
+    base_hdr = f"vs ES({base_procs * es_nodes}c)"
+    matched_hdr = f"vs ES({matched_procs * es_nodes}c)"
+
     print()
     print("================================================================================================================")
     print("  PRODUCTION SEQUENTIAL-ISOLATED BENCHMARK SUMMARY (1 active competitor at a time)")
     print("================================================================================================================")
-    print("| Scenario | Conc | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | vs ES(6c) | vs ES(12c) |")
+    print(f"| Scenario | Conc | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | {base_hdr} | {matched_hdr} |")
     print("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in results:
         eng = r["engine"]
@@ -227,20 +267,26 @@ def print_summary_table(merged: dict) -> None:
 def main() -> None:
     args = sys.argv[1:]
     cpu_pin_override = ""
+    allow_mismatch = False
     filtered: list[str] = []
     for a in args:
         if a.startswith("--cpu-pin-info="):
             cpu_pin_override = a.split("=", 1)[1]
+        elif a == "--allow-config-mismatch":
+            allow_mismatch = True
         else:
             filtered.append(a)
     if len(filtered) < 2:
-        print("Usage: merge-results.py [--cpu-pin-info=...] <output_json> <part1.json> [part2.json ...]", file=sys.stderr)
+        print(
+            "Usage: merge-results.py [--cpu-pin-info=...] [--allow-config-mismatch] <output_json> <part1.json> [part2.json ...]",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     out_path = Path(filtered[0])
     part_paths = [Path(p) for p in filtered[1:]]
     parts = [json.loads(p.read_text(encoding="utf-8")) for p in part_paths]
-    merged = merge_reports(parts, cpu_pin_override=cpu_pin_override)
+    merged = merge_reports(parts, cpu_pin_override=cpu_pin_override, allow_config_mismatch=allow_mismatch)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     print_summary_table(merged)

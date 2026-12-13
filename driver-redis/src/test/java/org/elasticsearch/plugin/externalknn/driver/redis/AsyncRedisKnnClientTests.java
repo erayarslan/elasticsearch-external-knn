@@ -513,7 +513,9 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             );
             MockRedisServer sentinel = new MockRedisServer(args -> {
                 if (sentinelCalls.incrementAndGet() == 1) {
-                    return MockRedisServer.encodeSentinelMasterAddrReply(masterEp.get());
+                    return MockRedisServer.encodeSentinelMasterReply(
+                        new MockRedisServer.SentinelMasterEntry("mymaster", masterEp.get(), "master")
+                    );
                 }
                 // Simulate Sentinel outage (blackhole) on subsequent refresh attempts
                 try {

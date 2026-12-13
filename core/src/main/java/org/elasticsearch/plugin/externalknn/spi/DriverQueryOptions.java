@@ -37,6 +37,14 @@ public interface DriverQueryOptions extends Writeable {
     String driverType();
 
     /**
+     * JSON field name under {@code external_knn} used to serialize this driver's option block.
+     * Defaults to {@link #driverType()}, matching {@link KnnDriverFactory#queryOptionFieldName()}.
+     */
+    default String queryOptionFieldName() {
+        return driverType();
+    }
+
+    /**
      * Writes the inner fields of this driver's option block (between {@code startObject} and {@code endObject}).
      */
     void writeXContentFields(XContentBuilder builder, ToXContent.Params params) throws IOException;

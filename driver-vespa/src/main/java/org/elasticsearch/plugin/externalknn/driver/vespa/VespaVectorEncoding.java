@@ -22,6 +22,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Wire encoding format for query tensors sent in Vespa's {@code input.query(<tensor>)} field.
@@ -48,9 +49,14 @@ public enum VespaVectorEncoding implements Writeable {
      * Encodes a {@code float[]} into Vespa's big-endian IEEE-754 hexadecimal tensor string.
      */
     public static String encodeHex(float[] vector) {
+        Objects.requireNonNull(vector, "vector must not be null");
         char[] out = new char[vector.length * 8];
         int pos = 0;
-        for (float f : vector) {
+        for (int i = 0; i < vector.length; i++) {
+            float f = vector[i];
+            if (Float.isFinite(f) == false) {
+                throw new IllegalArgumentException("Vector contains non-finite value [" + f + "] at index [" + i + "]");
+            }
             int bits = Float.floatToRawIntBits(f);
             out[pos++] = HEX_DIGITS[(bits >>> 28) & 0xF];
             out[pos++] = HEX_DIGITS[(bits >>> 24) & 0xF];

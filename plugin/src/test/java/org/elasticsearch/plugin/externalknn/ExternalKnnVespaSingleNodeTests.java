@@ -17,10 +17,12 @@
 package org.elasticsearch.plugin.externalknn;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisQueryOptions;
@@ -40,6 +42,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -48,7 +51,12 @@ import org.elasticsearch.xcontent.XContentType;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.containsString;
@@ -67,6 +75,7 @@ public class ExternalKnnVespaSingleNodeTests extends ESSingleNodeTestCase {
     private final MockVespaServer[] vespaShards = new MockVespaServer[3];
     private final AtomicBoolean failShard1 = new AtomicBoolean(false);
     private final AtomicBoolean partialCoverageMode = new AtomicBoolean(false);
+    private final AtomicBoolean matchFeaturesMode = new AtomicBoolean(false);
     private final long[] shardRepresentativeId = new long[3];
 
     @Override
@@ -82,6 +91,15 @@ public class ExternalKnnVespaSingleNodeTests extends ESSingleNodeTestCase {
                     return MockVespaServer.MockResponse.okJson(
                         MockVespaServer.searchResponseJson(new long[0], new double[0], "ext_id")
                     );
+                }
+                if (matchFeaturesMode.get()) {
+                    String mfJson = "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":["
+                        + "{\"id\":\"index:products/0/abc\",\"relevance\":"
+                        + (0.90d - (shardIdx * 0.10d))
+                        + ",\"fields\":{\"matchfeatures\":{\"attribute(ext_id)\":"
+                        + repId
+                        + ".0}}}]}}";
+                    return MockVespaServer.MockResponse.okJson(mfJson);
                 }
                 if (partialCoverageMode.get()) {
                     return MockVespaServer.MockResponse.okJson(
@@ -370,6 +388,146 @@ public class ExternalKnnVespaSingleNodeTests extends ESSingleNodeTestCase {
             () -> service
         );
         expectThrows(IllegalArgumentException.class, () -> client().prepareSearch("catalog").setQuery(metricNotAllowedOnVespa).get());
+
+        // 7. Partial coverage emits degradation headers in BOTH coordinator and shard modes (H4, H16)
+        partialCoverageMode.set(true);
+        try {
+            ExternalKnnQueryBuilder partialCoord = new ExternalKnnQueryBuilder(
+                "vespa_main",
+                "products",
+                "embedding",
+                new float[] { 1.0f, 0.0f },
+                "ext_id",
+                10,
+                "catalog",
+                null,
+                null,
+                true,
+                ExecutionMode.COORDINATOR,
+                null,
+                () -> service
+            );
+            Map<String, List<String>> coordHeaders = executeCapturingHeaders(
+                new SearchSourceBuilder().query(partialCoord).size(10)
+            );
+            assertThat(coordHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+            assertFalse(coordHeaders.get(ExternalKnnService.WARNING_HEADER).isEmpty());
+            assertTrue(coordHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0).contains("partial"));
+
+            ExternalKnnQueryBuilder partialShard = new ExternalKnnQueryBuilder(
+                "vespa_main",
+                "products",
+                "embedding",
+                new float[] { 1.0f, 0.0f },
+                "ext_id",
+                10,
+                null,
+                null,
+                null,
+                true,
+                ExecutionMode.SHARD,
+                null,
+                () -> service
+            );
+            Map<String, List<String>> shardPartialHeaders = executeCapturingHeaders(
+                new SearchSourceBuilder().query(partialShard).size(10)
+            );
+            assertThat("shard-mode partial coverage must propagate X-External-Knn-Degraded", shardPartialHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+            assertFalse(shardPartialHeaders.get(ExternalKnnService.WARNING_HEADER).isEmpty());
+        } finally {
+            partialCoverageMode.set(false);
+        }
+
+        // 8. Shard-mode outage with fallback_on_error=true emits sanitized degradation headers (H4).
+        //    Route deterministically to the failing shard 1 so ES's single-shard ThreadContext carries
+        //    shard 1's response headers without racing against healthy sibling shards.
+        failShard1.set(true);
+        try {
+            Map<String, List<String>> shardFailHeaders = executeCapturingHeaders(
+                new SearchSourceBuilder().query(fallbackShardQuery).size(10),
+                Long.toString(shardRepresentativeId[1])
+            );
+            assertThat("shard-mode fallback must emit X-External-Knn-Degraded", shardFailHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+            String shardReason = shardFailHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0);
+            assertTrue("expected backend protocol error in shard degradation header: " + shardReason, shardReason.contains("backend protocol error"));
+            assertFalse(shardReason.contains("10.99.88.77"));
+            assertFalse(shardReason.contains("internal_vespa_secret"));
+        } finally {
+            failShard1.set(false);
+        }
+
+        // 9. id_from_match_features=true Phase-1-only extraction end-to-end (H16)
+        matchFeaturesMode.set(true);
+        try {
+            resetAll();
+            ExternalKnnQueryBuilder mfQuery = new ExternalKnnQueryBuilder(
+                "vespa_main",
+                "products",
+                "embedding",
+                new float[] { 1.0f, 0.0f },
+                "ext_id",
+                10,
+                null,
+                null,
+                null,
+                false,
+                ExecutionMode.SHARD,
+                new VespaQueryOptions("semantic_hnsw", "q", null, null, null, null, true, null, null, null, null),
+                () -> service
+            );
+            assertResponse(client().prepareSearch("catalog").setQuery(mfQuery).setSize(10), mfResp -> {
+                assertThat(mfResp.getFailedShards(), equalTo(0));
+                assertThat(mfResp.getHits().getHits().length, equalTo(3));
+                assertThat(mfResp.getHits().getAt(0).getId(), equalTo(Long.toString(shardRepresentativeId[0])));
+            });
+            for (int s = 0; s < 3; s++) {
+                assertThat(vespaShards[s].lastRequest().body(), containsString("select matchfeatures from products"));
+                assertFalse(vespaShards[s].lastRequest().body().contains("presentation.summary"));
+            }
+        } finally {
+            matchFeaturesMode.set(false);
+        }
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(SearchSourceBuilder source) throws Exception {
+        return executeCapturingHeaders(source, null);
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(SearchSourceBuilder source, String routing) throws Exception {
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>();
+            Map<String, List<String>> responseHeaders = new ConcurrentHashMap<>();
+            var req = client().prepareSearch("catalog").setSource(source);
+            if (routing != null) {
+                req.setRouting(routing);
+            }
+            req.execute(new ActionListener<>() {
+                @Override
+                public void onResponse(SearchResponse resp) {
+                    try {
+                        responseHeaders.putAll(threadContext.getResponseHeaders());
+                        assertThat(resp.getFailedShards(), equalTo(0));
+                    } catch (Throwable t) {
+                        errRef.set(t);
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    errRef.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            if (errRef.get() != null) {
+                throw new AssertionError("Search failed", errRef.get());
+            }
+            return responseHeaders;
+        }
     }
 
     private SearchSourceBuilder parseSource(String json) throws Exception {

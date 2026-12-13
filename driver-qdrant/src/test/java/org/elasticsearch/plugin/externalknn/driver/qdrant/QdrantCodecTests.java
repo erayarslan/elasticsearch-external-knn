@@ -16,11 +16,18 @@
 
 package org.elasticsearch.plugin.externalknn.driver.qdrant;
 
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -179,5 +186,78 @@ public class QdrantCodecTests extends ESTestCase {
             assertThat(decoded, equalTo(original));
             assertThat(decoded.hashCode(), equalTo(original.hashCode()));
         }
+
+        try (XContentBuilder b = XContentFactory.jsonBuilder()) {
+            b.startObject();
+            original.writeXContentFields(b, ToXContent.EMPTY_PARAMS);
+            b.endObject();
+            byte[] bytes = BytesReference.toBytes(BytesReference.bytes(b));
+            try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, bytes)) {
+                assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+                QdrantQueryOptions fromJson = QdrantQueryOptions.fromXContent(p);
+                assertThat(fromJson, equalTo(original));
+            }
+        }
+    }
+
+    public void testHardenedResponseParsingValidationAndFactoryChecks() throws Exception {
+        // M5: fractional point id must be rejected instead of truncated
+        String fractionalId = "{\"status\":\"ok\",\"result\":{\"points\":[{\"id\":42.9,\"score\":0.9}]}}";
+        expectThrows(
+            QdrantProtocolException.class,
+            () -> QdrantCodec.parseQueryResponse(fractionalId.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+
+        // M5: empty error string object and null result must throw QdrantProtocolException
+        String emptyErrorObj = "{\"status\":{\"error\":\"\"},\"result\":{\"points\":[]}}";
+        expectThrows(
+            QdrantProtocolException.class,
+            () -> QdrantCodec.parseQueryResponse(emptyErrorObj.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+        String nullResult = "{\"status\":\"ok\",\"result\":null}";
+        expectThrows(
+            QdrantProtocolException.class,
+            () -> QdrantCodec.parseQueryResponse(nullResult.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+        );
+
+        // M5: nested dotted payload id_field traversal (meta.ext_id)
+        String nestedPayload = "{\"status\":\"ok\",\"result\":{\"points\":[{\"id\":\"uuid-1\",\"score\":0.80,\"payload\":{\"meta\":{\"ext_id\":54321}}}]}}";
+        KnnHitList nestedHits = QdrantCodec.parseQueryResponse(
+            nestedPayload.getBytes(StandardCharsets.UTF_8),
+            "meta.ext_id",
+            10,
+            false,
+            DistanceMetric.COSINE
+        );
+        assertThat(nestedHits.size(), equalTo(1));
+        assertThat(nestedHits.ids()[0], equalTo(54321L));
+
+        // M8: overflowing number literal in filter JSON rejected at validation time
+        expectThrows(IllegalArgumentException.class, () -> QdrantQueryOptions.validateFilterJson("{\"range\":{\"gte\":1e309}}"));
+
+        // L6: float hnsw_ef rejected by strict intValue(false)
+        try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, "{\"hnsw_ef\": 64.5}")) {
+            assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            expectThrows(Exception.class, () -> QdrantQueryOptions.fromXContent(p));
+        }
+
+        // L6: QdrantEndpoint.queryUri rejects "." / ".."
+        QdrantEndpoint ep = QdrantEndpoint.parse("http://127.0.0.1:6333");
+        expectThrows(IllegalArgumentException.class, () -> ep.queryUri("..", null, 1L));
+        expectThrows(IllegalArgumentException.class, () -> ep.queryUri(".", null, 1L));
+
+        // M7: scatter_gather with max_concurrent_requests < endpoints.size() rejected at config validation
+        QdrantDriverFactory factory = new QdrantDriverFactory();
+        Settings badScatter = Settings.builder()
+            .putList("external_knn.providers.q1.endpoints", "http://127.0.0.1:6333", "http://127.0.0.1:6334", "http://127.0.0.1:6335")
+            .put("external_knn.providers.q1.scatter_gather", true)
+            .put("external_knn.providers.q1.max_concurrent_requests", 2)
+            .build();
+        expectThrows(IllegalArgumentException.class, () -> factory.validateProviderSettings("q1", badScatter));
+
+        // Score converter non-finite edge cases return 0.0f
+        assertThat(QdrantScoreConverter.toElasticsearchScore(DistanceMetric.COSINE, Double.NaN), equalTo(0.0f));
+        assertThat(QdrantScoreConverter.toElasticsearchScore(DistanceMetric.L2, Double.POSITIVE_INFINITY), equalTo(0.0f));
+        assertThat(QdrantScoreConverter.toElasticsearchScore(DistanceMetric.IP, Double.NEGATIVE_INFINITY), equalTo(0.0f));
     }
 }

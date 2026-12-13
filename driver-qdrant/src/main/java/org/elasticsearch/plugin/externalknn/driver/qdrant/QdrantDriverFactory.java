@@ -53,7 +53,21 @@ public final class QdrantDriverFactory implements KnnDriverFactory {
     @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
         List<String> endpoints = QdrantDriverSettings.resolveEndpoints(providerName, providerSettings);
-        QdrantEndpoint.parseList(endpoints);
+        List<QdrantEndpoint> parsed = QdrantEndpoint.parseList(endpoints);
+        boolean scatterGather = QdrantDriverSettings.SCATTER_GATHER.getConcreteSettingForNamespace(providerName).get(providerSettings);
+        int maxConcurrent = QdrantDriverSettings.MAX_CONCURRENT_REQUESTS.getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        if (scatterGather && parsed.size() > maxConcurrent) {
+            throw new IllegalArgumentException(
+                "Qdrant provider ["
+                    + providerName
+                    + "] max_concurrent_requests ["
+                    + maxConcurrent
+                    + "] must be >= endpoint count ["
+                    + parsed.size()
+                    + "] when scatter_gather is enabled"
+            );
+        }
     }
 
     @Override

@@ -46,6 +46,9 @@ public final class ExternalKnnSettings {
     public static final int MAX_HTTP_ENDPOINTS = 256;
     private static final Set<String> RESTRICTED_HTTP_HEADERS = Set.of(
         "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
         "content-length",
         "expect",
         "host",
@@ -285,25 +288,47 @@ public final class ExternalKnnSettings {
         try {
             parsed = new URI(trimmed);
         } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Invalid URL [" + trimmed + "] in " + settingName + ": " + ex.getMessage(), ex);
-        }
-        String scheme = parsed.getScheme();
-        if (scheme == null || ("http".equalsIgnoreCase(scheme) == false && "https".equalsIgnoreCase(scheme) == false)) {
-            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] must use http:// or https://");
+            String safeUrl = redactUrlForError(trimmed);
+            if (trimmed.indexOf('@') >= 0) {
+                throw new IllegalArgumentException("Invalid URL [" + safeUrl + "] in " + settingName + ": " + ex.getReason());
+            }
+            throw new IllegalArgumentException("Invalid URL [" + safeUrl + "] in " + settingName + ": " + ex.getReason(), ex);
         }
         if (parsed.getRawUserInfo() != null) {
             throw new IllegalArgumentException(settingName + " URL must not embed credentials; use api_key in keystore");
         }
+        String safeUrl = redactUrlForError(trimmed);
+        String scheme = parsed.getScheme();
+        if (scheme == null || ("http".equalsIgnoreCase(scheme) == false && "https".equalsIgnoreCase(scheme) == false)) {
+            throw new IllegalArgumentException(settingName + " URL [" + safeUrl + "] must use http:// or https://");
+        }
         if (parsed.getHost() == null || parsed.getHost().isBlank()) {
-            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] is missing host");
+            throw new IllegalArgumentException(settingName + " URL [" + safeUrl + "] is missing host");
         }
         int port = parsed.getPort();
         if (port == 0 || port > 65535 || port < -1) {
-            throw new IllegalArgumentException("Invalid port [" + port + "] in " + settingName + " URL [" + trimmed + "]");
+            throw new IllegalArgumentException("Invalid port [" + port + "] in " + settingName + " URL [" + safeUrl + "]");
         }
         if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
-            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] must not contain query or fragment");
+            throw new IllegalArgumentException(settingName + " URL [" + safeUrl + "] must not contain query or fragment");
         }
+    }
+
+    private static String redactUrlForError(String url) {
+        int schemeSep = url.indexOf("://");
+        if (schemeSep >= 0) {
+            int authStart = schemeSep + 3;
+            int pathStart = url.indexOf('/', authStart);
+            int authEnd = pathStart >= 0 ? pathStart : url.length();
+            int atIdx = url.lastIndexOf('@', authEnd - 1);
+            if (atIdx >= authStart) {
+                return url.substring(0, authStart) + "***@" + url.substring(atIdx + 1);
+            }
+        }
+        if (url.indexOf('@') >= 0) {
+            return "<redacted>";
+        }
+        return url;
     }
 
     private static void validateHttpHeaderName(String settingName, String headerName) {

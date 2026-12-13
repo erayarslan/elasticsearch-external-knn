@@ -41,7 +41,7 @@ public final class VespaCodec {
 
     public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
     public static final int MAX_ERROR_BODY_BYTES = 4096;
-    public static final long MAX_SAFE_DOUBLE_INTEGER = 1L << 53;
+    public static final long MAX_SAFE_DOUBLE_INTEGER = (1L << 53) - 1L;
     private static final int MAX_ERROR_SNIPPET_CHARS = 256;
 
     private VespaCodec() {}
@@ -236,10 +236,17 @@ public final class VespaCodec {
             return "";
         }
         String decoded = new String(bodyBytes, 0, Math.min(bodyBytes.length, MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8);
-        int len = Math.min(decoded.length(), MAX_ERROR_SNIPPET_CHARS);
+        return sanitizeErrorText(decoded);
+    }
+
+    private static String sanitizeErrorText(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int len = Math.min(raw.length(), MAX_ERROR_SNIPPET_CHARS);
         StringBuilder sb = new StringBuilder(len);
         for (int i = 0; i < len; i++) {
-            char c = decoded.charAt(i);
+            char c = raw.charAt(i);
             sb.append((c < 0x20 || c > 0x7E) ? ' ' : c);
         }
         return sb.toString().trim();
@@ -248,6 +255,11 @@ public final class VespaCodec {
     private record CoverageState(int coveragePct, boolean full, boolean resultsPartial, List<String> degradedReasons) {
         boolean isPartial() {
             return coveragePct < 100 || full == false || resultsPartial || degradedReasons.isEmpty() == false;
+        }
+
+        boolean isSoftTimeoutOnly() {
+            return degradedReasons.isEmpty() == false
+                && degradedReasons.stream().allMatch("timeout"::equalsIgnoreCase);
         }
     }
 
@@ -263,7 +275,7 @@ public final class VespaCodec {
         ScoreNormalization scoreMode,
         boolean allowPartialCoverage
     ) throws VespaProtocolException {
-        return parseSearchResponse(responseBytes, idField, maxHits, idFromDocumentId, false, scoreMode, allowPartialCoverage);
+        return parseSearchResponse(responseBytes, idField, maxHits, idFromDocumentId, false, scoreMode, allowPartialCoverage, false);
     }
 
     /**
@@ -278,6 +290,33 @@ public final class VespaCodec {
         boolean idFromMatchFeatures,
         ScoreNormalization scoreMode,
         boolean allowPartialCoverage
+    ) throws VespaProtocolException {
+        return parseSearchResponse(
+            responseBytes,
+            idField,
+            maxHits,
+            idFromDocumentId,
+            idFromMatchFeatures,
+            scoreMode,
+            allowPartialCoverage,
+            false
+        );
+    }
+
+    /**
+     * Streams a Vespa Search API JSON response directly into primitive {@link KnnHitList} arrays,
+     * allowing per-query {@code soft_timeout=true} to tolerate soft-timeout degradation without
+     * relaxing {@code allow_partial_coverage=false} for down content nodes or backend errors.
+     */
+    public static KnnHitList parseSearchResponse(
+        byte[] responseBytes,
+        String idField,
+        int maxHits,
+        boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
+        ScoreNormalization scoreMode,
+        boolean allowPartialCoverage,
+        boolean allowSoftTimeoutPartial
     ) throws VespaProtocolException {
         if (responseBytes == null || responseBytes.length == 0) {
             throw new VespaProtocolException("Empty JSON response body from Vespa");
@@ -296,6 +335,7 @@ public final class VespaCodec {
 
         CoverageState coverage = new CoverageState(100, true, false, List.of());
         List<String> errorSummaries = new ArrayList<>(2);
+        int totalErrorCount = 0;
         boolean sawRoot = false;
 
         try (
@@ -319,7 +359,7 @@ public final class VespaCodec {
                         } else if ("coverage".equals(rootField) && token == XContentParser.Token.START_OBJECT) {
                             coverage = parseCoverage(parser);
                         } else if ("errors".equals(rootField) && token == XContentParser.Token.START_ARRAY) {
-                            parseErrors(parser, errorSummaries);
+                            totalErrorCount += parseErrors(parser, errorSummaries);
                         } else if ("children".equals(rootField) && token == XContentParser.Token.START_ARRAY) {
                             while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
                                 if (token != XContentParser.Token.START_OBJECT) {
@@ -361,7 +401,7 @@ public final class VespaCodec {
         }
 
         boolean degradedCoverage = coverage.isPartial();
-        boolean hasErrors = errorSummaries.isEmpty() == false;
+        boolean hasErrors = totalErrorCount > 0;
 
         if (hasErrors && (hitCount == 0 || allowPartialCoverage == false)) {
             throw new VespaProtocolException("Vespa search returned errors: " + String.join("; ", errorSummaries));
@@ -381,10 +421,14 @@ public final class VespaCodec {
                 reason.append(", degraded: ").append(String.join(",", coverage.degradedReasons()));
             }
             if (hasErrors) {
-                reason.append(", errors: ").append(errorSummaries.size());
+                reason.append(", errors: ").append(totalErrorCount);
+                if (errorSummaries.isEmpty() == false) {
+                    reason.append(" [").append(errorSummaries.get(0)).append(']');
+                }
             }
             reason.append(')');
-            if (allowPartialCoverage == false) {
+            boolean permittedBySoftTimeout = allowSoftTimeoutPartial && hasErrors == false && coverage.isSoftTimeoutOnly();
+            if (allowPartialCoverage == false && permittedBySoftTimeout == false) {
                 throw new VespaProtocolException(reason.toString());
             }
             partialMessage = reason.toString();
@@ -436,13 +480,15 @@ public final class VespaCodec {
         return new CoverageState(coveragePct, full, resultsPartial, degradedReasons);
     }
 
-    private static void parseErrors(XContentParser parser, List<String> errorSummaries) throws IOException {
+    private static int parseErrors(XContentParser parser, List<String> errorSummaries) throws IOException {
+        int totalErrors = 0;
         XContentParser.Token token;
         while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
             if (token != XContentParser.Token.START_OBJECT) {
                 parser.skipChildren();
                 continue;
             }
+            totalErrors++;
             String code = null;
             String summary = null;
             String message = null;
@@ -452,11 +498,11 @@ public final class VespaCodec {
                     field = parser.currentName();
                 } else if (token.isValue() && token != XContentParser.Token.VALUE_NULL) {
                     if ("code".equals(field)) {
-                        code = parser.text();
+                        code = sanitizeErrorText(parser.text());
                     } else if ("summary".equals(field)) {
-                        summary = parser.text();
+                        summary = sanitizeErrorText(parser.text());
                     } else if ("message".equals(field)) {
-                        message = parser.text();
+                        message = sanitizeErrorText(parser.text());
                     }
                 } else {
                     parser.skipChildren();
@@ -464,7 +510,7 @@ public final class VespaCodec {
             }
             if (errorSummaries.size() < 4) {
                 StringBuilder entry = new StringBuilder();
-                if (code != null) {
+                if (code != null && code.isEmpty() == false) {
                     entry.append("code=").append(code);
                 }
                 if (summary != null && summary.isBlank() == false) {
@@ -485,6 +531,7 @@ public final class VespaCodec {
                 }
             }
         }
+        return totalErrors;
     }
 
     private record ParsedHit(long id, float score) {}
@@ -513,8 +560,14 @@ public final class VespaCodec {
                 field = parser.currentName();
             } else if ("id".equals(field) && token == XContentParser.Token.VALUE_STRING) {
                 topId = parser.text();
-            } else if ("relevance".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
-                relevance = parser.doubleValue();
+            } else if ("relevance".equals(field)) {
+                if (token == XContentParser.Token.VALUE_NUMBER) {
+                    relevance = parser.doubleValue();
+                } else if (token == XContentParser.Token.VALUE_STRING) {
+                    relevance = parseRelevanceString(parser.text());
+                } else {
+                    parser.skipChildren();
+                }
             } else if ("fields".equals(field) && token == XContentParser.Token.START_OBJECT) {
                 String innerField = null;
                 while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
@@ -537,6 +590,9 @@ public final class VespaCodec {
                                     hasMatchFeatureId = true;
                                 } else {
                                     parser.skipChildren();
+                                    throw new VespaProtocolException(
+                                        "Vespa matchfeatures [" + mfField + "] must be numeric, got [" + token + "]"
+                                    );
                                 }
                             } else {
                                 parser.skipChildren();
@@ -548,7 +604,15 @@ public final class VespaCodec {
                         && idFromMatchFeatures == false
                         && idField.equals(innerField)) {
                         if (token == XContentParser.Token.VALUE_NUMBER) {
-                            long parsed = parser.longValue();
+                            final long parsed;
+                            try {
+                                parsed = parser.longValue(false);
+                            } catch (IOException | RuntimeException ex) {
+                                throw new VespaProtocolException(
+                                    "Vespa field [" + idField + "] must be an exact integer: " + ex.getMessage(),
+                                    ex
+                                );
+                            }
                             if (parsed < 0L) {
                                 throw new VespaProtocolException(
                                     "Vespa field [" + idField + "] must be non-negative long, got [" + parsed + "]"
@@ -561,6 +625,9 @@ public final class VespaCodec {
                             hasFieldId = true;
                         } else {
                             parser.skipChildren();
+                            throw new VespaProtocolException(
+                                "Vespa field [" + idField + "] must be an integer or numeric string, got [" + token + "]"
+                            );
                         }
                     } else {
                         parser.skipChildren();
@@ -579,11 +646,11 @@ public final class VespaCodec {
             extId = matchFeatureId;
         } else if (idFromDocumentId) {
             // Prefer explicit fields.documentid (populated by "select documentid") when present;
-            // fall back to top-level hit.id if it is a Vespa document URI ("id:...::...").
+            // fall back to top-level hit.id if it is a Vespa document URI ("id:<ns>:<doc>:<kv>:<user-id>").
             String candidateUri = (fieldsDocumentId != null && fieldsDocumentId.isEmpty() == false)
                 ? fieldsDocumentId
                 : topId;
-            if (candidateUri == null || candidateUri.indexOf("::") < 0) {
+            if (isVespaDocumentUri(candidateUri) == false) {
                 // Non-document child (e.g. group/metadata node or internal GID without documentid)
                 return null;
             }
@@ -597,10 +664,51 @@ public final class VespaCodec {
         return new ParsedHit(extId, scoreMode.normalize(relevance));
     }
 
+    private static double parseRelevanceString(@Nullable String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Double.NaN;
+        }
+        String trimmed = raw.trim();
+        if ("NaN".equalsIgnoreCase(trimmed)) {
+            return Double.NaN;
+        }
+        if ("Infinity".equalsIgnoreCase(trimmed) || "+Infinity".equalsIgnoreCase(trimmed)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        if ("-Infinity".equalsIgnoreCase(trimmed)) {
+            return Double.NEGATIVE_INFINITY;
+        }
+        try {
+            return Double.parseDouble(trimmed);
+        } catch (NumberFormatException ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static boolean isVespaDocumentUri(@Nullable String uri) {
+        return uri != null && findFourthColon(uri) >= 0;
+    }
+
+    private static int findFourthColon(String uri) {
+        if (uri.startsWith("id:") == false) {
+            return -1;
+        }
+        int colons = 0;
+        for (int i = 0; i < uri.length(); i++) {
+            if (uri.charAt(i) == ':') {
+                colons++;
+                if (colons == 4) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
     private static long parseMatchFeatureLong(XContentParser parser, String mfField) throws IOException {
         XContentParser.NumberType numType = parser.numberType();
         if (numType == XContentParser.NumberType.INT || numType == XContentParser.NumberType.LONG) {
-            long parsed = parser.longValue();
+            long parsed = parser.longValue(false);
             if (parsed < 0L) {
                 throw new VespaProtocolException(
                     "Vespa matchfeatures [" + mfField + "] must be non-negative integer, got [" + parsed + "]"
@@ -611,22 +719,31 @@ public final class VespaCodec {
         double d = parser.doubleValue();
         if (Double.isFinite(d) == false || d < 0.0d || d > MAX_SAFE_DOUBLE_INTEGER || Math.rint(d) != d) {
             throw new VespaProtocolException(
-                "Vespa matchfeatures [" + mfField + "] must be an exact non-negative integer <= 2^53, got [" + d + "]"
+                "Vespa matchfeatures [" + mfField + "] must be an exact non-negative integer <= 2^53 - 1, got [" + d + "]"
             );
         }
         return (long) d;
     }
 
     /**
-     * Extracts the trailing non-negative numeric document ID after the last {@code "::"} in a Vespa
-     * document URI (for example, {@code id:catalog:product::12345} -&gt; {@code 12345L}).
+     * Extracts the trailing non-negative numeric user-ID portion after the 4th {@code ':'} delimiter
+     * of a Vespa document URI (supporting default {@code id:ns:doc::12345}, grouped
+     * {@code id:ns:doc:g=tenantA:12345}, and number-scoped {@code id:ns:doc:n=42:12345} URIs).
      */
     public static long extractNumericIdFromDocumentId(String documentId) throws VespaProtocolException {
         if (documentId == null || documentId.isEmpty()) {
             throw new VespaProtocolException("Empty Vespa document id");
         }
-        int sep = documentId.lastIndexOf("::");
-        String suffix = sep >= 0 ? documentId.substring(sep + 2) : documentId;
+        final String suffix;
+        if (documentId.startsWith("id:")) {
+            int fourthColon = findFourthColon(documentId);
+            if (fourthColon < 0) {
+                throw new VespaProtocolException("Malformed Vespa document URI [" + sanitizeErrorText(documentId) + "]");
+            }
+            suffix = documentId.substring(fourthColon + 1);
+        } else {
+            suffix = documentId;
+        }
         return parseNonNegativeLong(suffix, "document id suffix");
     }
 

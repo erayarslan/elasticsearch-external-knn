@@ -18,6 +18,10 @@ package org.elasticsearch.plugin.externalknn;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -43,7 +47,12 @@ import org.elasticsearch.test.ESSingleNodeTestCase;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.closeTo;
@@ -60,6 +69,8 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
 
     private final MockQdrantServer[] qdrantShards = new MockQdrantServer[3];
     private final AtomicBoolean failAll = new AtomicBoolean(false);
+    private final AtomicBoolean failShard1 = new AtomicBoolean(false);
+    private final AtomicBoolean payloadIdMode = new AtomicBoolean(false);
     private final long[] shardRepresentativeId = new long[3];
 
     @Override
@@ -67,15 +78,25 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
         for (int s = 0; s < 3; s++) {
             final int shardIdx = s;
             qdrantShards[s] = MockQdrantServer.http(req -> {
-                if (failAll.get()) {
+                if (failAll.get() || (shardIdx == 1 && failShard1.get())) {
                     return MockQdrantServer.MockResponse.statusJson(500, "{\"status\":{\"error\":\"10.88.77.66 internal_secret\"}}");
                 }
                 long repId = shardRepresentativeId[shardIdx];
                 if (repId <= 0L) {
                     return MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[0], new double[0]));
                 }
-                // Raw Qdrant cosines: shard0=0.96 (ES 0.98), shard1=0.80 (ES 0.90), shard2=0.60 (ES 0.80)
+                // Raw Qdrant cosines: shard0=0.96 (ES 0.98), shard1=0.78 (ES 0.89), shard2=0.60 (ES 0.80)
                 double rawCos = 0.96d - (shardIdx * 0.18d);
+                if (payloadIdMode.get()) {
+                    String payloadJson = "{\"result\":{\"points\":[{\"id\":\"uuid-"
+                        + repId
+                        + "\",\"score\":"
+                        + rawCos
+                        + ",\"payload\":{\"ext_id\":"
+                        + repId
+                        + "}}]},\"status\":\"ok\",\"time\":0.001}";
+                    return MockQdrantServer.MockResponse.okJson(payloadJson);
+                }
                 return MockQdrantServer.MockResponse.okJson(
                     MockQdrantServer.queryResponseJson(new long[] { repId }, new double[] { rawCos })
                 );
@@ -253,7 +274,8 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
         );
         assertThat(badOptEx.getMessage(), containsString("qdrant"));
 
-        // 4. Outage: fallback_on_error=true degrades gracefully to lexical clause; fallback_on_error=false fails sanitized 500
+        // 4. Outage: coordinator fallback_on_error=true degrades to lexical clause WITH sanitized headers;
+        //    fallback_on_error=false fails sanitized 500
         failAll.set(true);
         BoolQueryBuilder hybridFallback = QueryBuilders.boolQuery()
             .should(QueryBuilders.matchQuery("title", "wireless"))
@@ -274,10 +296,16 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
                     () -> service
                 )
             );
-        assertResponse(
-            client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(hybridFallback).size(10)),
-            degradedResp -> assertThat(degradedResp.getHits().getHits().length, equalTo(3))
+        Map<String, List<String>> coordHeaders = executeCapturingHeaders(
+            new SearchSourceBuilder().query(hybridFallback).size(10),
+            3L
         );
+        assertThat(coordHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+        String coordReason = coordHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0);
+        assertTrue("expected protocol error classification: " + coordReason, coordReason.contains("backend protocol error"));
+        assertFalse(coordReason.contains("10.88.77.66"));
+        assertFalse(coordReason.contains("internal_secret"));
+        assertTrue(coordHeaders.get(ExternalKnnService.WARNING_HEADER).get(0).startsWith("299 Elasticsearch-external-knn "));
 
         ElasticsearchException failFast = expectThrows(
             ElasticsearchException.class,
@@ -286,6 +314,129 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(failFast.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
         assertFalse(failFast.getMessage().contains("10.88.77.66"));
         assertFalse(failFast.getMessage().contains("internal_secret"));
+        failAll.set(false);
+
+        // 5. Shard-mode outage with size:0 + request_cache=true must NOT poison request cache upon recovery,
+        //    and shard-mode outage emits sanitized degradation headers (H4).
+        failShard1.set(true);
+        ExternalKnnQueryBuilder shardFallback = new ExternalKnnQueryBuilder(
+            "qdrant_main",
+            "bench_qdrant_{shard_id}",
+            "embedding",
+            new float[] { 0.6f, 0.8f },
+            "ext_id",
+            10,
+            null,
+            null,
+            DistanceMetric.COSINE,
+            true,
+            ExecutionMode.SHARD,
+            QdrantQueryOptions.EMPTY,
+            () -> service
+        );
+        assertResponse(
+            client().prepareSearch("catalog").setQuery(shardFallback).setSize(0).setRequestCache(true),
+            degraded -> assertThat(degraded.getHits().getTotalHits().value(), equalTo(2L))
+        );
+        // Route directly to failing shard 1 so ES deterministically carries shard 1's ThreadContext response headers
+        Map<String, List<String>> shardHeaders = executeCapturingHeaders(
+            new SearchSourceBuilder().query(shardFallback).size(10),
+            0L,
+            false,
+            Long.toString(shardRepresentativeId[1])
+        );
+        assertThat("shard-mode fallback must emit X-External-Knn-Degraded", shardHeaders.get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+        String shardReason = shardHeaders.get(ExternalKnnService.DEGRADED_REASON_HEADER).get(0);
+        assertTrue(shardReason.contains("backend protocol error"));
+        assertFalse(shardReason.contains("10.88.77.66"));
+        assertFalse(shardReason.contains("internal_secret"));
+
+        // Recover shard 1 without index refresh -> request_cache must NOT serve stale 2-hit fallback
+        failShard1.set(false);
+        assertResponse(
+            client().prepareSearch("catalog").setQuery(shardFallback).setSize(0).setRequestCache(true),
+            recovered -> assertThat(recovered.getHits().getTotalHits().value(), equalTo(3L))
+        );
+
+        // 6. id_from_point_id=false payload extraction + {shard_id} collection path substitution (H16)
+        payloadIdMode.set(true);
+        try {
+            for (int s = 0; s < 3; s++) {
+                qdrantShards[s].resetRecorded();
+            }
+            ExternalKnnQueryBuilder payloadShardQuery = new ExternalKnnQueryBuilder(
+                "qdrant_main",
+                "bench_qdrant_{shard_id}",
+                "embedding",
+                new float[] { 0.6f, 0.8f },
+                "ext_id",
+                10,
+                null,
+                null,
+                DistanceMetric.COSINE,
+                false,
+                ExecutionMode.SHARD,
+                new QdrantQueryOptions(100, false, null, null, null, false, false, null),
+                () -> service
+            );
+            assertResponse(
+                client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(payloadShardQuery).size(10)),
+                payloadResp -> assertThat(payloadResp.getHits().getHits().length, equalTo(3))
+            );
+            for (int s = 0; s < 3; s++) {
+                assertThat(qdrantShards[s].lastRequest().path(), containsString("/collections/bench_qdrant_" + s + "/points/query"));
+                assertThat(qdrantShards[s].lastRequest().body(), containsString("\"with_payload\":{\"include\":[\"ext_id\"]}"));
+            }
+        } finally {
+            payloadIdMode.set(false);
+        }
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(SearchSourceBuilder source, long expectedTotalHits) throws Exception {
+        return executeCapturingHeaders(source, expectedTotalHits, false, null);
+    }
+
+    private Map<String, List<String>> executeCapturingHeaders(
+        SearchSourceBuilder source,
+        long expectedTotalHits,
+        boolean requestCache,
+        String routing
+    ) throws Exception {
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>();
+            Map<String, List<String>> responseHeaders = new ConcurrentHashMap<>();
+            var req = client().prepareSearch("catalog").setSource(source).setRequestCache(requestCache);
+            if (routing != null) {
+                req.setRouting(routing);
+            }
+            req.execute(new ActionListener<>() {
+                @Override
+                public void onResponse(SearchResponse resp) {
+                    try {
+                        responseHeaders.putAll(threadContext.getResponseHeaders());
+                        assertThat(resp.getFailedShards(), equalTo(0));
+                        assertThat(resp.getHits().getTotalHits().value(), equalTo(expectedTotalHits));
+                    } catch (Throwable t) {
+                        errRef.set(t);
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    errRef.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            if (errRef.get() != null) {
+                throw new AssertionError("Search failed", errRef.get());
+            }
+            return responseHeaders;
+        }
     }
 
     private SearchSourceBuilder parseSource(String json) throws Exception {

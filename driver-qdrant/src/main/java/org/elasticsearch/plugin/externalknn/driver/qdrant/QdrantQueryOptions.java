@@ -25,6 +25,7 @@ import org.elasticsearch.plugin.externalknn.spi.DriverQueryOptions;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
@@ -160,7 +161,7 @@ public final class QdrantQueryOptions implements DriverQueryOptions {
                             "[external_knn.qdrant] [hnsw_ef] must be an integer, got [" + token + "]"
                         );
                     }
-                    hnswEf = parser.intValue();
+                    hnswEf = parser.intValue(false);
                 } else if (EXACT_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     exact = requireBoolean(parser, token, currentFieldName);
                 } else if (INDEXED_ONLY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -331,6 +332,11 @@ public final class QdrantQueryOptions implements DriverQueryOptions {
                     }
                 } else if (token == XContentParser.Token.END_OBJECT || token == XContentParser.Token.END_ARRAY) {
                     depth--;
+                } else if (token == XContentParser.Token.VALUE_NUMBER) {
+                    double num = parser.doubleValue();
+                    if (Double.isFinite(num) == false) {
+                        throw new IllegalArgumentException("[external_knn] Qdrant [filter] contains non-finite numeric literal");
+                    }
                 }
             }
             if (depth != 0) {
@@ -339,7 +345,7 @@ public final class QdrantQueryOptions implements DriverQueryOptions {
             if (parser.nextToken() != null) {
                 throw new IllegalArgumentException("[external_knn] Qdrant [filter] contains unexpected trailing JSON content");
             }
-        } catch (IOException | ParsingException ex) {
+        } catch (IOException | ParsingException | XContentParseException ex) {
             throw new IllegalArgumentException("[external_knn] Qdrant [filter] is not valid JSON: " + ex.getMessage(), ex);
         }
     }

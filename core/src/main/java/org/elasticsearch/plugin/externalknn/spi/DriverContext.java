@@ -22,6 +22,7 @@ import org.elasticsearch.core.Nullable;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 
 /**
  * Runtime execution context supplied by {@code ExternalKnnService} when instantiating a {@link KnnDriver}.
@@ -29,13 +30,28 @@ import java.util.concurrent.ScheduledExecutorService;
 public record DriverContext(
     Executor executor,
     @Nullable ThreadContext threadContext,
-    @Nullable ScheduledExecutorService scheduler
+    @Nullable ScheduledExecutorService scheduler,
+    int maxWorkerThreads,
+    @Nullable Semaphore dnsPermits
 ) {
+    public static final int DEFAULT_MAX_WORKER_THREADS = 64;
+
     public DriverContext {
         Objects.requireNonNull(executor, "executor must not be null");
+        if (maxWorkerThreads < 1) {
+            throw new IllegalArgumentException("maxWorkerThreads must be >= 1, got [" + maxWorkerThreads + "]");
+        }
     }
 
     public DriverContext(Executor executor, @Nullable ThreadContext threadContext) {
-        this(executor, threadContext, null);
+        this(executor, threadContext, null, DEFAULT_MAX_WORKER_THREADS, null);
+    }
+
+    public DriverContext(
+        Executor executor,
+        @Nullable ThreadContext threadContext,
+        @Nullable ScheduledExecutorService scheduler
+    ) {
+        this(executor, threadContext, scheduler, DEFAULT_MAX_WORKER_THREADS, null);
     }
 }

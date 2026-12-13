@@ -143,14 +143,20 @@ public final class MilvusKnnDriver implements KnnDriver {
                 );
             }
             List<String> partitions = milvusOpts.partitionNames();
-            if (shardMode == false && partitions != null) {
+            if (partitions != null) {
                 for (String p : partitions) {
-                    if (QueryValidation.hasShardIdPlaceholder(p)) {
+                    if (shardMode == false && QueryValidation.hasShardIdPlaceholder(p)) {
                         throw new DriverQueryValidationException(
                             "[external_knn] milvus.partition_names placeholder ["
                                 + QueryValidation.SHARD_ID_PLACEHOLDER
                                 + "] requires [execution_mode=shard]"
                         );
+                    }
+                    String resolvedPartition = shardMode ? QueryValidation.resolveShardIdTemplate(p, 0) : p;
+                    try {
+                        MilvusQueryOptions.validateIdentifier("milvus.partition_names", resolvedPartition);
+                    } catch (IllegalArgumentException ex) {
+                        throw new DriverQueryValidationException(ex.getMessage());
                     }
                 }
             }

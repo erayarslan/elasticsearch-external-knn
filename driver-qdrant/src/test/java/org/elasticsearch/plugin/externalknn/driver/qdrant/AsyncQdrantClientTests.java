@@ -19,6 +19,8 @@ package org.elasticsearch.plugin.externalknn.driver.qdrant;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
@@ -29,6 +31,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -38,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
@@ -235,6 +239,286 @@ public class AsyncQdrantClientTests extends ESTestCase {
             }
         } finally {
             tinyPool.shutdownNow();
+        }
+    }
+
+    public void testHttpsCustomCaCertAndLiveReloadAndThreadContextIsolation() throws Exception {
+        Path tmp = createTempDir("qdrant-tls");
+        MockQdrantServer.TlsMaterial tls = MockQdrantServer.generateSelfSignedTls(tmp);
+        ThreadContext ctx = new ThreadContext(Settings.EMPTY);
+
+        try (
+            MockQdrantServer httpsServer = MockQdrantServer.https(
+                tls.serverSslContext(),
+                req -> MockQdrantServer.MockResponse.okJson(
+                    MockQdrantServer.queryResponseJson(new long[] { 77L }, new double[] { 0.80d })
+                )
+            );
+            SecureString caCert = new SecureString(tls.caCertPem().toCharArray());
+            AsyncQdrantClient client = new AsyncQdrantClient(
+                executor,
+                ctx,
+                scheduler,
+                List.of(httpsServer.baseUrl()),
+                QdrantHttpVersion.HTTP_2,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                "",
+                null,
+                caCert
+            )
+        ) {
+            AtomicReference<String> callbackHeader = new AtomicReference<>();
+            CompletableFuture<KnnHitList> future = new CompletableFuture<>();
+            try (ThreadContext.StoredContext ignored = ctx.stashContext()) {
+                ctx.putHeader("x-user-trace", "qdrant-tenant-42");
+                client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, QdrantQueryOptions.EMPTY, new ActionListener<>() {
+                    @Override
+                    public void onResponse(KnnHitList hits) {
+                        callbackHeader.set(ctx.getHeader("x-user-trace"));
+                        future.complete(hits);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        future.completeExceptionally(e);
+                    }
+                });
+            }
+            KnnHitList hits = future.get(5, TimeUnit.SECONDS);
+            assertThat(hits.ids()[0], equalTo(77L));
+            assertThat(callbackHeader.get(), equalTo("qdrant-tenant-42"));
+
+            // Live transport rebuild via updateSettings must succeed cleanly with zero "closed" errors
+            client.updateSettings(
+                List.of(httpsServer.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueMillis(1500),
+                16,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                ""
+            );
+            KnnHitList afterUpdate = searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY);
+            assertThat(afterUpdate.ids()[0], equalTo(77L));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        }
+    }
+
+    public void testLargeErrorBodyAndOversized2xxAreNonRetryableProtocolErrorsAndStrictPartialFails() throws Exception {
+        String large400Body = "{\"status\":{\"error\":\"" + "x".repeat(8192) + "\"}}";
+        byte[] oversized2xx = ("{\"status\":\"ok\",\"result\":{\"points\":[\"" + "a".repeat(QdrantCodec.MAX_RESPONSE_BYTES + 1024) + "\"]}}")
+            .getBytes(StandardCharsets.UTF_8);
+
+        try (
+            MockQdrantServer bad400 = MockQdrantServer.http(
+                req -> MockQdrantServer.MockResponse.statusJson(400, large400Body)
+            );
+            MockQdrantServer backup = MockQdrantServer.http(
+                req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.5d }))
+            );
+            MockQdrantServer giant200 = MockQdrantServer.http(
+                req -> new MockQdrantServer.MockResponse(200, oversized2xx, java.util.Map.of("Content-Type", "application/json"))
+            )
+        ) {
+            // H1: >4 KiB HTTP 400 error must surface as non-retryable QdrantProtocolException (never retry onto backup!)
+            try (
+                AsyncQdrantClient client400 = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    scheduler,
+                    List.of(bad400.baseUrl(), backup.baseUrl()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueSeconds(3),
+                    TimeValue.timeValueSeconds(2),
+                    16,
+                    false,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(client400, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(QdrantProtocolException.class));
+                QdrantProtocolException qpe = (QdrantProtocolException) ex.getCause();
+                assertThat(qpe.httpStatus(), equalTo(400));
+                assertFalse(qpe.retryable());
+                assertThat("400 error must NOT fail over to backup", backup.requestCount(), equalTo(0));
+            }
+
+            // H1: >16 MiB 200 response must fail as non-retryable QdrantProtocolException without retrying backup
+            backup.resetRecorded();
+            try (
+                AsyncQdrantClient clientGiant = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    scheduler,
+                    List.of(giant200.baseUrl(), backup.baseUrl()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueSeconds(5),
+                    TimeValue.timeValueSeconds(2),
+                    16,
+                    false,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(clientGiant, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(QdrantProtocolException.class));
+                assertThat("Oversized 2xx must NOT fail over to backup", backup.requestCount(), equalTo(0));
+            }
+
+            // Scatter-gather with allow_partial_results=false fails when 1 shard returns 400
+            try (
+                AsyncQdrantClient strictScatter = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    scheduler,
+                    List.of(backup.baseUrl(), bad400.baseUrl()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueSeconds(3),
+                    TimeValue.timeValueSeconds(2),
+                    16,
+                    true,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(strictScatter, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(QdrantProtocolException.class));
+                assertThat(strictScatter.inFlightRequests(), equalTo(0));
+            }
+        }
+    }
+
+    public void testSaturationAnd503Failover() throws Exception {
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        try (
+            MockQdrantServer slow = MockQdrantServer.http(req -> {
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.5d }));
+            });
+            MockQdrantServer bad503 = MockQdrantServer.http(req -> MockQdrantServer.MockResponse.statusJson(503, "{\"status\":{\"error\":\"busy\"}}"));
+            MockQdrantServer good = MockQdrantServer.http(
+                req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 42L }, new double[] { 0.9d }))
+            )
+        ) {
+            try (
+                AsyncQdrantClient satClient = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    scheduler,
+                    List.of(slow.baseUrl()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueSeconds(2),
+                    TimeValue.timeValueSeconds(2),
+                    1,
+                    false,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                CompletableFuture<KnnHitList> f1 = new CompletableFuture<>();
+                CompletableFuture<KnnHitList> f2 = new CompletableFuture<>();
+                satClient.searchGlobal("p", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, QdrantQueryOptions.EMPTY, futureListener(f1));
+                satClient.searchGlobal("p", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, QdrantQueryOptions.EMPTY, futureListener(f2));
+                ExecutionException satEx = expectThrows(ExecutionException.class, () -> f2.get(3, TimeUnit.SECONDS));
+                assertThat(satEx.getCause(), instanceOf(AsyncQdrantClient.QdrantSaturatedException.class));
+                releaseSlow.countDown();
+                assertThat(f1.get(5, TimeUnit.SECONDS).ids()[0], equalTo(1L));
+                assertThat(satClient.inFlightRequests(), equalTo(0));
+            }
+
+            try (
+                AsyncQdrantClient failoverClient = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    scheduler,
+                    List.of(bad503.baseUrl(), good.baseUrl()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueSeconds(2),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                KnnHitList hits = searchGlobalSync(failoverClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY);
+                assertThat(hits.ids()[0], equalTo(42L));
+                assertThat(bad503.requestCount(), equalTo(1));
+                assertThat(good.requestCount(), equalTo(1));
+            }
+        } finally {
+            releaseSlow.countDown();
         }
     }
 

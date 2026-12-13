@@ -23,6 +23,10 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.plugin.externalknn.driver.milvus.MilvusQueryOptions;
+import org.elasticsearch.plugin.externalknn.driver.milvus.MockMilvusServer;
+import org.elasticsearch.plugin.externalknn.driver.qdrant.MockQdrantServer;
+import org.elasticsearch.plugin.externalknn.driver.qdrant.QdrantQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.redis.MockRedisServer;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.vespa.ForkJoinCommonPoolThreadFilter;
@@ -58,6 +62,8 @@ public class ExternalKnnMultiProviderSingleNodeTests extends ESSingleNodeTestCas
     private int redisPort;
     private MockVespaServer vespaPrimary;
     private MockVespaServer vespaDynamic;
+    private MockQdrantServer qdrantPrimary;
+    private MockMilvusServer milvusPrimary;
     private final AtomicInteger redisSearchCalls = new AtomicInteger(0);
 
     @Override
@@ -82,6 +88,18 @@ public class ExternalKnnMultiProviderSingleNodeTests extends ESSingleNodeTestCas
                 MockVespaServer.searchResponseJson(new long[] { 3L }, new double[] { 0.95d }, "ext_id")
             );
         });
+        // Qdrant returns doc 1 with raw cosine 0.60 -> ES cosine (1 + 0.60) / 2 = 0.80
+        qdrantPrimary = MockQdrantServer.http(
+            req -> MockQdrantServer.MockResponse.okJson(
+                MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.60d })
+            )
+        );
+        // Milvus returns doc 2 with raw cosine 0.40 -> ES cosine (1 + 0.40) / 2 = 0.70
+        milvusPrimary = MockMilvusServer.http(
+            req -> MockMilvusServer.MockResponse.okJson(
+                MockMilvusServer.searchResponseJson(new long[] { 2L }, new double[] { 0.40d })
+            )
+        );
         super.setUp();
     }
 
@@ -98,6 +116,12 @@ public class ExternalKnnMultiProviderSingleNodeTests extends ESSingleNodeTestCas
             }
             if (vespaDynamic != null) {
                 vespaDynamic.close();
+            }
+            if (qdrantPrimary != null) {
+                qdrantPrimary.close();
+            }
+            if (milvusPrimary != null) {
+                milvusPrimary.close();
             }
         }
     }
@@ -128,6 +152,14 @@ public class ExternalKnnMultiProviderSingleNodeTests extends ESSingleNodeTestCas
             .put("external_knn.providers.vespa_main.http_version", "http1_1")
             .put("external_knn.providers.vespa_main.execution_mode", "coordinator")
             .put("external_knn.providers.vespa_main.timeout", "3s")
+            .put("external_knn.providers.qdrant_main.type", "qdrant")
+            .putList("external_knn.providers.qdrant_main.endpoints", qdrantPrimary.baseUrl())
+            .put("external_knn.providers.qdrant_main.execution_mode", "coordinator")
+            .put("external_knn.providers.qdrant_main.timeout", "3s")
+            .put("external_knn.providers.milvus_main.type", "milvus")
+            .putList("external_knn.providers.milvus_main.endpoints", milvusPrimary.baseUrl())
+            .put("external_knn.providers.milvus_main.execution_mode", "coordinator")
+            .put("external_knn.providers.milvus_main.timeout", "3s")
             .build();
     }
 
@@ -189,20 +221,58 @@ public class ExternalKnnMultiProviderSingleNodeTests extends ESSingleNodeTestCas
             () -> service
         );
 
-        BoolQueryBuilder combined = QueryBuilders.boolQuery().should(redisClause).should(vespaClause);
+        ExternalKnnQueryBuilder qdrantClause = new ExternalKnnQueryBuilder(
+            "qdrant_main",
+            "products",
+            "embedding",
+            new float[] { 1.0f, 0.0f },
+            "ext_id",
+            10,
+            "catalog",
+            null,
+            DistanceMetric.COSINE,
+            false,
+            null, // inherits qdrant_main's execution_mode=coordinator
+            QdrantQueryOptions.EMPTY,
+            () -> service
+        );
+        ExternalKnnQueryBuilder milvusClause = new ExternalKnnQueryBuilder(
+            "milvus_main",
+            "products",
+            "embedding",
+            new float[] { 1.0f, 0.0f },
+            "ext_id",
+            10,
+            "catalog",
+            null,
+            DistanceMetric.COSINE,
+            false,
+            null, // inherits milvus_main's execution_mode=coordinator
+            MilvusQueryOptions.EMPTY,
+            () -> service
+        );
+
+        BoolQueryBuilder combined = QueryBuilders.boolQuery()
+            .should(redisClause)
+            .should(vespaClause)
+            .should(qdrantClause)
+            .should(milvusClause);
         assertResponse(client().prepareSearch("catalog").setQuery(combined).setSize(10), resp -> {
             assertThat(resp.getFailedShards(), equalTo(0));
-            // Redis ran 1x per ES shard (2 shards); Vespa ran 1x on coordinator!
+            // Redis ran 1x per ES shard (2 shards); Vespa, Qdrant, Milvus each ran 1x on coordinator!
             assertThat("Redis ran shard-locally once per shard", redisSearchCalls.get(), equalTo(2));
             assertThat("Vespa ran once on coordinator", vespaPrimary.requestCount(), equalTo(1));
+            assertThat("Qdrant ran once on coordinator", qdrantPrimary.requestCount(), equalTo(1));
+            assertThat("Milvus ran once on coordinator", milvusPrimary.requestCount(), equalTo(1));
 
-            // Doc 1 matched BOTH Redis (0.90) and Vespa (0.50) -> combined score 1.40; Doc 2 matched Vespa (0.80)
+            // Doc 1 matched Redis (0.90) + Vespa (0.50) + Qdrant (0.80) -> combined score 2.20
+            // Doc 2 matched Vespa (0.80) + Milvus (0.70) -> combined score 1.50
             SearchHit[] hits = resp.getHits().getHits();
             assertThat(hits.length, equalTo(2));
             assertThat(hits[0].getId(), equalTo("1"));
-            assertThat((double) hits[0].getScore(), closeTo(1.40d, 1e-4));
+            assertThat((double) hits[0].getScore(), closeTo(2.20d, 1e-4));
             assertThat(hits[1].getId(), equalTo("2"));
-            assertThat((double) hits[1].getScore(), closeTo(0.80d, 1e-4));
+            assertThat((double) hits[1].getScore(), closeTo(1.50d, 1e-4));
         });
 
         // 2. Dynamically hot-add a third provider (vespa_canary) and flip external_knn.default_provider to it!

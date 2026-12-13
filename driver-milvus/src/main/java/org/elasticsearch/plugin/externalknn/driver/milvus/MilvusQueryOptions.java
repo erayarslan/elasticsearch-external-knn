@@ -169,6 +169,12 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
                                 "[external_knn.milvus] [partition_names] entries must be strings, got [" + token + "]"
                             );
                         }
+                        if (list.size() >= MAX_PARTITIONS) {
+                            throw new ParsingException(
+                                parser.getTokenLocation(),
+                                "[external_knn.milvus] [partition_names] exceeds max entries [" + MAX_PARTITIONS + "]"
+                            );
+                        }
                         list.add(parser.text());
                     }
                     partitionNames = list;
@@ -231,7 +237,7 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
                 "[external_knn.milvus] [" + field + "] must be an integer, got [" + token + "]"
             );
         }
-        return parser.intValue();
+        return parser.intValue(false);
     }
 
     private static float requireFloat(XContentParser parser, XContentParser.Token token, String field) throws IOException {
@@ -334,8 +340,8 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
         boolean inSingle = false;
         boolean inDouble = false;
         boolean escaped = false;
-        int parenDepth = 0;
-        int bracketDepth = 0;
+        char[] nestingStack = new char[MAX_FILTER_NESTING];
+        int depth = 0;
         for (int i = 0; i < filter.length(); i++) {
             char c = filter.charAt(i);
             if (c < 0x20 || c == 0x7F) {
@@ -359,32 +365,27 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
                 inDouble = true;
             } else if (c == ';') {
                 throw new IllegalArgumentException("[filter] must not contain statement terminator [;]");
-            } else if (c == '(') {
-                parenDepth++;
-                if (parenDepth + bracketDepth > MAX_FILTER_NESTING) {
+            } else if (c == '(' || c == '[') {
+                if (depth >= MAX_FILTER_NESTING) {
                     throw new IllegalArgumentException("[filter] exceeds max nesting depth [" + MAX_FILTER_NESTING + "]");
                 }
+                nestingStack[depth++] = c;
             } else if (c == ')') {
-                parenDepth--;
-                if (parenDepth < 0) {
-                    throw new IllegalArgumentException("[filter] has unbalanced closing parenthesis");
+                if (depth == 0 || nestingStack[depth - 1] != '(') {
+                    throw new IllegalArgumentException("[filter] has mismatched or unbalanced closing parenthesis");
                 }
-            } else if (c == '[') {
-                bracketDepth++;
-                if (parenDepth + bracketDepth > MAX_FILTER_NESTING) {
-                    throw new IllegalArgumentException("[filter] exceeds max nesting depth [" + MAX_FILTER_NESTING + "]");
-                }
+                depth--;
             } else if (c == ']') {
-                bracketDepth--;
-                if (bracketDepth < 0) {
-                    throw new IllegalArgumentException("[filter] has unbalanced closing bracket");
+                if (depth == 0 || nestingStack[depth - 1] != '[') {
+                    throw new IllegalArgumentException("[filter] has mismatched or unbalanced closing bracket");
                 }
+                depth--;
             }
         }
         if (inSingle || inDouble) {
             throw new IllegalArgumentException("[filter] has unterminated string literal");
         }
-        if (parenDepth != 0 || bracketDepth != 0) {
+        if (depth != 0) {
             throw new IllegalArgumentException("[filter] has unbalanced parentheses or brackets");
         }
     }

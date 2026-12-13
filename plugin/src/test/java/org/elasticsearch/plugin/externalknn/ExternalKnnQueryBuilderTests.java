@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.ParsingException;
@@ -23,8 +24,11 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
+import org.elasticsearch.plugin.externalknn.driver.milvus.MilvusQueryOptions;
+import org.elasticsearch.plugin.externalknn.driver.qdrant.QdrantQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisHybridPolicy;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.vespa.VespaKnnDriver;
@@ -42,6 +46,7 @@ import org.elasticsearch.plugin.externalknn.model.QueryValidation;
 import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
 import org.elasticsearch.plugin.externalknn.model.ScoreSemantics;
 import org.elasticsearch.plugin.externalknn.model.ShardContext;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.plugin.externalknn.spi.DriverCapabilities;
 import org.elasticsearch.plugin.externalknn.spi.DriverQueryValidationException;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
@@ -125,6 +130,63 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
 
         ExternalKnnQueryBuilder vespaStreamRoundTrip = roundTripStream(vespaQuery);
         assertThat(vespaStreamRoundTrip, equalTo(vespaQuery));
+
+        ExternalKnnQueryBuilder qdrantQuery = new ExternalKnnQueryBuilder(
+            "qdrant_prod",
+            "products",
+            "embedding",
+            new float[] { 0.2f, 0.8f },
+            "ext_id",
+            40,
+            "catalog",
+            "{\"must\":[{\"key\":\"category\",\"match\":{\"value\":\"audio\"}}]}",
+            DistanceMetric.COSINE,
+            false,
+            ExecutionMode.SHARD,
+            new QdrantQueryOptions(128, false, Boolean.TRUE, 2.5f, "shard_{shard_id}", false, true, "majority"),
+            null
+        ).boost(1.5f).queryName("qdrant_clause");
+
+        ExternalKnnQueryBuilder qdrantJsonRoundTrip = roundTripXContent(qdrantQuery);
+        assertThat(qdrantJsonRoundTrip, equalTo(qdrantQuery));
+        assertThat(qdrantJsonRoundTrip.hashCode(), equalTo(qdrantQuery.hashCode()));
+        assertThat(roundTripStream(qdrantQuery), equalTo(qdrantQuery));
+
+        ExternalKnnQueryBuilder milvusQuery = new ExternalKnnQueryBuilder(
+            "milvus_prod",
+            "products",
+            "embedding",
+            new float[] { 0.3f, 0.7f },
+            "ext_id",
+            30,
+            "catalog",
+            "category == \"audio\"",
+            DistanceMetric.L2,
+            true,
+            ExecutionMode.SHARD,
+            new MilvusQueryOptions("prod_db", 128, 32, 0.1f, 0.9f, List.of("shard_{shard_id}"), "Bounded", false),
+            null
+        ).boost(3.0f).queryName("milvus_clause");
+
+        ExternalKnnQueryBuilder milvusJsonRoundTrip = roundTripXContent(milvusQuery);
+        assertThat(milvusJsonRoundTrip, equalTo(milvusQuery));
+        assertThat(milvusJsonRoundTrip.hashCode(), equalTo(milvusQuery.hashCode()));
+        assertThat(roundTripStream(milvusQuery), equalTo(milvusQuery));
+    }
+
+    public void testExplicitNullDriverOptionBlocksAccepted() throws Exception {
+        for (String driverKey : List.of("redis", "vespa", "qdrant", "milvus")) {
+            String json = """
+                {
+                  "index": "products",
+                  "field": "embedding",
+                  "vector": [0.1, 0.2],
+                  "%s": null
+                }
+                """.formatted(driverKey);
+            ExternalKnnQueryBuilder parsed = parseJson(json);
+            assertNull("explicit null driver block [" + driverKey + "] should parse as null options", parsed.driverOptions());
+        }
     }
 
     public void testRejectsMultipleDriverOptionBlocksAndUnknownBlocks() {
@@ -145,7 +207,7 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
               "index": "products",
               "field": "embedding",
               "vector": [0.1, 0.2],
-              "qdrant": { "hnsw_ef": 64 }
+              "unknown_backend": { "hnsw_ef": 64 }
             }
             """;
         ParsingException unknownEx = expectThrows(ParsingException.class, () -> parseJson(unknownBlockJson));
@@ -376,6 +438,147 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
         assertThat(ex.getMessage(), containsString("exceeded maximum distinct clauses"));
     }
 
+    public void testCoordinatorDedupPreservesIndependentBoostAndQueryName() throws Exception {
+        AtomicInteger calls = new AtomicInteger(0);
+        KnnDriver fakeRedis = new StubDriver("redis_fast", "redis", new DriverCapabilities(ScoreSemantics.DISTANCE, true, true, true), false) {
+            @Override
+            public void searchGlobal(KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                calls.incrementAndGet();
+                listener.onResponse(new KnnHitList(new long[] { 7L }, new float[] { 0.8f }, 1));
+            }
+        };
+        ExternalKnnService service = new ExternalKnnService(
+            REGISTRY,
+            Map.of("redis_fast", fakeRedis),
+            "redis_fast",
+            () -> ClusterState.EMPTY_STATE,
+            null
+        );
+
+        ExternalKnnQueryBuilder c1 = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f, 0f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            false,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        ).boost(2.5f).queryName("clause_a");
+        ExternalKnnQueryBuilder c2 = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f, 0f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            false,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        ).boost(0.5f).queryName("clause_b");
+
+        CapturingRewriteContext ctx = new CapturingRewriteContext();
+        QueryBuilder p1a = c1.rewrite(ctx);
+        QueryBuilder p1b = c2.rewrite(ctx);
+        ctx.runAsyncActions();
+        assertThat("duplicate clauses must issue only 1 backend RPC", calls.get(), equalTo(1));
+
+        QueryBuilder p2a = p1a.rewrite(ctx);
+        QueryBuilder p2b = p1b.rewrite(ctx);
+        assertThat(p2a, instanceOf(ExternalScoreQueryBuilder.class));
+        assertThat(p2b, instanceOf(ExternalScoreQueryBuilder.class));
+        assertThat(p2a.boost(), equalTo(2.5f));
+        assertThat(p2a.queryName(), equalTo("clause_a"));
+        assertThat(p2b.boost(), equalTo(0.5f));
+        assertThat(p2b.queryName(), equalTo("clause_b"));
+    }
+
+    public void testSyncContextGuardAndStoppedServiceBehavior() throws Exception {
+        AtomicInteger backendCalls = new AtomicInteger(0);
+        KnnDriver fakeRedis = new StubDriver("redis_fast", "redis", new DriverCapabilities(ScoreSemantics.DISTANCE, true, true, true), false) {
+            @Override
+            public void searchGlobal(KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                backendCalls.incrementAndGet();
+                listener.onResponse(KnnHitList.EMPTY);
+            }
+        };
+        ExternalKnnService service = new ExternalKnnService(
+            REGISTRY,
+            Map.of("redis_fast", fakeRedis),
+            "redis_fast",
+            () -> ClusterState.EMPTY_STATE,
+            null
+        );
+
+        ExternalKnnQueryBuilder strictCoord = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            false,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        );
+
+        // Sync-only rewrite context (convertToIndexMetadataContext != null) must return this with zero async actions
+        CapturingRewriteContext metadataCtx = new CapturingRewriteContext() {
+            @Override
+            public QueryRewriteContext convertToIndexMetadataContext() {
+                return this;
+            }
+        };
+        assertSame(strictCoord, strictCoord.rewrite(metadataCtx));
+        assertThat(metadataCtx.actions.size(), equalTo(0));
+        assertThat(backendCalls.get(), equalTo(0));
+
+        // Stopped service: strict mode (fallback_on_error=false) fails sanitized 500 during async action;
+        // fallback_on_error=true degrades cleanly to MatchNoneQueryBuilder!
+        service.start();
+        service.stop();
+
+        CapturingRewriteContext strictCtx = new CapturingRewriteContext();
+        strictCoord.rewrite(strictCtx);
+        Exception failure = strictCtx.runAsyncActionsCapturingFailure();
+        assertThat(failure, instanceOf(ElasticsearchException.class));
+        assertThat(failure.getMessage(), containsString("external_knn client closed"));
+
+        ExternalKnnQueryBuilder fallbackCoord = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            true,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        );
+        CapturingRewriteContext fallbackCtx = new CapturingRewriteContext();
+        QueryBuilder pass1 = fallbackCoord.rewrite(fallbackCtx);
+        fallbackCtx.runAsyncActions();
+        QueryBuilder pass2 = pass1.rewrite(fallbackCtx);
+        assertThat(pass2, instanceOf(MatchNoneQueryBuilder.class));
+    }
+
     private static ExternalKnnQueryBuilder parseJson(String json) throws Exception {
         try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
             assertThat(parser.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
@@ -406,7 +609,7 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
         }
     }
 
-    private static final class CapturingRewriteContext extends QueryRewriteContext {
+    private static class CapturingRewriteContext extends QueryRewriteContext {
         final List<BiConsumer<org.elasticsearch.client.internal.Client, ActionListener<?>>> actions = new ArrayList<>();
 
         CapturingRewriteContext() {
@@ -424,6 +627,22 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
                     throw new RuntimeException(e);
                 }));
             }
+        }
+
+        Exception runAsyncActionsCapturingFailure() {
+            final Exception[] captured = new Exception[1];
+            for (var action : actions) {
+                action.accept(null, new ActionListener<>() {
+                    @Override
+                    public void onResponse(Object r) {}
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        captured[0] = e;
+                    }
+                });
+            }
+            return captured[0];
         }
     }
 

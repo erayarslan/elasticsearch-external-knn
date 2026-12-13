@@ -108,6 +108,7 @@ Common benchmark options (forwarded to ExternalVsEsKnnLocalBenchmark):
   --warmup-iters=<N>        Warmup queries per scenario (default: 50)
   --measure-iters=<N>       Timed queries per cell (default: 500)
   --live-write-rate=<N>     Concurrent background upserts/sec in Scenario 6 (default: 60; 0 disables)
+  --redis-hybrid-policy=<P> Redis filtered KNN hybrid policy: auto, batches, adhoc_bf (default: auto)
   --force-merge             Force-merge ES to 1 segment & Qdrant to 1 segment (default: false / multi-segment)
   --vespa-vector-encoding   Vespa query tensor encoding: hex or array (default: hex)
   --skip-index              Reuse existing indices
@@ -233,6 +234,20 @@ if [[ "${#NORMALIZED_ENGINES[@]}" -eq 0 ]]; then
 fi
 ENGINES_CSV="$(IFS=,; echo "${NORMALIZED_ENGINES[*]}")"
 
+# Verify required CLI tools before starting any stack
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "ERROR: Required command [$1] not found in PATH." >&2
+    exit 1
+  fi
+}
+require_cmd python3
+if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
+  require_cmd docker
+  require_cmd openssl
+  require_cmd curl
+fi
+
 # Auto-detect Docker daemon CPU count
 HOST_CPUS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 DOCKER_CPUS=""
@@ -264,12 +279,32 @@ allocate_cpuset() {
   local start="$1"
   local count="$2"
   local max="$3"
+  if [[ "${count}" -gt "${max}" ]]; then
+    count="${max}"
+  fi
   local list=()
   for ((i = 0; i < count; i++)); do
     list+=("$(( (start + i) % max ))")
   done
   local IFS=,
   echo "${list[*]}"
+}
+
+dedup_cpuset() {
+  local raw="$1"
+  local seen=","
+  local out=()
+  local tok
+  IFS=',' read -r -a toks <<< "${raw}"
+  for tok in "${toks[@]}"; do
+    [[ -z "${tok}" ]] && continue
+    if [[ "${seen}" != *",${tok},"* ]]; then
+      seen+="${tok},"
+      out+=("${tok}")
+    fi
+  done
+  local IFS=,
+  echo "${out[*]}"
 }
 
 HAS_12CPU_BUDGET=false
@@ -292,9 +327,17 @@ elif [[ "${HOST_CPUS}" -lt 2 ]]; then
   DRIVER_CPU_COUNT=1
 fi
 
+USE_CPUSET_PINNING=false
 REQUIRED_DISJOINT_CPUS=$((CPUS_PER_NODE * CONTAINERS_DISJOINT + DRIVER_CPU_COUNT))
-if [[ "${EXTERNAL_CLUSTER}" == "false" && ( "${DOCKER_CPUS}" -lt $((CPUS_PER_NODE * CONTAINERS_DISJOINT)) || "${HOST_CPUS}" -lt "${REQUIRED_DISJOINT_CPUS}" ) ]]; then
-  echo "WARN: Available CPUs (docker=${DOCKER_CPUS}, host=${HOST_CPUS}) fewer than ${REQUIRED_DISJOINT_CPUS} needed for disjoint pinning; CPUsets will overlap." >&2
+if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
+  if [[ "${DOCKER_CPUS}" -ge $((CPUS_PER_NODE * CONTAINERS_DISJOINT)) ]]; then
+    USE_CPUSET_PINNING=true
+  else
+    echo "WARN: Available Docker CPUs (${DOCKER_CPUS}) fewer than $((CPUS_PER_NODE * CONTAINERS_DISJOINT)) needed for disjoint pinning; using CFS cpus quotas without cpuset pinning." >&2
+  fi
+  if [[ "${HOST_CPUS}" -lt "${REQUIRED_DISJOINT_CPUS}" ]]; then
+    echo "WARN: Host CPUs (${HOST_CPUS}) fewer than ${REQUIRED_DISJOINT_CPUS} for fully disjoint driver + containers." >&2
+  fi
 fi
 
 COMP_SLOT_BASE=$((CPUS_PER_NODE * 3))
@@ -307,9 +350,13 @@ COMP2_CPUSET="$(allocate_cpuset $((COMP_SLOT_BASE + CPUS_PER_NODE)) "${CPUS_PER_
 COMP3_CPUSET="$(allocate_cpuset $((COMP_SLOT_BASE + CPUS_PER_NODE * 2)) "${CPUS_PER_NODE}" "${DOCKER_CPUS}")"
 
 MATCHED_ES_CPUS=$((CPUS_PER_NODE * 2))
-MATCHED_ES1_CPUSET="${BASE_ES1_CPUSET},${COMP1_CPUSET}"
-MATCHED_ES2_CPUSET="${BASE_ES2_CPUSET},${COMP2_CPUSET}"
-MATCHED_ES3_CPUSET="${BASE_ES3_CPUSET},${COMP3_CPUSET}"
+if [[ "${EXTERNAL_CLUSTER}" == "false" && "${MATCHED_ES_CPUS}" -gt "${DOCKER_CPUS}" ]]; then
+  echo "WARN: Requested es_matched CPUs/node (${MATCHED_ES_CPUS}) exceeds Docker CPUs (${DOCKER_CPUS}); capping to ${DOCKER_CPUS}." >&2
+  MATCHED_ES_CPUS="${DOCKER_CPUS}"
+fi
+MATCHED_ES1_CPUSET="$(dedup_cpuset "${BASE_ES1_CPUSET},${COMP1_CPUSET}")"
+MATCHED_ES2_CPUSET="$(dedup_cpuset "${BASE_ES2_CPUSET},${COMP2_CPUSET}")"
+MATCHED_ES3_CPUSET="$(dedup_cpuset "${BASE_ES3_CPUSET},${COMP3_CPUSET}")"
 
 export ES1_CPUSET="${BASE_ES1_CPUSET}"
 export ES2_CPUSET="${BASE_ES2_CPUSET}"
@@ -330,12 +377,18 @@ export MILVUS2_CPUSET="${MILVUS2_CPUSET:-${COMP2_CPUSET}}"
 export MILVUS3_CPUSET="${MILVUS3_CPUSET:-${COMP3_CPUSET}}"
 DRIVER_CPUSET="${DRIVER_CPUSET:-$(allocate_cpuset "${DRIVER_CPU_START}" "${DRIVER_CPU_COUNT}" "${HOST_CPUS}")}"
 
-CPU_PIN_INFO="sequential-isolated: es=[${BASE_ES1_CPUSET}|${BASE_ES2_CPUSET}|${BASE_ES3_CPUSET}]"
-[[ "${ENABLE_ES_MATCHED}" == "true" ]] && CPU_PIN_INFO+=" es_matched=[${MATCHED_ES1_CPUSET}|${MATCHED_ES2_CPUSET}|${MATCHED_ES3_CPUSET}]"
-if [[ "${ENABLE_REDIS}" == "true" || "${ENABLE_QDRANT}" == "true" || "${ENABLE_MILVUS}" == "true" || "${ENABLE_VESPA}" == "true" ]]; then
-  CPU_PIN_INFO+=" active_competitor=[${COMP1_CPUSET}|${COMP2_CPUSET}|${COMP3_CPUSET}]"
+if [[ "${EXTERNAL_CLUSTER}" == "true" ]]; then
+  CPU_PIN_INFO="external-cluster"
+elif [[ "${USE_CPUSET_PINNING}" == "true" ]]; then
+  CPU_PIN_INFO="sequential-isolated: es=[${BASE_ES1_CPUSET}|${BASE_ES2_CPUSET}|${BASE_ES3_CPUSET}]"
+  [[ "${ENABLE_ES_MATCHED}" == "true" ]] && CPU_PIN_INFO+=" es_matched=[${MATCHED_ES1_CPUSET}|${MATCHED_ES2_CPUSET}|${MATCHED_ES3_CPUSET}]"
+  if [[ "${ENABLE_REDIS}" == "true" || "${ENABLE_QDRANT}" == "true" || "${ENABLE_MILVUS}" == "true" || "${ENABLE_VESPA}" == "true" ]]; then
+    CPU_PIN_INFO+=" active_competitor=[${COMP1_CPUSET}|${COMP2_CPUSET}|${COMP3_CPUSET}]"
+  fi
+  CPU_PIN_INFO+=" driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node)"
+else
+  CPU_PIN_INFO="sequential-isolated-cfs: ${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node (docker_cpus=${DOCKER_CPUS}, no cpuset pinning)"
 fi
-CPU_PIN_INFO+=" driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node)"
 
 detect_java_major() {
   local java_bin="$1"
@@ -399,13 +452,42 @@ for a in "${BENCH_ARGS[@]:-}"; do
   [[ "$a" == --tls-ca-cert* ]] && HAS_TLS_CA_CERT=true
 done
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/external-knn-bench.XXXXXX")"
+if [[ "${EXTERNAL_CLUSTER}" == "true" ]]; then
+  if [[ "${HAS_ES_URLS}" == "false" ]]; then
+    echo "ERROR: --external-cluster requires explicit --es-urls=<url1,url2,...> (refusing localhost Docker port fallback)." >&2
+    exit 1
+  fi
+  if [[ "${ENABLE_REDIS}" == "true" && "${HAS_REDIS_NODES}" == "false" ]]; then
+    echo "ERROR: --external-cluster with redis requires explicit --redis-nodes=<host:port,...>." >&2
+    exit 1
+  fi
+  if [[ "${ENABLE_QDRANT}" == "true" && "${HAS_QDRANT_URLS}" == "false" ]]; then
+    echo "ERROR: --external-cluster with qdrant requires explicit --qdrant-urls=<url,...>." >&2
+    exit 1
+  fi
+  if [[ "${ENABLE_VESPA}" == "true" && "${HAS_VESPA_URLS}" == "false" ]]; then
+    echo "ERROR: --external-cluster with vespa requires explicit --vespa-urls=<url,...>." >&2
+    exit 1
+  fi
+  if [[ "${ENABLE_MILVUS}" == "true" && "${HAS_MILVUS_URLS}" == "false" ]]; then
+    echo "ERROR: --external-cluster with milvus requires explicit --milvus-urls=<url,...>." >&2
+    exit 1
+  fi
+fi
+
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_ROOT="${TMP_ROOT%/}"
+WORK_DIR="$(mktemp -d "${TMP_ROOT}/external-knn-bench.XXXXXX")"
 chmod 755 "${WORK_DIR}"
 export BENCH_CERTS_DIR="${WORK_DIR}/certs"
 mkdir -p "${BENCH_CERTS_DIR}"
 chmod 755 "${BENCH_CERTS_DIR}"
 
-COMPOSE_DOWN_CMD=(docker compose --profile redis --profile qdrant --profile vespa --profile milvus -f "${COMPOSE_FILE}" -f "${CPUSET_COMPOSE_FILE}")
+COMPOSE_FILES=(-f "${COMPOSE_FILE}")
+if [[ "${USE_CPUSET_PINNING}" == "true" ]]; then
+  COMPOSE_FILES+=(-f "${CPUSET_COMPOSE_FILE}")
+fi
+COMPOSE_DOWN_CMD=(docker compose --profile redis --profile qdrant --profile vespa --profile milvus "${COMPOSE_FILES[@]}")
 STARTED_COMPOSE=false
 
 cleanup() {
@@ -455,7 +537,7 @@ cd "${PLUGIN_ROOT}"
 if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
   echo "Building external-knn ${PLUGIN_VERSION} plugin ZIP and Elasticsearch Docker image once..."
   ./gradlew --no-daemon bundlePlugin -q
-  docker compose -f "${COMPOSE_FILE}" -f "${CPUSET_COMPOSE_FILE}" build es-node-1
+  docker compose "${COMPOSE_FILES[@]}" build es-node-1
 fi
 
 echo "========================================================================================================"
@@ -499,11 +581,12 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
     "${COMPOSE_DOWN_CMD[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
     STARTED_COMPOSE=true
 
+    export BENCH_ACTIVE_ENGINE="${eng}"
     ENG_COMPOSE_CMD=(docker compose)
     if [[ "${eng}" != "es" && "${eng}" != "es_matched" ]]; then
       ENG_COMPOSE_CMD+=(--profile "${eng}")
     fi
-    ENG_COMPOSE_CMD+=(-f "${COMPOSE_FILE}" -f "${CPUSET_COMPOSE_FILE}")
+    ENG_COMPOSE_CMD+=("${COMPOSE_FILES[@]}")
 
     echo "Starting fresh isolated stack: 3-node ES (${STEP_ES_PROCS} CPU/node, mem=${ES_MEM_LIMIT}) + target=${eng}..."
     "${ENG_COMPOSE_CMD[@]}" up -d --no-build --wait
@@ -525,29 +608,28 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
     echo "Isolated stack ready for [${eng}]."
   fi
 
-  STEP_ARGS=("${BENCH_ARGS[@]:-}")
   CLEAN_STEP_ARGS=()
-  for a in "${STEP_ARGS[@]}"; do
-    [[ -n "${a}" ]] && CLEAN_STEP_ARGS+=("${a}")
-  done
+  if [[ "${#BENCH_ARGS[@]}" -gt 0 ]]; then
+    CLEAN_STEP_ARGS=("${BENCH_ARGS[@]}")
+  fi
   CLEAN_STEP_ARGS+=("--engines=${eng}")
   CLEAN_STEP_ARGS+=("--modes=${MODES}")
   CLEAN_STEP_ARGS+=("--output-json=${part_json}")
 
-  if [[ "${HAS_ES_URLS}" == "false" ]]; then
+  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_ES_URLS}" == "false" ]]; then
     CLEAN_STEP_ARGS+=("--es-urls=http://127.0.0.1:${ES1_PORT},http://127.0.0.1:${ES2_PORT},http://127.0.0.1:${ES3_PORT}")
   fi
   if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_TLS_CA_CERT}" == "false" ]]; then
     CLEAN_STEP_ARGS+=("--tls-ca-cert=${BENCH_CERTS_DIR}/ca.pem")
   fi
-  if [[ "${eng}" == "redis" && "${HAS_REDIS_NODES}" == "false" ]]; then
+  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${eng}" == "redis" && "${HAS_REDIS_NODES}" == "false" ]]; then
     CLEAN_STEP_ARGS+=("--redis-nodes=127.0.0.1:${REDIS1_PORT},127.0.0.1:${REDIS2_PORT},127.0.0.1:${REDIS3_PORT}")
   fi
-  if [[ "${eng}" == "qdrant" && "${HAS_QDRANT_URLS}" == "false" ]]; then
+  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${eng}" == "qdrant" && "${HAS_QDRANT_URLS}" == "false" ]]; then
     CLEAN_STEP_ARGS+=("--qdrant-urls=https://127.0.0.1:${QDRANT1_PORT},https://127.0.0.1:${QDRANT2_PORT},https://127.0.0.1:${QDRANT3_PORT}")
   fi
   if [[ "${eng}" == "vespa" ]]; then
-    if [[ "${HAS_VESPA_URLS}" == "false" ]]; then
+    if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_VESPA_URLS}" == "false" ]]; then
       CLEAN_STEP_ARGS+=("--vespa-urls=https://127.0.0.1:${VESPA1_TLS_PORT},https://127.0.0.1:${VESPA2_TLS_PORT},https://127.0.0.1:${VESPA3_TLS_PORT}")
     fi
     if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
@@ -568,7 +650,7 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
     fi
   fi
   if [[ "${eng}" == "milvus" ]]; then
-    if [[ "${HAS_MILVUS_URLS}" == "false" ]]; then
+    if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_MILVUS_URLS}" == "false" ]]; then
       CLEAN_STEP_ARGS+=("--milvus-urls=https://127.0.0.1:${MILVUS1_PORT},https://127.0.0.1:${MILVUS2_PORT},https://127.0.0.1:${MILVUS3_PORT}")
     fi
     if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_MILVUS_METRICS_URLS}" == "false" ]]; then
@@ -592,7 +674,7 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
 
   printf '%s\n' "${CLEAN_STEP_ARGS[@]}" > "${args_file}"
 
-  if command -v taskset >/dev/null 2>&1; then
+  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${USE_CPUSET_PINNING}" == "true" ]] && command -v taskset >/dev/null 2>&1; then
     taskset -c "${DRIVER_CPUSET}" ./gradlew --no-daemon runLocalBenchmark \
       -PbenchHeap="${BENCH_HEAP}" \
       -PbenchArgsFile="${args_file}"
@@ -614,4 +696,8 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
 done
 
 mkdir -p "$(dirname "${FINAL_OUTPUT_JSON}")"
-python3 "${SCRIPT_DIR}/merge-results.py" --cpu-pin-info="${CPU_PIN_INFO}" "${FINAL_OUTPUT_JSON}" "${PART_JSONS[@]}"
+MERGE_ARGS=()
+if [[ "${EXTERNAL_CLUSTER}" == "false" && "${HAS_CPU_PIN_INFO}" == "false" ]]; then
+  MERGE_ARGS+=("--cpu-pin-info=${CPU_PIN_INFO}")
+fi
+python3 "${SCRIPT_DIR}/merge-results.py" "${MERGE_ARGS[@]}" "${FINAL_OUTPUT_JSON}" "${PART_JSONS[@]}"

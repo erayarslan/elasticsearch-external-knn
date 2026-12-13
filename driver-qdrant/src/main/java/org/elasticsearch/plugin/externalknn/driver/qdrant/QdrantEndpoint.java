@@ -122,7 +122,10 @@ public final class QdrantEndpoint {
      * {@code ?consistency=<value>} and {@code timeout=<seconds>} query parameters.
      */
     public URI queryUri(String collection, @Nullable String consistency, long timeoutSeconds) {
-        String encodedCol = URLEncoder.encode(collection, StandardCharsets.UTF_8).replace("+", "%20");
+        if (collection == null || collection.isBlank() || ".".equals(collection.trim()) || "..".equals(collection.trim())) {
+            throw new IllegalArgumentException("Invalid Qdrant collection name [" + collection + "]");
+        }
+        String encodedCol = URLEncoder.encode(collection.trim(), StandardCharsets.UTF_8).replace("+", "%20");
         StringBuilder sb = new StringBuilder(basePrefix.length() + encodedCol.length() + 48);
         sb.append(basePrefix).append("/collections/").append(encodedCol).append("/points/query");
         boolean hasQuery = false;

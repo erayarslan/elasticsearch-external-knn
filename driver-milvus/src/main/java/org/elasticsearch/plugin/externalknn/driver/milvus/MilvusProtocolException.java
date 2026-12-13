@@ -16,13 +16,13 @@
 
 package org.elasticsearch.plugin.externalknn.driver.milvus;
 
-import java.io.IOException;
+import org.elasticsearch.plugin.externalknn.spi.BackendProtocolException;
 
 /**
  * Thrown when Milvus returns an unexpected HTTP status, non-zero REST v2 error {@code code},
  * malformed JSON payload, or oversized response body.
  */
-public final class MilvusProtocolException extends IOException {
+public final class MilvusProtocolException extends BackendProtocolException {
 
     private final int httpStatus;
     private final boolean retryable;

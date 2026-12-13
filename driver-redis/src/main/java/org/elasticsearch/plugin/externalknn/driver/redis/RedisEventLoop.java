@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -69,8 +70,11 @@ final class RedisEventLoop implements Closeable {
     private static final Logger logger = LogManager.getLogger(RedisEventLoop.class);
 
     private static final int MAX_WRITEV_BATCH = 32;
+    private static final int MAX_READ_ITERATIONS_PER_TICK = 32;
+    private static final int MAX_READ_BYTES_PER_TICK = 1024 * 1024;
     private static final long MIN_STALLED_CONN_RESET_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final long MAX_CONNECT_HANDSHAKE_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long SHARED_DNS_POLL_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
     static final int MAX_CONCURRENT_DNS_HOSTS_CAP = 32;
     private static final int MAX_PENDING_DNS_HOSTS = 256;
 
@@ -119,15 +123,6 @@ final class RedisEventLoop implements Closeable {
 
         boolean isEnabled() {
             return password != null && password.length > 0;
-        }
-
-        void zeroOut() {
-            if (username != null) {
-                Arrays.fill(username, (byte) 0);
-            }
-            if (password != null) {
-                Arrays.fill(password, (byte) 0);
-            }
         }
 
         @Nullable
@@ -183,12 +178,20 @@ final class RedisEventLoop implements Closeable {
         return Math.min(MAX_CONCURRENT_DNS_HOSTS_CAP, Math.min(workerThreads - 1, Math.max(2, workerThreads / 2)));
     }
 
+    static int computeMaxConcurrentDnsHosts(int maxConnectionsPerNode, int maxWorkerThreads) {
+        int perNode = computeMaxConcurrentDnsHosts(maxConnectionsPerNode);
+        int poolHeadroom = Math.max(1, Math.min(8, maxWorkerThreads - 3));
+        return Math.max(1, Math.min(perNode, poolHeadroom));
+    }
+
     private final Executor executor;
     @Nullable
     private final ThreadContext threadContext;
     private final int channelsPerNode;
     private final int maxInFlightPerChannel;
     private final int maxConcurrentDnsHosts;
+    @Nullable
+    private final Semaphore sharedDnsPermits;
     private final DnsResolver dnsResolver;
     private final Function<ConnectionRole, AuthCredentials> credentialsProvider;
 
@@ -235,8 +238,9 @@ final class RedisEventLoop implements Closeable {
     private volatile LifecycleState lifecycle = LifecycleState.NEW;
     private volatile Selector selector;
     private volatile Thread loopThread;
+    private boolean loopStarted;
     private final AtomicBoolean selectorBlocked = new AtomicBoolean(false);
-    private final CountDownLatch stoppedLatch = new CountDownLatch(1);
+    private volatile CountDownLatch stoppedLatch = new CountDownLatch(1);
 
     RedisEventLoop(
         Executor executor,
@@ -244,7 +248,7 @@ final class RedisEventLoop implements Closeable {
         int maxInFlightPerChannel,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
-        this(executor, null, channelsPerNode, maxInFlightPerChannel, 2, credentialsProvider);
+        this(executor, null, channelsPerNode, maxInFlightPerChannel, 2, null, InetAddress::getByName, credentialsProvider);
     }
 
     RedisEventLoop(
@@ -255,7 +259,16 @@ final class RedisEventLoop implements Closeable {
         int maxConcurrentDnsHosts,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
-        this(executor, threadContext, channelsPerNode, maxInFlightPerChannel, maxConcurrentDnsHosts, InetAddress::getByName, credentialsProvider);
+        this(
+            executor,
+            threadContext,
+            channelsPerNode,
+            maxInFlightPerChannel,
+            maxConcurrentDnsHosts,
+            null,
+            InetAddress::getByName,
+            credentialsProvider
+        );
     }
 
     RedisEventLoop(
@@ -267,11 +280,25 @@ final class RedisEventLoop implements Closeable {
         DnsResolver dnsResolver,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
+        this(executor, threadContext, channelsPerNode, maxInFlightPerChannel, maxConcurrentDnsHosts, null, dnsResolver, credentialsProvider);
+    }
+
+    RedisEventLoop(
+        Executor executor,
+        @Nullable ThreadContext threadContext,
+        int channelsPerNode,
+        int maxInFlightPerChannel,
+        int maxConcurrentDnsHosts,
+        @Nullable Semaphore sharedDnsPermits,
+        DnsResolver dnsResolver,
+        Function<ConnectionRole, AuthCredentials> credentialsProvider
+    ) {
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.threadContext = threadContext;
         this.channelsPerNode = Math.max(1, channelsPerNode);
         this.maxInFlightPerChannel = Math.max(1, maxInFlightPerChannel);
         this.maxConcurrentDnsHosts = Math.max(1, Math.min(MAX_CONCURRENT_DNS_HOSTS_CAP, maxConcurrentDnsHosts));
+        this.sharedDnsPermits = sharedDnsPermits;
         this.dnsResolver = Objects.requireNonNull(dnsResolver, "dnsResolver must not be null");
         this.credentialsProvider = Objects.requireNonNull(credentialsProvider, "credentialsProvider must not be null");
     }
@@ -331,10 +358,14 @@ final class RedisEventLoop implements Closeable {
     }
 
     void resetDataConnections(String reason, @Nullable Runnable afterReset) {
-        if (lifecycle != LifecycleState.RUNNING) {
-            if (afterReset != null) {
+        AtomicBoolean ran = new AtomicBoolean(false);
+        Runnable runAfterOnce = () -> {
+            if (afterReset != null && ran.compareAndSet(false, true)) {
                 afterReset.run();
             }
+        };
+        if (lifecycle != LifecycleState.RUNNING) {
+            runAfterOnce.run();
             return;
         }
         controlTasks.add(() -> {
@@ -357,11 +388,13 @@ final class RedisEventLoop implements Closeable {
                     }
                 }
             } finally {
-                if (afterReset != null) {
-                    afterReset.run();
-                }
+                runAfterOnce.run();
             }
         });
+        if (lifecycle == LifecycleState.CLOSED) {
+            runAfterOnce.run();
+            return;
+        }
         wakeup();
     }
 
@@ -374,10 +407,14 @@ final class RedisEventLoop implements Closeable {
     }
 
     void resetRoleConnections(ConnectionRole role, String reason, @Nullable Runnable afterReset) {
-        if (lifecycle != LifecycleState.RUNNING) {
-            if (afterReset != null) {
+        AtomicBoolean ran = new AtomicBoolean(false);
+        Runnable runAfterOnce = () -> {
+            if (afterReset != null && ran.compareAndSet(false, true)) {
                 afterReset.run();
             }
+        };
+        if (lifecycle != LifecycleState.RUNNING) {
+            runAfterOnce.run();
             return;
         }
         controlTasks.add(() -> {
@@ -400,11 +437,13 @@ final class RedisEventLoop implements Closeable {
                     }
                 }
             } finally {
-                if (afterReset != null) {
-                    afterReset.run();
-                }
+                runAfterOnce.run();
             }
         });
+        if (lifecycle == LifecycleState.CLOSED) {
+            runAfterOnce.run();
+            return;
+        }
         wakeup();
     }
 
@@ -459,16 +498,20 @@ final class RedisEventLoop implements Closeable {
                 try {
                     opened = Selector.open();
                     final Selector activeSelector = opened;
+                    final CountDownLatch runLatch = new CountDownLatch(1);
                     this.selector = activeSelector;
+                    this.stoppedLatch = runLatch;
+                    this.loopStarted = false;
                     // Hold STARTING under lifecycleLock until executor submission commits so concurrent
                     // callers cannot observe RUNNING and strand commands if executeClean() throws.
                     this.lifecycle = LifecycleState.STARTING;
-                    executeClean(() -> runLoop(activeSelector));
+                    executeClean(() -> runLoop(activeSelector, runLatch));
                     this.lifecycle = LifecycleState.RUNNING;
                     return true;
                 } catch (IOException | RuntimeException e) {
                     this.lifecycle = LifecycleState.NEW;
                     this.selector = null;
+                    this.loopStarted = false;
                     closeQuietly(opened);
                     startError = e;
                 }
@@ -541,7 +584,20 @@ final class RedisEventLoop implements Closeable {
         }
     }
 
-    private void dispatchDnsFlight(DnsLookupFlight flight) {
+    private boolean tryDispatchDnsFlight(DnsLookupFlight flight) {
+        boolean acquiredSharedPermit = false;
+        if (sharedDnsPermits != null) {
+            if (sharedDnsPermits.tryAcquire() == false) {
+                return false;
+            }
+            acquiredSharedPermit = true;
+        }
+        AtomicBoolean permitHeld = new AtomicBoolean(acquiredSharedPermit);
+        Runnable releasePermitOnce = () -> {
+            if (permitHeld.compareAndSet(true, false) && sharedDnsPermits != null) {
+                sharedDnsPermits.release();
+            }
+        };
         activeDnsLookups++;
         try {
             executeClean(() -> {
@@ -551,15 +607,22 @@ final class RedisEventLoop implements Closeable {
                     resolved = dnsResolver.resolve(flight.host);
                 } catch (IOException e) {
                     dnsErr = e;
-                } catch (RuntimeException e) {
+                } catch (Throwable e) {
                     dnsErr = new IOException("DNS resolution failed for [" + flight.host + "]", e);
+                    if (e instanceof Error err) {
+                        throw err;
+                    }
+                } finally {
+                    releasePermitOnce.run();
+                    final InetAddress finalAddr = resolved;
+                    final IOException finalErr = dnsErr;
+                    controlTasks.add(() -> finishDnsFlight(flight, finalAddr, finalErr));
+                    wakeup();
                 }
-                final InetAddress finalAddr = resolved;
-                final IOException finalErr = dnsErr;
-                controlTasks.add(() -> finishDnsFlight(flight, finalAddr, finalErr));
-                wakeup();
             });
-        } catch (RuntimeException e) {
+            return true;
+        } catch (Throwable e) {
+            releasePermitOnce.run();
             if (activeDnsLookups > 0) {
                 activeDnsLookups--;
             }
@@ -568,6 +631,10 @@ final class RedisEventLoop implements Closeable {
             for (DnsWaiter waiter : flight.waiters) {
                 waiter.conn.onDnsResolved(waiter.attemptId, null, waiter.port, scheduleErr);
             }
+            if (e instanceof Error err) {
+                throw err;
+            }
+            return true;
         }
     }
 
@@ -584,25 +651,31 @@ final class RedisEventLoop implements Closeable {
 
     private void pumpPendingDnsQueue() {
         while (lifecycle == LifecycleState.RUNNING && activeDnsLookups < maxConcurrentDnsHosts) {
-            DnsLookupFlight next = pendingDnsQueue.pollFirst();
+            DnsLookupFlight next = pendingDnsQueue.peekFirst();
             if (next == null) {
                 return;
             }
             if (inFlightDnsByHost.get(next.host) != next) {
+                pendingDnsQueue.pollFirst();
                 continue;
             }
             if (next.hasLiveWaiter() == false) {
+                pendingDnsQueue.pollFirst();
                 inFlightDnsByHost.remove(next.host, next);
                 continue;
             }
-            dispatchDnsFlight(next);
+            if (tryDispatchDnsFlight(next) == false) {
+                return;
+            }
+            pendingDnsQueue.pollFirst();
         }
     }
 
-    private void runLoop(Selector sel) {
+    private void runLoop(Selector sel, CountDownLatch runLatch) {
         // Wait until ensureStarted() releases lifecycleLock after committing RUNNING (or CLOSED).
         synchronized (lifecycleLock) {
             this.loopThread = Thread.currentThread();
+            this.loopStarted = true;
         }
         try {
             while (lifecycle == LifecycleState.RUNNING && Thread.currentThread().isInterrupted() == false) {
@@ -657,13 +730,22 @@ final class RedisEventLoop implements Closeable {
                 logger.warn("Unexpected fatal error in Redis NIO event loop", t);
             }
         } finally {
+            boolean explicitClose = false;
             try {
                 synchronized (lifecycleLock) {
-                    this.lifecycle = LifecycleState.CLOSED;
+                    explicitClose = (this.lifecycle == LifecycleState.CLOSED);
+                    if (explicitClose == false) {
+                        this.lifecycle = LifecycleState.NEW;
+                    }
                     this.selector = null;
+                    this.loopStarted = false;
                 }
-                IOException closeErr = new ClientClosedException("Redis KNN client is closed");
-                drainControlTasksOnClose();
+                IOException closeErr = explicitClose
+                    ? new ClientClosedException("Redis KNN client is closed")
+                    : new IOException("Redis event loop exited unexpectedly");
+                if (explicitClose) {
+                    drainControlTasksOnClose();
+                }
                 for (ConnectionStripe stripe : stripes.values()) {
                     try {
                         stripe.closeAll(closeErr);
@@ -682,9 +764,11 @@ final class RedisEventLoop implements Closeable {
             } finally {
                 closeQuietly(sel);
                 this.loopThread = null;
-                stoppedLatch.countDown();
-                // Final drain in case a racing send() enqueued just before lifecycle transitioned to CLOSED.
-                drainControlTasksOnClose();
+                runLatch.countDown();
+                if (explicitClose) {
+                    // Final drain in case a racing send() enqueued just before lifecycle transitioned to CLOSED.
+                    drainControlTasksOnClose();
+                }
             }
         }
     }
@@ -728,6 +812,12 @@ final class RedisEventLoop implements Closeable {
                 minDelay = delay;
             }
         }
+        if (pendingDnsQueue.isEmpty() == false) {
+            pumpPendingDnsQueue();
+            if (pendingDnsQueue.isEmpty() == false && SHARED_DNS_POLL_DELAY_NANOS < minDelay) {
+                minDelay = SHARED_DNS_POLL_DELAY_NANOS;
+            }
+        }
         return minDelay;
     }
 
@@ -741,31 +831,47 @@ final class RedisEventLoop implements Closeable {
      */
     boolean closeAndAwaitStop() {
         boolean wasRunning;
+        CountDownLatch latchToAwait;
         synchronized (lifecycleLock) {
+            latchToAwait = this.stoppedLatch;
             if (this.lifecycle == LifecycleState.CLOSED) {
-                return stoppedLatch.getCount() == 0;
+                wasRunning = latchToAwait.getCount() > 0;
+            } else {
+                wasRunning = this.lifecycle == LifecycleState.RUNNING || this.lifecycle == LifecycleState.STARTING;
+                this.lifecycle = LifecycleState.CLOSED;
+                if (wasRunning == false) {
+                    latchToAwait.countDown();
+                }
             }
-            wasRunning = this.lifecycle == LifecycleState.RUNNING || this.lifecycle == LifecycleState.STARTING;
-            this.lifecycle = LifecycleState.CLOSED;
         }
         boolean loopStopped = true;
         if (wasRunning) {
             wakeupUnconditionally();
             if (Thread.currentThread() != this.loopThread) {
                 try {
-                    loopStopped = stoppedLatch.await(2, TimeUnit.SECONDS);
+                    loopStopped = latchToAwait.await(2, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    loopStopped = stoppedLatch.getCount() == 0;
+                    loopStopped = latchToAwait.getCount() == 0;
                 }
             } else {
                 loopStopped = false;
             }
-        } else {
-            stoppedLatch.countDown();
         }
         if (loopStopped) {
             drainControlTasksOnClose();
+        } else {
+            Selector leakedSelector = null;
+            synchronized (lifecycleLock) {
+                if (this.loopStarted == false && this.selector != null) {
+                    leakedSelector = this.selector;
+                    this.selector = null;
+                }
+            }
+            if (leakedSelector != null) {
+                closeQuietly(leakedSelector);
+                drainControlTasksOnClose();
+            }
         }
         return loopStopped;
     }
@@ -1089,7 +1195,6 @@ final class RedisEventLoop implements Closeable {
         private boolean receivedAnyReplySinceConnect;
         private long connectAttemptId;
         private long connectStartNanos;
-        private long connectBudgetNanos;
         private long connectDeadlineNanos;
 
         MultiplexedConnection(PoolKey key) {
@@ -1124,14 +1229,13 @@ final class RedisEventLoop implements Closeable {
             } else if (state == ConnState.READY) {
                 flushWrites();
             } else {
-                // Anchor connectDeadlineNanos to connectStartNanos so a short-budget retry never
-                // prematurely aborts a handshake for co-queued normal-budget commands, while still
-                // preventing continuous traffic from sliding the handshake deadline indefinitely.
-                long now = System.nanoTime();
-                long cmdBudget = Math.min(MAX_CONNECT_HANDSHAKE_NANOS, Math.max(0L, cmd.deadlineNanos - now));
-                if (cmdBudget > connectBudgetNanos) {
-                    connectBudgetNanos = cmdBudget;
-                    connectDeadlineNanos = connectStartNanos + connectBudgetNanos;
+                // Advance connectDeadlineNanos toward min(cmd.deadlineNanos, connectStartNanos + MAX_CONNECT_HANDSHAKE_NANOS)
+                // using signed nano deltas so a cold TCP/AUTH handshake slower than one request timeout can still
+                // complete for subsequent arrivals without livelocking, while capping total handshake time at 5s.
+                long capDeadline = connectStartNanos + MAX_CONNECT_HANDSHAKE_NANOS;
+                long desiredDeadline = (cmd.deadlineNanos - capDeadline) > 0L ? capDeadline : cmd.deadlineNanos;
+                if ((desiredDeadline - connectDeadlineNanos) > 0L) {
+                    connectDeadlineNanos = desiredDeadline;
                 }
             }
         }
@@ -1141,17 +1245,19 @@ final class RedisEventLoop implements Closeable {
             final long attemptId = ++this.connectAttemptId;
             long now = System.nanoTime();
             this.connectStartNanos = now;
-            long maxBudget = 0L;
+            long capDeadline = now + MAX_CONNECT_HANDSHAKE_NANOS;
+            long bestDeadline = now;
+            boolean foundPositive = false;
             for (PendingCommand cmd : pendingWrite) {
-                long b = cmd.deadlineNanos - now;
-                if (b > maxBudget) {
-                    maxBudget = b;
+                if ((cmd.deadlineNanos - now) > 0L) {
+                    long capped = (cmd.deadlineNanos - capDeadline) > 0L ? capDeadline : cmd.deadlineNanos;
+                    if (foundPositive == false || (capped - bestDeadline) > 0L) {
+                        bestDeadline = capped;
+                        foundPositive = true;
+                    }
                 }
             }
-            this.connectBudgetNanos = maxBudget > 0L
-                ? Math.min(MAX_CONNECT_HANDSHAKE_NANOS, maxBudget)
-                : MIN_STALLED_CONN_RESET_NANOS;
-            this.connectDeadlineNanos = now + this.connectBudgetNanos;
+            this.connectDeadlineNanos = foundPositive ? bestDeadline : (now + MIN_STALLED_CONN_RESET_NANOS);
             InetAddress literalAddr = parseIpLiteral(ep.host());
             if (literalAddr != null) {
                 try {
@@ -1186,11 +1292,10 @@ final class RedisEventLoop implements Closeable {
             flight.addOrReplaceWaiter(this, attemptId, ep.port());
             inFlightDnsByHost.put(host, flight);
             this.state = ConnState.RESOLVING;
-            if (activeDnsLookups < maxConcurrentDnsHosts) {
-                dispatchDnsFlight(flight);
-            } else {
-                pendingDnsQueue.addLast(flight);
+            if (activeDnsLookups < maxConcurrentDnsHosts && tryDispatchDnsFlight(flight)) {
+                return;
             }
+            pendingDnsQueue.addLast(flight);
         }
 
         boolean isWaitingForDns(long attemptId) {
@@ -1402,7 +1507,14 @@ final class RedisEventLoop implements Closeable {
 
         @SuppressForbidden(reason = "Non-blocking SocketChannel read driven by Selector")
         private void drainReads() throws IOException {
-            while (state != ConnState.DISCONNECTED && state != ConnState.RESOLVING && state != ConnState.CLOSED && channel != null) {
+            int iterations = 0;
+            int totalBytesRead = 0;
+            while (state != ConnState.DISCONNECTED
+                && state != ConnState.RESOLVING
+                && state != ConnState.CLOSED
+                && channel != null
+                && iterations < MAX_READ_ITERATIONS_PER_TICK
+                && totalBytesRead < MAX_READ_BYTES_PER_TICK) {
                 readBuffer.clear();
                 int bytesRead = channel.read(readBuffer);
                 if (bytesRead < 0) {
@@ -1411,6 +1523,8 @@ final class RedisEventLoop implements Closeable {
                 if (bytesRead == 0) {
                     break;
                 }
+                iterations++;
+                totalBytesRead += bytesRead;
                 readBuffer.flip();
                 decoder.append(readBuffer);
 

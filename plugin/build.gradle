@@ -73,7 +73,9 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
     new ZipFile(zipFile).withCloseable { zf ->
       zf.entries().each { entry ->
         if (!entry.directory) {
-          entries.add(entry.name)
+          if (!entries.add(entry.name)) {
+            throw new GradleException("Duplicate entry in plugin bundle ZIP: ${entry.name}")
+          }
         }
       }
     }

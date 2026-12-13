@@ -20,7 +20,7 @@ bin/elasticsearch-keystore add-file external_knn.providers.qdrant_prod.tls.ca_ce
 
 - By default, `api_key` is sent as `api-key: <key>` (`auth_header: "api-key"`, `auth_scheme: ""`).
 - To send a Bearer token instead (for example behind a reverse proxy or Qdrant JWT RBAC), set `auth_header: "Authorization"` and `auth_scheme: "Bearer"`.
-- JDK restricted HTTP headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`) are rejected at validation time.
+- Restricted HTTP/1.1 & RFC 9113 HTTP/2 headers (`Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Content-Type`, `Accept`, `Transfer-Encoding`, `Date`, `Keep-Alive`, `Proxy-Connection`, `TE`) are rejected at validation time.
 - Configuring `api_key` with any plaintext `http://` endpoint emits an operator `WARN` log; prefer `https://` in production.
 
 ---
@@ -75,17 +75,17 @@ In `execution_mode: "shard"`, each ES shard `s` executes **1 targeted Qdrant RPC
 
 | Setting | Default | Scope | Description |
 |---|---|---|---|
-| `endpoints` | `["http://127.0.0.1:6333"]` | Dynamic | Qdrant REST HTTP/HTTPS base URLs (normalized & deduplicated). Round-robin + failover when `scatter_gather: false`; parallel fanout when `scatter_gather: true`; `endpoints[shard_id % N]` in `shard` mode. |
+| `endpoints` | `["http://127.0.0.1:6333"]` | Dynamic | Qdrant REST HTTP/HTTPS base URLs (`1..256`, normalized & deduplicated). Round-robin + failover when `scatter_gather: false`; parallel fanout when `scatter_gather: true`; `endpoints[shard_id % N]` in `shard` mode. |
 | `http_version` | `http2` | Dynamic | HTTP protocol version: `http2` (ALPN-multiplexed over `https://`; automatically uses keep-alive HTTP/1.1 on plaintext `http://` POSTs to avoid JDK `Upgrade: h2c` fallback overhead) or `http1_1`. |
 | `connect_timeout` | `2s` | Dynamic | TCP/TLS connect timeout (`100ms..60s`). |
-| `max_concurrent_requests` | `256` | Dynamic | Bounded in-flight concurrency backpressure limit (`1..4096`). |
+| `max_concurrent_requests` | `256` | Dynamic | Bounded in-flight concurrency backpressure limit (`1..4096`; must be `>= endpoints.size()` when `scatter_gather: true`). |
 | `scatter_gather` | `false` | Dynamic | `false` for native distributed Qdrant cluster routing (1 RPC round-robin + failover); `true` for plugin-side async scatter-gather across independent standalone Qdrant shards. |
 | `allow_partial_results` | `true` | Dynamic | When `scatter_gather: true`, gather partial shard results with degradation headers when a subset of shards fail (`true`) or fail the clause (`false`). |
 | `hnsw_ef` | `0` *(collection default)* | Dynamic | Default `params.hnsw_ef` HNSW search width (`0..100000`, `0` omits `hnsw_ef`). |
 | `exact` | `false` | Dynamic | Default `params.exact` (`true` forces exact brute-force scan instead of HNSW). |
 | `indexed_only` | `false` | Dynamic | Default `params.indexed_only` (`true` skips unindexed segments during search). |
-| `id_from_point_id` | `true` | Dynamic | Extract ES `ext_id` directly from Qdrant's native integer `u64` point `id` (`with_payload: false, with_vector: false`, zero payload disk I/O). Set `false` to fetch and read `payload.<id_field>` (required when Qdrant point IDs are UUIDs). |
-| `consistency` | `""` | Dynamic | Optional default Qdrant read consistency query param (`majority`, `quorum`, `all`, or positive integer `1..N`). |
+| `id_from_point_id` | `true` | Dynamic | Extract ES `ext_id` directly from Qdrant's native integer `u64` point `id` (`with_payload: false, with_vector: false`, zero payload disk I/O). Set `false` to fetch `with_payload: {"include": ["<id_field>"]}` and read `payload.<id_field>` (supports nested dotted paths like `meta.ext_id`; required when Qdrant point IDs are UUIDs). |
+| `consistency` | `""` | Dynamic | Optional default Qdrant read consistency query param (`majority`, `quorum`, `all`, or positive integer `1..100`). |
 | `auth_header` / `auth_scheme` | `api-key` / `""` | Dynamic | Auth HTTP header name and optional prefix (e.g. `Authorization` / `Bearer`). |
 | `api_key` | *(keystore)* | Reloadable | Qdrant API key or JWT Bearer token. |
 | `tls.ca_cert` | *(keystore)* | Reloadable | Optional PEM-encoded X.509 CA certificate(s) loaded into an in-memory `SSLContext`. |
@@ -126,7 +126,7 @@ curl -X PUT "http://127.0.0.1:6333/collections/products/points?wait=true" \
   }'
 ```
 
-When using native integer `u64` point IDs (`id_from_point_id: true`, default), the plugin sends `"with_payload": false, "with_vector": false`, returning minimal `{ "id": 42, "score": 0.96 }` hits with zero payload reads. If your collection uses UUID point IDs, set `"qdrant": { "id_from_point_id": false }` so the plugin requests `"with_payload": ["ext_id"]` and parses `payload.<id_field>`.
+When using native integer `u64` point IDs (`id_from_point_id: true`, default), the plugin sends `"with_payload": false, "with_vector": false`, returning minimal `{ "id": 42, "score": 0.96 }` hits with zero payload reads. If your collection uses UUID point IDs, set `"qdrant": { "id_from_point_id": false }` so the plugin requests `"with_payload": { "include": ["ext_id"] }` and traverses `payload.<id_field>` (including nested dotted paths such as `meta.ext_id`).
 
 ---
 
@@ -245,11 +245,11 @@ GET /catalog/_search
 | `qdrant.indexed_only` | `boolean` | *(provider default `false`)* | Sets `params.indexed_only` (`true` = search indexed HNSW segments only). |
 | `qdrant.score_threshold` | `float` | `null` | Qdrant `score_threshold` cutoff applied in Qdrant's raw distance/score space prior to ES score conversion. |
 | `qdrant.shard_key` | `string` | `null` | Routes search to a custom Qdrant `shard_key`. Supports `{shard_id}` template substitution in `shard` mode. |
-| `qdrant.id_from_point_id` | `boolean` | *(provider default `true`)* | `true`: extract ES `ext_id` directly from integer `u64` point `id` (`with_payload: false`); `false`: fetch `with_payload: [id_field]` and parse `payload.<id_field>`. |
+| `qdrant.id_from_point_id` | `boolean` | *(provider default `true`)* | `true`: extract ES `ext_id` directly from integer `u64` point `id` (`with_payload: false`); `false`: fetch `with_payload: {"include": [id_field]}` and parse `payload.<id_field>` (supports dotted nested paths). |
 | `qdrant.using_default_vector` | `boolean` | `false` | Set `true` for Qdrant collections defined with a single unnamed default vector (omits `"using": "<field>"` from `/points/query`). |
-| `qdrant.consistency` | `string` or `int` | *(provider default)* | Per-query read consistency override: `majority`, `quorum`, `all`, or positive integer (`1..N`). |
+| `qdrant.consistency` | `string` or `int` | *(provider default)* | Per-query read consistency override: `majority`, `quorum`, `all`, or positive integer (`1..100`). |
 
-Qdrant `filter` validation strictly parses the JSON string as a single top-level JSON object (no trailing tokens, max nesting depth `16`, max `2048` tokens, no control characters; HTTP 400 on malformed JSON).
+Qdrant `filter` validation strictly parses the JSON string as a single top-level JSON object (no trailing tokens, max length `4096`, max nesting depth `16`, max `2048` tokens, finite numeric literals only, no control characters; HTTP 400 on malformed JSON). Collection and field identifiers match `[a-zA-Z0-9._-]` (up to `256` chars, rejecting `"."`/`".."`).
 
 ---
 

@@ -18,12 +18,18 @@ package org.elasticsearch.plugin.externalknn.driver.milvus;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +39,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 
 /**
  * Lightweight in-process HTTP mock server for Milvus v2 REST tests (zero third-party dependencies).
@@ -59,13 +67,17 @@ public final class MockMilvusServer implements AutoCloseable {
         }
     }
 
+    public record TlsMaterial(SSLContext serverSslContext, String caCertPem) {}
+
     private final HttpServer server;
+    private final String scheme;
     private final ExecutorService executor;
     private final AtomicInteger requests = new AtomicInteger(0);
     private final CopyOnWriteArrayList<CapturedRequest> recorded = new CopyOnWriteArrayList<>();
 
-    private MockMilvusServer(Function<CapturedRequest, MockResponse> handler) throws IOException {
-        this.server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    private MockMilvusServer(HttpServer server, String scheme, Function<CapturedRequest, MockResponse> handler) {
+        this.server = server;
+        this.scheme = scheme;
         this.executor = Executors.newCachedThreadPool();
         this.server.setExecutor(executor);
         this.server.createContext("/", exchange -> handle(exchange, handler));
@@ -73,7 +85,80 @@ public final class MockMilvusServer implements AutoCloseable {
     }
 
     public static MockMilvusServer http(Function<CapturedRequest, MockResponse> handler) throws IOException {
-        return new MockMilvusServer(handler);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        return new MockMilvusServer(server, "http", handler);
+    }
+
+    public static MockMilvusServer https(SSLContext sslContext, Function<CapturedRequest, MockResponse> handler) throws IOException {
+        HttpsServer server = HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(sslContext));
+        return new MockMilvusServer(server, "https", handler);
+    }
+
+    public static TlsMaterial generateSelfSignedTls(Path tempDir) throws Exception {
+        Path ksFile = tempDir.resolve("milvus-test.p12");
+        Path certFile = tempDir.resolve("milvus-test.pem");
+        String password = "changeit";
+        String keytool = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
+
+        Process gen = new ProcessBuilder(
+            keytool,
+            "-genkeypair",
+            "-alias",
+            "milvus",
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "2048",
+            "-validity",
+            "2",
+            "-dname",
+            "CN=127.0.0.1",
+            "-ext",
+            "SAN=IP:127.0.0.1,DNS:localhost",
+            "-keystore",
+            ksFile.toString(),
+            "-storetype",
+            "PKCS12",
+            "-storepass",
+            password,
+            "-keypass",
+            password
+        ).redirectErrorStream(true).start();
+        String genOut = new String(gen.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (gen.waitFor() != 0) {
+            throw new IOException("keytool -genkeypair failed: " + genOut);
+        }
+
+        Process exp = new ProcessBuilder(
+            keytool,
+            "-exportcert",
+            "-rfc",
+            "-alias",
+            "milvus",
+            "-keystore",
+            ksFile.toString(),
+            "-storetype",
+            "PKCS12",
+            "-storepass",
+            password,
+            "-file",
+            certFile.toString()
+        ).redirectErrorStream(true).start();
+        String expOut = new String(exp.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (exp.waitFor() != 0) {
+            throw new IOException("keytool -exportcert failed: " + expOut);
+        }
+
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(ksFile)) {
+            ks.load(in, password.toCharArray());
+        }
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, password.toCharArray());
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(kmf.getKeyManagers(), null, null);
+        return new TlsMaterial(sslContext, Files.readString(certFile, StandardCharsets.UTF_8));
     }
 
     private void handle(HttpExchange exchange, Function<CapturedRequest, MockResponse> handler) throws IOException {
@@ -115,7 +200,7 @@ public final class MockMilvusServer implements AutoCloseable {
     }
 
     public String baseUrl() {
-        return "http://127.0.0.1:" + server.getAddress().getPort();
+        return scheme + "://127.0.0.1:" + server.getAddress().getPort();
     }
 
     public int requestCount() {

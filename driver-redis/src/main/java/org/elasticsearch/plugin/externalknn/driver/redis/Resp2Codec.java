@@ -170,14 +170,27 @@ public final class Resp2Codec {
         return ByteBuffer.wrap(out.toByteArray());
     }
 
+    private static final byte[] RESP_AUTH_2_HEADER = "*2\r\n$4\r\nAUTH\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_AUTH_3_HEADER = "*3\r\n$4\r\nAUTH\r\n".getBytes(StandardCharsets.US_ASCII);
+
     /**
-     * Encodes a Redis {@code AUTH} command (ACL {@code AUTH username password} or legacy {@code AUTH password}).
+     * Encodes a Redis {@code AUTH} command (ACL {@code AUTH username password} or legacy {@code AUTH password})
+     * directly into a single pre-sized byte array so callers can deterministically zero the sole heap copy.
      */
     public static ByteBuffer encodeAuthCommand(byte[] usernameBytes, byte[] passwordBytes) {
-        if (usernameBytes != null && usernameBytes.length > 0) {
-            return encodeCommand(ascii("AUTH"), usernameBytes, passwordBytes);
+        boolean hasUser = usernameBytes != null && usernameBytes.length > 0;
+        byte[] header = hasUser ? RESP_AUTH_3_HEADER : RESP_AUTH_2_HEADER;
+        int totalLen = header.length
+            + (hasUser ? bulkFrameLength(usernameBytes.length) : 0)
+            + bulkFrameLength(passwordBytes.length);
+        byte[] out = new byte[totalLen];
+        int pos = copyBytes(out, 0, header);
+        if (hasUser) {
+            pos = writeBulkBytes(out, pos, usernameBytes);
         }
-        return encodeCommand(ascii("AUTH"), passwordBytes);
+        pos = writeBulkBytes(out, pos, passwordBytes);
+        assert pos == totalLen : "RESP2 AUTH length mismatch: " + pos + " != " + totalLen;
+        return ByteBuffer.wrap(out);
     }
 
     /**
@@ -193,6 +206,13 @@ public final class Resp2Codec {
      */
     public static ByteBuffer encodeSentinelMastersCommand() {
         return encodeCommand(ascii("SENTINEL"), ascii("MASTERS"));
+    }
+
+    /**
+     * Encodes {@code SENTINEL MASTER <masterName>} to inspect a specific monitored master's address and health flags.
+     */
+    public static ByteBuffer encodeSentinelMasterCommand(String masterName) {
+        return encodeCommand(ascii("SENTINEL"), ascii("MASTER"), utf8(masterName));
     }
 
     /**
@@ -418,6 +438,67 @@ public final class Resp2Codec {
         return c >= '0' && c <= '9';
     }
 
+    /**
+     * Parsed outcome of {@code SENTINEL MASTER <name>}, validating health flags and role.
+     */
+    public record SentinelSingleMasterResult(RedisEndpoint endpoint, boolean failoverInProgress) {}
+
+    /**
+     * Parses a RESP2 {@code SENTINEL MASTER <name>} flat key-value reply, rejecting masters flagged
+     * {@code s_down}, {@code o_down}, {@code disconnected}, {@code slave}, {@code replica}, or {@code sentinel},
+     * or reporting a non-{@code master} role.
+     */
+    public static SentinelSingleMasterResult parseSentinelMasterResponse(Object resp, String sentinelHost)
+        throws RedisProtocolException {
+        if (resp instanceof RespError error) {
+            throw new RedisProtocolException("Redis SENTINEL MASTER error: " + error.message());
+        }
+        if (resp == null) {
+            throw new RedisProtocolException("Redis Sentinel returned null for SENTINEL MASTER");
+        }
+        if (!(resp instanceof List<?> fields) || fields.size() < 2) {
+            throw new RedisProtocolException("Expected RESP2 array for SENTINEL MASTER reply, got [" + typeOf(resp) + "]");
+        }
+        String ip = null;
+        String portStr = null;
+        String flags = null;
+        String roleReported = null;
+        for (int i = 0; i + 1 < fields.size(); i += 2) {
+            String key = asUtf8String(fields.get(i));
+            if (key == null) {
+                continue;
+            }
+            switch (key) {
+                case "ip" -> ip = asUtf8String(fields.get(i + 1));
+                case "port" -> portStr = asUtf8String(fields.get(i + 1));
+                case "flags" -> flags = asUtf8String(fields.get(i + 1));
+                case "role-reported" -> roleReported = asUtf8String(fields.get(i + 1));
+                default -> {
+                }
+            }
+        }
+        if (isUnhealthySentinelMaster(flags, roleReported)) {
+            throw new RedisProtocolException(
+                "Redis Sentinel master is unhealthy (flags=[" + flags + "], role-reported=[" + roleReported + "])"
+            );
+        }
+        if (portStr == null) {
+            throw new RedisProtocolException("Missing port in SENTINEL MASTER reply");
+        }
+        ip = normalizeReportedHost(ip, sentinelHost);
+        final int port;
+        try {
+            port = Integer.parseInt(portStr);
+        } catch (NumberFormatException e) {
+            throw new RedisProtocolException("Invalid port [" + portStr + "] in SENTINEL MASTER reply", e);
+        }
+        try {
+            return new SentinelSingleMasterResult(new RedisEndpoint(ip, port), isSentinelMasterFailoverInProgress(flags));
+        } catch (IllegalArgumentException e) {
+            throw new RedisProtocolException("Invalid master endpoint in SENTINEL MASTER reply: " + e.getMessage(), e);
+        }
+    }
+
     private static boolean isUnhealthySentinelMaster(@Nullable String flags, @Nullable String roleReported) {
         if (flags != null) {
             for (String flag : flags.split(",")) {
@@ -426,6 +507,7 @@ public final class Resp2Codec {
                     || "o_down".equals(trimmed)
                     || "disconnected".equals(trimmed)
                     || "slave".equals(trimmed)
+                    || "replica".equals(trimmed)
                     || "sentinel".equals(trimmed)) {
                     return true;
                 }
@@ -631,8 +713,11 @@ public final class Resp2Codec {
         if (masterLinkStatus != null && "ok".equalsIgnoreCase(masterLinkStatus.trim()) == false) {
             return true;
         }
-        if (roleReported != null && "slave".equalsIgnoreCase(roleReported.trim()) == false) {
-            return true;
+        if (roleReported != null) {
+            String role = roleReported.trim();
+            if ("slave".equalsIgnoreCase(role) == false && "replica".equalsIgnoreCase(role) == false) {
+                return true;
+            }
         }
         return false;
     }
@@ -778,6 +863,9 @@ public final class Resp2Codec {
         @Nullable Integer efRuntime,
         @Nullable RedisHybridPolicy hybridPolicy
     ) {
+        if (k < 1) {
+            throw new IllegalArgumentException("k must be >= 1, got [" + k + "]");
+        }
         String effectiveFilter = (redisFilter == null || redisFilter.isBlank()) ? "*" : redisFilter;
         StringBuilder qsb = new StringBuilder(effectiveFilter.length() + vectorField.length() + 64);
         qsb.append('(')
@@ -995,20 +1083,12 @@ public final class Resp2Codec {
                 }
                 continue;
             }
-            final long extId;
-            try {
-                extId = Long.parseLong(idStr);
-            } catch (NumberFormatException e) {
-                skippedCount++;
-                if (firstSkipReason == null) {
-                    firstSkipReason = "non-numeric [" + (useKeyPrefix ? "key_id_prefix" : idField) + "] value";
-                }
-                continue;
-            }
+            byte[] idUtf8 = idStr.getBytes(StandardCharsets.UTF_8);
+            long extId = parseNonNegativeAsciiLong(idUtf8, 0, idUtf8.length);
             if (extId < 0L) {
                 skippedCount++;
                 if (firstSkipReason == null) {
-                    firstSkipReason = "negative [" + (useKeyPrefix ? "key_id_prefix" : idField) + "] value [" + extId + "]";
+                    firstSkipReason = "invalid or negative [" + (useKeyPrefix ? "key_id_prefix" : idField) + "] value";
                 }
                 continue;
             }

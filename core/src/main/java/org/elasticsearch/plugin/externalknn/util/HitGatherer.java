@@ -45,15 +45,27 @@ public final class HitGatherer {
         int totalCount = 0;
         int nonEmptyLists = 0;
         KnnHitList singleNonEmpty = null;
+        StringBuilder partialMessages = null;
         for (KnnHitList list : shardHits) {
-            if (list != null && list.isEmpty() == false) {
+            if (list == null) {
+                continue;
+            }
+            if (list.partialFailureMessage() != null && list.partialFailureMessage().isBlank() == false) {
+                if (partialMessages == null) {
+                    partialMessages = new StringBuilder(list.partialFailureMessage());
+                } else {
+                    partialMessages.append("; ").append(list.partialFailureMessage());
+                }
+            }
+            if (list.isEmpty() == false) {
                 totalCount = Math.addExact(totalCount, list.size());
                 nonEmptyLists++;
                 singleNonEmpty = list;
             }
         }
+        String mergedPartialMessage = partialMessages != null ? partialMessages.toString() : null;
         if (totalCount == 0) {
-            return KnnHitList.EMPTY;
+            return mergedPartialMessage != null ? KnnHitList.EMPTY.withPartialFailureMessage(mergedPartialMessage) : KnnHitList.EMPTY;
         }
 
         if (nonEmptyLists == 1 && singleNonEmpty.size() <= k) {
@@ -62,7 +74,7 @@ public final class HitGatherer {
                 singleNonEmpty.scores(),
                 singleNonEmpty.size()
             );
-            return new KnnHitList(deduped.ids(), deduped.scores(), deduped.ids().length);
+            return new KnnHitList(deduped.ids(), deduped.scores(), deduped.ids().length, mergedPartialMessage);
         }
 
         long[] mergedIds = new long[totalCount];
@@ -82,7 +94,7 @@ public final class HitGatherer {
         float[] uniqueScores = deduped.scores();
         int uniqueCount = uniqueIds.length;
         if (uniqueCount <= k) {
-            return new KnnHitList(uniqueIds, uniqueScores, uniqueCount);
+            return new KnnHitList(uniqueIds, uniqueScores, uniqueCount, mergedPartialMessage);
         }
 
         long[] heapIds = new long[k];
@@ -104,12 +116,16 @@ public final class HitGatherer {
             }
         }
 
-        return new KnnHitList(heapIds, heapScores, k);
+        return new KnnHitList(heapIds, heapScores, k, mergedPartialMessage);
+    }
+
+    private static float sanitizeScore(float score) {
+        return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
     }
 
     private static boolean isBetter(float scoreA, long idA, float scoreB, long idB) {
-        float sa = Float.isFinite(scoreA) && scoreA > 0.0f ? scoreA : 0.0f;
-        float sb = Float.isFinite(scoreB) && scoreB > 0.0f ? scoreB : 0.0f;
+        float sa = sanitizeScore(scoreA);
+        float sb = sanitizeScore(scoreB);
         int cmp = Float.compare(sa, sb);
         if (cmp != 0) {
             return cmp > 0;
@@ -140,8 +156,16 @@ public final class HitGatherer {
 
     public static KnnHitList sortByScoreDesc(KnnHitList hits) {
         int n = hits.size();
-        if (n <= 1) {
+        if (n == 0) {
             return hits;
+        }
+        if (n == 1) {
+            float raw = hits.scores()[0];
+            float sanitized = sanitizeScore(raw);
+            if (Float.floatToIntBits(raw) == Float.floatToIntBits(sanitized)) {
+                return hits;
+            }
+            return new KnnHitList(new long[] { hits.ids()[0] }, new float[] { sanitized }, 1, hits.partialFailureMessage());
         }
         Integer[] order = new Integer[n];
         for (int i = 0; i < n; i++) {
@@ -150,15 +174,15 @@ public final class HitGatherer {
         long[] ids = hits.ids();
         float[] scores = hits.scores();
         Arrays.sort(order, (a, b) -> {
-            int cmp = Float.compare(scores[b], scores[a]);
+            int cmp = Float.compare(sanitizeScore(scores[b]), sanitizeScore(scores[a]));
             return cmp != 0 ? cmp : Long.compare(ids[a], ids[b]);
         });
         long[] sortedIds = new long[n];
         float[] sortedScores = new float[n];
         for (int i = 0; i < n; i++) {
             sortedIds[i] = ids[order[i]];
-            sortedScores[i] = scores[order[i]];
+            sortedScores[i] = sanitizeScore(scores[order[i]]);
         }
-        return new KnnHitList(sortedIds, sortedScores, n);
+        return new KnnHitList(sortedIds, sortedScores, n, hits.partialFailureMessage());
     }
 }

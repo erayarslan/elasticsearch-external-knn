@@ -163,6 +163,7 @@ public final class MilvusCodec {
         int code = 0;
         String errorMessage = null;
         boolean sawData = false;
+        boolean dataInvalidType = false;
 
         try (
             XContentParser parser = XContentType.JSON.xContent()
@@ -176,9 +177,12 @@ public final class MilvusCodec {
             while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
                 if (token == XContentParser.Token.FIELD_NAME) {
                     topField = parser.currentName();
-                } else if ("code".equals(topField) && token == XContentParser.Token.VALUE_NUMBER) {
+                } else if ("code".equals(topField)) {
+                    if (token != XContentParser.Token.VALUE_NUMBER) {
+                        throw new MilvusProtocolException("Milvus response [code] must be an integer, got [" + token + "]");
+                    }
                     sawCode = true;
-                    code = parser.intValue();
+                    code = parser.intValue(false);
                 } else if ("message".equals(topField) && token == XContentParser.Token.VALUE_STRING) {
                     errorMessage = parser.text();
                 } else if ("data".equals(topField)) {
@@ -190,6 +194,7 @@ public final class MilvusCodec {
                         scores = hb.scores;
                         hitCount = hb.count;
                     } else {
+                        dataInvalidType = true;
                         parser.skipChildren();
                     }
                 } else {
@@ -208,6 +213,9 @@ public final class MilvusCodec {
         }
         if (sawData == false && sawCode == false) {
             throw new MilvusProtocolException("Malformed Milvus JSON response: missing [code] and [data]");
+        }
+        if (dataInvalidType) {
+            throw new MilvusProtocolException("Malformed Milvus JSON response: expected array for [data]");
         }
         if (hitCount == 0) {
             return KnnHitList.EMPTY;
@@ -253,28 +261,19 @@ public final class MilvusCodec {
         DistanceMetric metric,
         HitBuffer hb
     ) throws IOException {
-        long primaryId = -1L;
-        long fieldId = -1L;
+        long selectedId = -1L;
+        boolean hasSelectedId = false;
         double rawDistance = Double.NaN;
+        String targetField = idFromPrimaryKey ? "id" : idField;
 
         XContentParser.Token token;
         String field = null;
         while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 field = parser.currentName();
-            } else if ("id".equals(field)) {
-                long parsed = parseNonNegativeLong(parser, token);
-                if (parsed >= 0L) {
-                    primaryId = parsed;
-                    if ("id".equals(idField)) {
-                        fieldId = parsed;
-                    }
-                }
-            } else if (idField.equals(field)) {
-                long parsed = parseNonNegativeLong(parser, token);
-                if (parsed >= 0L) {
-                    fieldId = parsed;
-                }
+            } else if (targetField.equals(field)) {
+                selectedId = parseStrictNonNegativeLong(parser, token, targetField);
+                hasSelectedId = true;
             } else if ("distance".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
                 rawDistance = parser.doubleValue();
             } else {
@@ -282,8 +281,7 @@ public final class MilvusCodec {
             }
         }
 
-        long resolvedId = idFromPrimaryKey ? primaryId : fieldId;
-        if (resolvedId < 0L || Double.isFinite(rawDistance) == false || hb.count >= maxHits) {
+        if (hasSelectedId == false || Double.isFinite(rawDistance) == false || hb.count >= maxHits) {
             return;
         }
         float esScore = MilvusScoreConverter.toElasticsearchScore(metric, rawDistance);
@@ -292,29 +290,45 @@ public final class MilvusCodec {
             hb.ids = Arrays.copyOf(hb.ids, newCap);
             hb.scores = Arrays.copyOf(hb.scores, newCap);
         }
-        hb.ids[hb.count] = resolvedId;
+        hb.ids[hb.count] = selectedId;
         hb.scores[hb.count] = esScore;
         hb.count++;
     }
 
-    private static long parseNonNegativeLong(XContentParser parser, XContentParser.Token token) throws IOException {
+    private static long parseStrictNonNegativeLong(XContentParser parser, XContentParser.Token token, String fieldLabel)
+        throws IOException {
         if (token == XContentParser.Token.VALUE_NUMBER) {
             XContentParser.NumberType nt = parser.numberType();
             if (nt == XContentParser.NumberType.INT || nt == XContentParser.NumberType.LONG) {
-                long v = parser.longValue();
-                return v >= 0L ? v : -1L;
+                long v = parser.longValue(false);
+                if (v < 0L) {
+                    throw new MilvusProtocolException("Milvus field [" + fieldLabel + "] must be non-negative long, got [" + v + "]");
+                }
+                return v;
             }
-            double d = parser.doubleValue();
-            if (Double.isFinite(d) && d >= 0.0d && d == Math.rint(d) && d <= (double) Long.MAX_VALUE) {
-                return (long) d;
+            if (nt == XContentParser.NumberType.BIG_INTEGER) {
+                throw new MilvusProtocolException("Milvus field [" + fieldLabel + "] exceeds signed 64-bit long range");
             }
-            return -1L;
+            throw new MilvusProtocolException(
+                "Milvus field [" + fieldLabel + "] must be an exact integer (got floating-point number)"
+            );
         }
         if (token == XContentParser.Token.VALUE_STRING) {
-            return parseDecimalNonNegativeLong(parser.text());
+            String raw = parser.text();
+            long parsed = parseDecimalNonNegativeLong(raw != null ? raw.trim() : null);
+            if (parsed < 0L) {
+                throw new MilvusProtocolException(
+                    "Milvus field ["
+                        + fieldLabel
+                        + "] contains non-numeric or negative ID ["
+                        + raw
+                        + "] (for VarChar/UUID primary keys, set milvus.id_from_primary_key=false)"
+                );
+            }
+            return parsed;
         }
         parser.skipChildren();
-        return -1L;
+        throw new MilvusProtocolException("Milvus field [" + fieldLabel + "] must be an integer or numeric string, got [" + token + "]");
     }
 
     private static long parseDecimalNonNegativeLong(String s) {
