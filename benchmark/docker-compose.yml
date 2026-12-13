@@ -22,6 +22,19 @@ x-es-common: &es-common
     external_knn.providers.redis.max_connections: "16"
     external_knn.providers.redis.timeout: "5s"
     external_knn.providers.redis.cluster.allow_partial_results: "false"
+    external_knn.providers.vespa.type: "vespa"
+    external_knn.providers.vespa.endpoints: "http://vespa-1:8080,http://vespa-2:8080,http://vespa-3:8080"
+    external_knn.providers.vespa.http_version: "http2"
+    external_knn.providers.vespa.timeout: "5s"
+    external_knn.providers.vespa.connect_timeout: "5s"
+    external_knn.providers.vespa.max_concurrent_requests: "256"
+    external_knn.providers.vespa.ranking_profile: "es_cosine"
+    external_knn.providers.vespa.query_tensor: "q_embedding"
+    external_knn.providers.vespa.summary: "id_only"
+    external_knn.providers.vespa.allow_partial_coverage: "false"
+    external_knn.providers.vespa.score_mode: "clamp_zero"
+    external_knn.providers.vespa.vector_encoding: "${VESPA_VECTOR_ENCODING:-hex}"
+    external_knn.providers.vespa.target_hits_mode: "target_hits"
   healthcheck:
     test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null || exit 1"]
     interval: 2s
@@ -32,6 +45,7 @@ x-es-common: &es-common
 
 x-redis-common: &redis-common
   image: ${REDIS_IMAGE:-redis:8.4.0}
+  profiles: ["redis"]
   cpus: "${CPUS_PER_NODE:-2}"
   mem_limit: "${REDIS_MEM_LIMIT:-2g}"
   healthcheck:
@@ -42,8 +56,21 @@ x-redis-common: &redis-common
   networks:
     - bench-net
 
+x-vespa-common: &vespa-common
+  image: ${VESPA_IMAGE:-vespaengine/vespa:8}
+  profiles: ["vespa"]
+  cpus: "${CPUS_PER_NODE:-2}"
+  mem_limit: "${VESPA_MEM_LIMIT:-3g}"
+  environment: &vespa-env
+    VESPA_IGNORE_NOT_ENOUGH_MEMORY: "true"
+    VESPA_CONFIGSERVERS: "vespa-1"
+    VESPA_CONFIGSERVER_JVMARGS: "${VESPA_CONFIGSERVER_JVMARGS:--Xms128m -Xmx256m}"
+    VESPA_CONFIGPROXY_JVMARGS: "${VESPA_CONFIGPROXY_JVMARGS:--Xms64m -Xmx128m}"
+  networks:
+    - bench-net
+
 services:
-  # --- 3 Independent Standalone Redis Shards (HNSW, coordinated directly by redis_knn) ---
+  # --- 3 Independent Standalone Redis Shards (HNSW, coordinated directly by external_knn) ---
   redis-1:
     <<: *redis-common
     ports:
@@ -56,8 +83,10 @@ services:
       - ""
       - --appendonly
       - "no"
+      # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
+      # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
       - --io-threads
-      - "${CPUS_PER_NODE:-2}"
+      - "${REDIS_IO_THREADS:-1}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
@@ -77,8 +106,10 @@ services:
       - ""
       - --appendonly
       - "no"
+      # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
+      # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
       - --io-threads
-      - "${CPUS_PER_NODE:-2}"
+      - "${REDIS_IO_THREADS:-1}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
@@ -98,14 +129,66 @@ services:
       - ""
       - --appendonly
       - "no"
+      # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
+      # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
       - --io-threads
-      - "${CPUS_PER_NODE:-2}"
+      - "${REDIS_IO_THREADS:-1}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
       - "${REDIS_MAXMEMORY:-1700m}"
       - --maxmemory-policy
       - noeviction
+
+  # --- 3-Node Distributed Vespa 8 Cluster (3 Content Shards + 3 Stateless Containers) ---
+  vespa-1:
+    <<: *vespa-common
+    hostname: vespa-1
+    command: ["configserver,services"]
+    environment:
+      <<: *vespa-env
+      VESPA_HOSTNAME: vespa-1
+    ports:
+      - "127.0.0.1:${VESPA_CONFIG_PORT:-19071}:19071"
+      - "127.0.0.1:${VESPA1_PORT:-18081}:8080"
+      - "127.0.0.1:${VESPA1_METRICS_PORT:-19091}:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:19071/state/v1/health >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  vespa-2:
+    <<: *vespa-common
+    hostname: vespa-2
+    command: ["services"]
+    environment:
+      <<: *vespa-env
+      VESPA_HOSTNAME: vespa-2
+    ports:
+      - "127.0.0.1:${VESPA2_PORT:-18082}:8080"
+      - "127.0.0.1:${VESPA2_METRICS_PORT:-19092}:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f vespa-configproxy >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+
+  vespa-3:
+    <<: *vespa-common
+    hostname: vespa-3
+    command: ["services"]
+    environment:
+      <<: *vespa-env
+      VESPA_HOSTNAME: vespa-3
+    ports:
+      - "127.0.0.1:${VESPA3_PORT:-18083}:8080"
+      - "127.0.0.1:${VESPA3_METRICS_PORT:-19093}:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f vespa-configproxy >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
 
   # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, external-knn Pre-Installed) ---
   # Only es-node-1 declares build: so the custom ES+plugin image is built once and shared.
@@ -122,13 +205,6 @@ services:
     environment:
       <<: *es-env
       node.name: es-node-1
-    depends_on:
-      redis-1:
-        condition: service_healthy
-      redis-2:
-        condition: service_healthy
-      redis-3:
-        condition: service_healthy
 
   es-node-2:
     <<: *es-common
@@ -138,13 +214,6 @@ services:
     environment:
       <<: *es-env
       node.name: es-node-2
-    depends_on:
-      redis-1:
-        condition: service_healthy
-      redis-2:
-        condition: service_healthy
-      redis-3:
-        condition: service_healthy
 
   es-node-3:
     <<: *es-common
@@ -154,13 +223,6 @@ services:
     environment:
       <<: *es-env
       node.name: es-node-3
-    depends_on:
-      redis-1:
-        condition: service_healthy
-      redis-2:
-        condition: service_healthy
-      redis-3:
-        condition: service_healthy
 
 networks:
   bench-net:

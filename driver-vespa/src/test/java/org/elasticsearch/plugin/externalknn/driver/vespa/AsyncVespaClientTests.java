@@ -381,6 +381,91 @@ public class AsyncVespaClientTests extends ESTestCase {
         }
     }
 
+    public void testHttp2ConfigAvoidsH2cUpgradeOnPlaintextHttp() throws Exception {
+        try (
+            MockVespaServer vespa = MockVespaServer.http(
+                req -> MockVespaServer.MockResponse.okJson(
+                    MockVespaServer.searchResponseJson(new long[] { 77L }, new double[] { 0.91d }, "ext_id")
+                )
+            );
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(vespa.baseUrl()),
+                VespaHttpVersion.HTTP_2,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                "es_cosine",
+                "q",
+                "id_only",
+                false,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.HEX,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            KnnHitList hits = searchGlobalSync(client, "products", "embedding", new float[] { 1f, 0f }, 5, null, VespaQueryOptions.EMPTY);
+            assertThat(hits.size(), equalTo(1));
+            assertThat(hits.ids()[0], equalTo(77L));
+            assertNull("Plaintext http:// POST must not send Upgrade: h2c", vespa.lastRequest().header("Upgrade"));
+            assertNull("Plaintext http:// POST must not send HTTP2-Settings", vespa.lastRequest().header("HTTP2-Settings"));
+        }
+    }
+
+    public void testIdFromMatchFeaturesOmitsDefaultSummaryAndParsesPhase1Hits() throws Exception {
+        String mfResponse = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true, "results": 1, "resultsFull": 1 },
+                "children": [
+                  {
+                    "id": "index:shard_0/0/deadbeef",
+                    "relevance": 0.93,
+                    "fields": { "matchfeatures": { "attribute(ext_id)": 12345.0 } }
+                  }
+                ]
+              }
+            }
+            """;
+        try (
+            MockVespaServer vespa = MockVespaServer.http(req -> MockVespaServer.MockResponse.okJson(mfResponse));
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(vespa.baseUrl()),
+                VespaHttpVersion.HTTP_2,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                16,
+                "es_cosine",
+                "q_embedding",
+                "id_only", // provider default summary must be omitted when id_from_match_features=true
+                false,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.HEX,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            VespaQueryOptions opts = new VespaQueryOptions(null, null, null, null, null, null, true, null, null, null, null);
+            KnnHitList hits = searchGlobalSync(client, "products", "embedding", new float[] { 1f, 0f }, 5, null, opts);
+            assertThat(hits.size(), equalTo(1));
+            assertThat(hits.ids()[0], equalTo(12345L));
+            assertThat(vespa.lastRequest().body(), containsString("select matchfeatures from products"));
+            assertFalse("presentation.summary must be omitted to skip Phase-2 fill", vespa.lastRequest().body().contains("presentation.summary"));
+        }
+    }
+
     private static KnnHitList searchGlobalSync(
         AsyncVespaClient client,
         String schema,

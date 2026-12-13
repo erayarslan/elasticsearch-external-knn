@@ -16,6 +16,8 @@
 
 package org.elasticsearch.plugin.externalknn.benchmark;
 
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.common.settings.Settings;
@@ -27,9 +29,12 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.node.BenchmarkNode;
 import org.elasticsearch.node.Node;
-import org.elasticsearch.plugin.externalknn.driver.redis.RedisEndpoint;
 import org.elasticsearch.plugin.externalknn.ExternalKnnPlugin;
+import org.elasticsearch.plugin.externalknn.driver.redis.RedisEndpoint;
 import org.elasticsearch.plugin.externalknn.driver.redis.Resp2Codec;
+import org.elasticsearch.plugin.externalknn.driver.vespa.VespaVectorEncoding;
+import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
+import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.transport.netty4.Netty4Plugin;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -47,6 +52,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -69,36 +75,49 @@ import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
- * Local performance benchmark comparing:
+ * Local apples-to-apples performance benchmark comparing up to three engines over identical
+ * clustered unit-normalized float32 datasets, HNSW parameters, sharding symmetry, and scoring:
  * <ol>
  *   <li><b>Elasticsearch Native KNN ({@code es_knn})</b>: {@code dense_vector} ({@code element_type=float},
  *       {@code index_options.type=hnsw}, {@code similarity=cosine}, {@code m}, {@code ef_construction},
  *       single forced-merged segment per shard) queried via ES {@code knn} query ({@code num_candidates=ef_search}).</li>
- *   <li><b>Elasticsearch + {@code redis_knn} Plugin + Redis Cluster / Standalone HNSW ({@code redis_knn})</b>:
- *       Elasticsearch index without {@code dense_vector} (only {@code ext_id: long} + lexical/filter fields)
- *       paired with a RediSearch HNSW index ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE},
- *       identical {@code M}, {@code EF_CONSTRUCTION}, {@code EF_RUNTIME=ef_search}) queried via {@code redis_knn}.</li>
+ *   <li><b>Elasticsearch + {@code external_knn} Redis Driver ({@code redis_knn})</b>:
+ *       Vector-less ES index ({@code ext_id: long} + lexical/filter fields) paired with RediSearch HNSW
+ *       ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE}, identical {@code M}, {@code EF_CONSTRUCTION},
+ *       {@code EF_RUNTIME=ef_search}, {@code key_id_prefix="doc:"}).</li>
+ *   <li><b>Elasticsearch + {@code external_knn} Vespa Driver ({@code vespa_knn})</b>:
+ *       Same vector-less ES index paired with distributed Vespa 8 HNSW ({@code tensor<float>},
+ *       {@code distance-metric: angular}, identical {@code max-links-per-node=M},
+ *       {@code neighbors-to-explore-at-insert=ef_construction}, per-content-node
+ *       {@code targetHits=k + hnsw.exploreAdditionalHits=max(0, ef_search-k)}, exact ES cosine
+ *       {@code rank-profile es_cosine}, {@code id_from_match_features=true} Phase-1 zero-fill).</li>
  * </ol>
- * <p>
- * Both engines execute over real HTTP/1.1 keep-alive against the target Elasticsearch cluster
- * (or embedded single-node fallback), identical clustered unit-normalized float32 embeddings,
- * identical {@code _source} projection (excluding raw vectors from responses), disabled ES request
- * cache, and exact brute-force Recall@10, score-parity, and zero-degradation-header verification.
  */
 public final class ExternalVsEsKnnLocalBenchmark {
 
     private static final String ES_KNN_INDEX = "bench_es_knn";
-    private static final String REDIS_KNN_INDEX = "bench_redis_knn";
+    private static final String EXT_KNN_INDEX = "bench_ext_knn";
     private static final String REDIS_FT_INDEX = "redis_bench";
+    private static final String VESPA_NAMESPACE = "bench";
+    private static final String VESPA_SCHEMA = "bench_doc";
+    private static final String VESPA_CONTENT_CLUSTER = "bench_content";
+    private static final String VESPA_RANK_PROFILE = "es_cosine";
+    private static final String VESPA_QUERY_TENSOR = "q_embedding";
+    private static final String VESPA_SUMMARY = "id_only";
     private static final int NUM_CATEGORIES = 10;
     private static final int BULK_BATCH_SIZE = 500;
     private static final int REDIS_PIPELINE_BATCH = 500;
@@ -158,6 +177,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
     private ExternalVsEsKnnLocalBenchmark() {}
 
     record Config(
+        boolean enableEs,
+        boolean enableRedis,
+        boolean enableVespa,
+        boolean enableCoordinator,
+        boolean enableShard,
         int docs,
         int dims,
         int clusters,
@@ -173,6 +197,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         long seed,
         List<RedisEndpoint> redisNodes,
         int channelsPerNode,
+        List<String> vespaUrls,
+        String vespaConfigUrl,
+        List<String> vespaNodeHosts,
+        List<String> vespaMetricsUrls,
+        VespaVectorEncoding vespaVectorEncoding,
+        int vespaFeedConcurrency,
         int esProcessors,
         List<String> externalEsUrls,
         boolean skipIndex,
@@ -181,7 +211,73 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String cpuPinInfo,
         Path outputJson
     ) {
+        boolean vespaShardAligned() {
+            return enableShard && vespaNodeHosts.size() == shards;
+        }
+
+        List<String> enabledModeNames() {
+            List<String> modes = new ArrayList<>(2);
+            if (enableCoordinator) {
+                modes.add("coordinator");
+            }
+            if (enableShard) {
+                modes.add("shard");
+            }
+            return List.copyOf(modes);
+        }
+
+        List<String> enabledEngineNames() {
+            List<String> names = new ArrayList<>(6);
+            if (enableCoordinator && enableShard == false) {
+                if (enableEs) {
+                    names.add("es_knn");
+                }
+                if (enableRedis) {
+                    names.add("redis_knn");
+                }
+                if (enableVespa) {
+                    names.add("vespa_knn");
+                }
+                return List.copyOf(names);
+            }
+            if (enableCoordinator) {
+                if (enableEs) {
+                    names.add("es_coord");
+                }
+                if (enableRedis) {
+                    names.add("redis_coord");
+                }
+                if (enableVespa) {
+                    names.add("vespa_coord");
+                }
+            }
+            if (enableShard) {
+                if (enableEs) {
+                    names.add("es_shard");
+                }
+                if (enableRedis) {
+                    names.add("redis_shard");
+                }
+                if (enableVespa) {
+                    names.add("vespa_shard");
+                }
+            }
+            return List.copyOf(names);
+        }
+
+        String label(String baseEngine, boolean shardMode) {
+            if (enableCoordinator && enableShard == false && shardMode == false) {
+                return baseEngine + "_knn";
+            }
+            return baseEngine + (shardMode ? "_shard" : "_coord");
+        }
+
         static Config parse(String[] args) {
+            Boolean explicitEs = null;
+            Boolean explicitRedis = null;
+            Boolean explicitVespa = null;
+            Boolean explicitCoord = null;
+            Boolean explicitShard = null;
             int docs = 50_000;
             int dims = 384;
             int clusters = 64;
@@ -199,6 +295,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
             int redisPort = 16379;
             List<RedisEndpoint> explicitRedisNodes = null;
             int channelsPerNode = 4;
+            List<String> explicitVespaUrls = new ArrayList<>();
+            String vespaConfigUrl = null;
+            List<String> vespaNodeHosts = new ArrayList<>();
+            List<String> vespaMetricsUrls = new ArrayList<>();
+            VespaVectorEncoding vespaVectorEncoding = VespaVectorEncoding.HEX;
+            int vespaFeedConcurrency = 32;
             int esProcessors = 2;
             List<String> externalEsUrls = new ArrayList<>();
             boolean skipIndex = false;
@@ -226,6 +328,51 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 }
 
                 switch (key) {
+                    case "--engines" -> {
+                        explicitEs = false;
+                        explicitRedis = false;
+                        explicitVespa = false;
+                        for (String part : val.split(",")) {
+                            String tok = part.trim().toLowerCase(Locale.ROOT);
+                            if (tok.isEmpty()) {
+                                continue;
+                            }
+                            switch (tok) {
+                                case "es", "es_knn" -> explicitEs = true;
+                                case "redis", "redis_knn" -> explicitRedis = true;
+                                case "vespa", "vespa_knn" -> explicitVespa = true;
+                                case "all" -> {
+                                    explicitEs = true;
+                                    explicitRedis = true;
+                                    explicitVespa = true;
+                                }
+                                default -> throw new IllegalArgumentException(
+                                    "Unknown engine [" + part + "] in --engines (supported: es, redis, vespa, all)"
+                                );
+                            }
+                        }
+                    }
+                    case "--modes" -> {
+                        explicitCoord = false;
+                        explicitShard = false;
+                        for (String part : val.split(",")) {
+                            String tok = part.trim().toLowerCase(Locale.ROOT);
+                            if (tok.isEmpty()) {
+                                continue;
+                            }
+                            switch (tok) {
+                                case "coordinator", "coord" -> explicitCoord = true;
+                                case "shard" -> explicitShard = true;
+                                case "both", "all" -> {
+                                    explicitCoord = true;
+                                    explicitShard = true;
+                                }
+                                default -> throw new IllegalArgumentException(
+                                    "Unknown mode [" + part + "] in --modes (supported: coordinator, shard, both)"
+                                );
+                            }
+                        }
+                    }
                     case "--docs" -> docs = Integer.parseInt(val);
                     case "--dims" -> dims = Integer.parseInt(val);
                     case "--clusters" -> clusters = Integer.parseInt(val);
@@ -248,23 +395,31 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     case "--redis-host" -> redisHost = val;
                     case "--redis-port" -> redisPort = Integer.parseInt(val);
                     case "--redis-nodes" -> {
-                        List<String> specs = new ArrayList<>();
-                        for (String part : val.split(",")) {
-                            String trimmed = part.trim();
-                            if (trimmed.isEmpty() == false) {
-                                specs.add(trimmed);
-                            }
-                        }
+                        List<String> specs = splitCsv(val);
                         explicitRedisNodes = RedisEndpoint.parseList(specs);
                     }
                     case "--channels-per-node" -> channelsPerNode = Integer.parseInt(val);
+                    case "--vespa-url", "--vespa-urls" -> {
+                        for (String u : splitCsv(val)) {
+                            explicitVespaUrls.add(stripTrailingSlash(u));
+                        }
+                    }
+                    case "--vespa-config-url" -> {
+                        String trimmed = val.trim();
+                        vespaConfigUrl = trimmed.isEmpty() ? null : stripTrailingSlash(trimmed);
+                    }
+                    case "--vespa-node-hosts" -> vespaNodeHosts.addAll(splitCsv(val));
+                    case "--vespa-metrics-urls" -> {
+                        for (String u : splitCsv(val)) {
+                            vespaMetricsUrls.add(stripTrailingSlash(u));
+                        }
+                    }
+                    case "--vespa-vector-encoding" -> vespaVectorEncoding = VespaVectorEncoding.fromString(val);
+                    case "--vespa-feed-concurrency" -> vespaFeedConcurrency = Integer.parseInt(val);
                     case "--es-processors" -> esProcessors = Integer.parseInt(val);
                     case "--es-url", "--es-urls" -> {
-                        for (String part : val.split(",")) {
-                            String trimmed = part.trim();
-                            if (trimmed.isEmpty() == false) {
-                                externalEsUrls.add(trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed);
-                            }
+                        for (String u : splitCsv(val)) {
+                            externalEsUrls.add(stripTrailingSlash(u));
                         }
                     }
                     case "--min-recall" -> minRecall = Double.parseDouble(val);
@@ -274,9 +429,38 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     default -> throw new IllegalArgumentException("Unknown argument: " + key);
                 }
             }
+
+            boolean enableEs = explicitEs != null ? explicitEs : true;
+            boolean enableRedis = explicitRedis != null ? explicitRedis : true;
+            boolean enableVespa = explicitVespa != null ? explicitVespa : (explicitVespaUrls.isEmpty() == false);
+            if (enableEs == false && enableRedis == false && enableVespa == false) {
+                throw new IllegalArgumentException("--engines must select at least one engine (es, redis, vespa)");
+            }
+            boolean enableCoordinator = explicitCoord != null ? explicitCoord : true;
+            boolean enableShard = explicitShard != null ? explicitShard : false;
+            if (enableCoordinator == false && enableShard == false) {
+                throw new IllegalArgumentException("--modes must select at least one execution mode (coordinator, shard)");
+            }
+
             List<RedisEndpoint> resolvedRedisNodes = explicitRedisNodes != null && explicitRedisNodes.isEmpty() == false
                 ? explicitRedisNodes
                 : List.of(new RedisEndpoint(redisHost, redisPort));
+            List<String> resolvedVespaUrls = explicitVespaUrls.isEmpty() == false
+                ? List.copyOf(explicitVespaUrls)
+                : List.of("http://127.0.0.1:18081");
+            List<String> resolvedVespaNodeHosts;
+            if (vespaNodeHosts.isEmpty() == false) {
+                resolvedVespaNodeHosts = List.copyOf(vespaNodeHosts);
+            } else if (resolvedVespaUrls.size() == 1) {
+                resolvedVespaNodeHosts = List.of("localhost");
+            } else {
+                List<String> generated = new ArrayList<>(resolvedVespaUrls.size());
+                for (int idx = 1; idx <= resolvedVespaUrls.size(); idx++) {
+                    generated.add("vespa-" + idx);
+                }
+                resolvedVespaNodeHosts = List.copyOf(generated);
+            }
+
             if (docs < 1) {
                 throw new IllegalArgumentException("--docs must be >= 1, got [" + docs + "]");
             }
@@ -322,10 +506,18 @@ public final class ExternalVsEsKnnLocalBenchmark {
             if (channelsPerNode < 1) {
                 throw new IllegalArgumentException("--channels-per-node must be >= 1, got [" + channelsPerNode + "]");
             }
+            if (vespaFeedConcurrency < 1 || vespaFeedConcurrency > 512) {
+                throw new IllegalArgumentException("--vespa-feed-concurrency must be in [1, 512], got [" + vespaFeedConcurrency + "]");
+            }
             if (esProcessors < 1) {
                 throw new IllegalArgumentException("--es-processors must be >= 1, got [" + esProcessors + "]");
             }
             return new Config(
+                enableEs,
+                enableRedis,
+                enableVespa,
+                enableCoordinator,
+                enableShard,
                 docs,
                 dims,
                 clusters,
@@ -341,6 +533,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 seed,
                 resolvedRedisNodes,
                 channelsPerNode,
+                resolvedVespaUrls,
+                vespaConfigUrl,
+                resolvedVespaNodeHosts,
+                List.copyOf(vespaMetricsUrls),
+                vespaVectorEncoding,
+                vespaFeedConcurrency,
                 esProcessors,
                 List.copyOf(externalEsUrls),
                 skipIndex,
@@ -349,6 +547,21 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 cpuPinInfo,
                 outputJson
             );
+        }
+
+        private static List<String> splitCsv(String val) {
+            List<String> out = new ArrayList<>();
+            for (String part : val.split(",")) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty() == false) {
+                    out.add(trimmed);
+                }
+            }
+            return out;
+        }
+
+        private static String stripTrailingSlash(String url) {
+            return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
         }
     }
 
@@ -376,18 +589,54 @@ public final class ExternalVsEsKnnLocalBenchmark {
         double maxMs
     ) {}
 
-    record RecallReport(double esRecallAt10, double redisRecallAt10, double maxScoreDelta, int overlappingPairs) {}
+    record EngineRecall(double recallAt10, double maxScoreDelta, int overlappingPairs) {}
+
+    record RecallReport(
+        double esRecallAt10,
+        double redisRecallAt10,
+        double redisMaxScoreDelta,
+        int redisOverlappingPairs,
+        double vespaRecallAt10,
+        double vespaMaxScoreDelta,
+        int vespaOverlappingPairs,
+        Map<String, EngineRecall> byEngine
+    ) {
+        RecallReport(
+            double esRecallAt10,
+            double redisRecallAt10,
+            double redisMaxScoreDelta,
+            int redisOverlappingPairs,
+            double vespaRecallAt10,
+            double vespaMaxScoreDelta,
+            int vespaOverlappingPairs
+        ) {
+            this(
+                esRecallAt10,
+                redisRecallAt10,
+                redisMaxScoreDelta,
+                redisOverlappingPairs,
+                vespaRecallAt10,
+                vespaMaxScoreDelta,
+                vespaOverlappingPairs,
+                Map.of()
+            );
+        }
+    }
 
     record IndexStats(
         double esKnnIndexSec,
         double esKnnForceMergeSec,
         long esKnnStoreBytes,
-        double esRedisIndexSec,
-        double esRedisForceMergeSec,
-        long esRedisStoreBytes,
+        double esExtIndexSec,
+        double esExtForceMergeSec,
+        long esExtStoreBytes,
         double redisIndexSec,
         long redisUsedMemoryBytes,
-        long redisRssMemoryBytes
+        long redisRssMemoryBytes,
+        double vespaDeploySec,
+        double vespaIndexSec,
+        long vespaUsedMemoryBytes,
+        long vespaAllocatedMemoryBytes
     ) {}
 
     @SuppressForbidden(reason = "CLI benchmark tool writes formatted progress and tables to stdout")
@@ -397,12 +646,13 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
         printBanner(cfg);
 
-        // 1. Verify Redis + RediSearch (and detect Redis Cluster vs standalone shards) is reachable
-        boolean redisClusterMode = verifyRedisReady(cfg.redisNodes());
+        // 1. Verify enabled external backends are reachable
+        boolean redisClusterMode = cfg.enableRedis() && verifyRedisReady(cfg.redisNodes());
 
         // 2. Connect to external ES cluster (--es-urls) or fall back to an embedded local ES node
         Node embeddedNode = null;
         HttpClient http = null;
+        HttpClient vespaHttp = null;
         Path tempHome = null;
         List<String> esUrls;
         try {
@@ -410,7 +660,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 esUrls = cfg.externalEsUrls();
                 System.out.printf(Locale.ROOT, "Using external Elasticsearch cluster (%d node(s)): %s%n", esUrls.size(), esUrls);
             } else {
-                tempHome = Files.createTempDirectory("es-redis-knn-bench-");
+                tempHome = Files.createTempDirectory("es-external-knn-bench-");
                 embeddedNode = startEmbeddedNode(tempHome, cfg, redisClusterMode);
                 TransportAddress httpAddr = embeddedNode.injector().getInstance(HttpServerTransport.class).boundAddress().publishAddress();
                 String localUrl = "http://" + httpAddr.getAddress() + ":" + httpAddr.getPort();
@@ -425,6 +675,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
             String primaryEsUrl = esUrls.get(0);
             http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
+            boolean vespaUsesHttps = cfg.vespaUrls().stream().anyMatch(u -> u.toLowerCase(Locale.ROOT).startsWith("https://"));
+            vespaHttp = HttpClient.newBuilder()
+                .version(vespaUsesHttps ? HttpClient.Version.HTTP_2 : HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
 
             waitForEsGreen(http, esUrls);
 
@@ -441,100 +696,179 @@ public final class ExternalVsEsKnnLocalBenchmark {
             Dataset data = generateDataset(cfg);
             System.out.printf(Locale.ROOT, "Dataset generated in %.2fs%n%n", nanosToSec(System.nanoTime() - genStart));
 
-            // 4. Create indices & load identical data into ES (native KNN), ES (no vectors), and Redis HNSW
+            // 4. Create indices & load identical data into enabled engines
             IndexStats indexStats;
             if (cfg.skipIndex()) {
-                long esKnnBytes = fetchStoreSizeBytes(http, primaryEsUrl, ES_KNN_INDEX);
-                long esRedisBytes = fetchStoreSizeBytes(http, primaryEsUrl, REDIS_KNN_INDEX);
-                long[] redisMem = fetchRedisMemoryBytes(cfg.redisNodes());
-                indexStats = new IndexStats(0, 0, esKnnBytes, 0, 0, esRedisBytes, 0, redisMem[0], redisMem[1]);
+                long esKnnBytes = cfg.enableEs() ? fetchStoreSizeBytes(http, primaryEsUrl, ES_KNN_INDEX) : 0L;
+                long esExtBytes = (cfg.enableRedis() || cfg.enableVespa()) ? fetchStoreSizeBytes(http, primaryEsUrl, EXT_KNN_INDEX) : 0L;
+                long[] redisMem = cfg.enableRedis() ? fetchRedisMemoryBytes(cfg.redisNodes()) : new long[] { 0L, 0L };
+                if (cfg.enableVespa()) {
+                    waitForVespaContainersReady(http, cfg.vespaUrls(), cfg.vespaShardAligned());
+                }
+                long[] vespaMem = cfg.enableVespa() ? fetchVespaMemoryBytes(http, cfg.vespaMetricsUrls()) : new long[] { 0L, 0L };
+                indexStats = new IndexStats(
+                    0,
+                    0,
+                    esKnnBytes,
+                    0,
+                    0,
+                    esExtBytes,
+                    0,
+                    redisMem[0],
+                    redisMem[1],
+                    0,
+                    0,
+                    vespaMem[0],
+                    vespaMem[1]
+                );
                 System.out.println("Skipping indexing (--skip-index). Reusing existing indices.");
             } else {
-                indexStats = buildAndPopulateIndices(http, esUrls, cfg, data);
+                indexStats = buildAndPopulateIndices(http, vespaHttp, esUrls, cfg, data);
             }
-            printIndexSummary(indexStats);
+            printIndexSummary(cfg, indexStats);
 
-            // 5. Verify exact brute-force ground-truth Recall@10 and ES-vs-Redis score equivalence
+            // 5. Verify exact brute-force ground-truth Recall@10 and score parity across all enabled engines
             RecallReport recall = verifyRecallAndScoreParity(http, esUrls, cfg, data);
-            printRecallSummary(recall, cfg.recallSample());
+            printRecallSummary(cfg, recall, cfg.recallSample());
             enforceCorrectnessGate(cfg, recall);
 
-            // 6. Pre-build identical HTTP JSON payloads for all 5 benchmark scenarios
+            // 6. Pre-build identical HTTP JSON payloads for all 5 benchmark scenarios across enabled engines & modes
             int lowK = Math.min(10, cfg.docs());
             int highK = Math.min(100, cfg.docs());
             int highEf = Math.max(cfg.efSearch(), highK);
-            Map<String, String[]> esPayloads = new LinkedHashMap<>();
-            Map<String, String[]> redisPayloads = new LinkedHashMap<>();
+            String vespaCoordIndex = cfg.vespaShardAligned() ? "*" : VESPA_SCHEMA;
+            String vespaShardIndex = cfg.vespaShardAligned() ? VESPA_SCHEMA + "_{shard_id}" : VESPA_SCHEMA;
 
+            List<String> scenarios = new ArrayList<>(5);
             String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=%d, ef=%d)", lowK, cfg.efSearch());
-            esPayloads.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
-            redisPayloads.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null));
-
             String s2 = String.format(Locale.ROOT, "2. High-K KNN (k=%d, ef=%d)", highK, highEf);
-            esPayloads.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
-            redisPayloads.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null));
-
             String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=%d, ef=%d)", lowK, cfg.efSearch());
-            esPayloads.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
-            redisPayloads.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches"));
+            String s4 = String.format(Locale.ROOT, "4. Hybrid (BM25+KNN, k=%d)", highK);
+            String s5 = String.format(Locale.ROOT, "5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=%d)", highK);
+            scenarios.addAll(List.of(s1, s2, s3, s4, s5));
 
-            String s4 = String.format(Locale.ROOT, "4. Hybrid 2-Hop (BM25+KNN, k=%d)", highK);
-            esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf, false));
-            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK, highEf, false));
+            record EngineRunSpec(String label, String searchPath, Map<String, String[]> payloads) {}
 
-            String s5 = String.format(Locale.ROOT, "5. Hybrid Full 2-Hop (BM25+KNN+Aggs+Rescore, k=%d)", highK);
-            esPayloads.put(s5, buildEsHybridPayloads(data, highK, highEf, true));
-            redisPayloads.put(s5, buildRedisHybridPayloads(data, highK, highEf, true));
+            List<EngineRunSpec> engineSpecs = new ArrayList<>(6);
+            String esSearchPath = "/" + ES_KNN_INDEX + "/_search";
+            String extSearchPath = "/" + EXT_KNN_INDEX + "/_search";
+
+            if (cfg.enableCoordinator()) {
+                if (cfg.enableEs()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
+                    p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, false));
+                    p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, false));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("es", false), esSearchPath, p));
+                }
+                if (cfg.enableRedis()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null, false));
+                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null, false));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches", false));
+                    p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, false));
+                    p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, false));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("redis", false), extSearchPath, p));
+                }
+                if (cfg.enableVespa()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    p.put(
+                        s3,
+                        buildVespaKnnPayloads(
+                            data,
+                            lowK,
+                            cfg.efSearch(),
+                            "cat_0",
+                            "category contains \"cat_0\"",
+                            cfg.vespaVectorEncoding(),
+                            vespaCoordIndex,
+                            false
+                        )
+                    );
+                    p.put(s4, buildVespaHybridPayloads(data, highK, highEf, false, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    p.put(s5, buildVespaHybridPayloads(data, highK, highEf, true, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("vespa", false), extSearchPath, p));
+                }
+            }
+            if (cfg.enableShard()) {
+                if (cfg.enableEs()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
+                    p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, true));
+                    p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, true));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("es", true), esSearchPath, p));
+                }
+                if (cfg.enableRedis()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null, true));
+                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null, true));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches", true));
+                    p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, true));
+                    p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, true));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("redis", true), extSearchPath, p));
+                }
+                if (cfg.enableVespa()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    p.put(
+                        s3,
+                        buildVespaKnnPayloads(
+                            data,
+                            lowK,
+                            cfg.efSearch(),
+                            "cat_0",
+                            "category contains \"cat_0\"",
+                            cfg.vespaVectorEncoding(),
+                            vespaShardIndex,
+                            true
+                        )
+                    );
+                    p.put(s4, buildVespaHybridPayloads(data, highK, highEf, false, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    p.put(s5, buildVespaHybridPayloads(data, highK, highEf, true, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    engineSpecs.add(new EngineRunSpec(cfg.label("vespa", true), extSearchPath, p));
+                }
+            }
 
             // 7. Global JVM/JIT + HNSW page-cache warmup across all ES nodes before timing Scenario 1
-            int globalWarmup = cfg.warmupIters() > 0 ? Math.max(300 * esUrls.size(), cfg.warmupIters() * 6) : 0;
+            int globalWarmup = cfg.warmupIters() > 0 ? Math.max(200 * esUrls.size(), cfg.warmupIters() * 4) : 0;
             System.out.printf(
                 Locale.ROOT,
-                "%nRunning global JIT & cache warmup (%d requests/engine across pure + hybrid queries)...%n",
+                "%nRunning global JIT & cache warmup (%d requests/engine-mode across pure + hybrid queries)...%n",
                 globalWarmup
             );
-            String esSearchPath = "/" + ES_KNN_INDEX + "/_search";
-            String redisSearchPath = "/" + REDIS_KNN_INDEX + "/_search";
-            runWorkload(http, esUrls, esSearchPath, esPayloads.get(s1), 4, globalWarmup, true);
-            runWorkload(http, esUrls, redisSearchPath, redisPayloads.get(s1), 4, globalWarmup, false);
-            runWorkload(http, esUrls, esSearchPath, esPayloads.get(s5), 4, globalWarmup / 2, true);
-            runWorkload(http, esUrls, redisSearchPath, redisPayloads.get(s5), 4, globalWarmup / 2, false);
+            for (EngineRunSpec spec : engineSpecs) {
+                runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(s1), 4, globalWarmup, spec.label());
+                runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(s5), 4, globalWarmup / 2, spec.label());
+            }
 
             // 8. Run per-scenario warmup & timed measurements across all scenarios and concurrency levels
             List<LatencyStats> results = new ArrayList<>();
-            for (String scenario : esPayloads.keySet()) {
-                String[] esBodies = esPayloads.get(scenario);
-                String[] redisBodies = redisPayloads.get(scenario);
-
-                // Warmup both engines before timing this scenario
-                runWorkload(http, esUrls, esSearchPath, esBodies, 2, cfg.warmupIters(), true);
-                runWorkload(http, esUrls, redisSearchPath, redisBodies, 2, cfg.warmupIters(), false);
-
+            for (String scenario : scenarios) {
+                for (EngineRunSpec spec : engineSpecs) {
+                    runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(scenario), 2, cfg.warmupIters(), spec.label());
+                }
                 for (int conc : cfg.concurrencies()) {
-                    LatencyStats esStat = measureWorkload(
-                        scenario,
-                        "es_knn",
-                        http,
-                        esUrls,
-                        esSearchPath,
-                        esBodies,
-                        conc,
-                        cfg.measureIters(),
-                        true
-                    );
-                    LatencyStats redisStat = measureWorkload(
-                        scenario,
-                        "redis_knn",
-                        http,
-                        esUrls,
-                        redisSearchPath,
-                        redisBodies,
-                        conc,
-                        cfg.measureIters(),
-                        false
-                    );
-                    results.add(esStat);
-                    results.add(redisStat);
+                    for (EngineRunSpec spec : engineSpecs) {
+                        results.add(
+                            measureWorkload(
+                                scenario,
+                                spec.label(),
+                                http,
+                                esUrls,
+                                spec.searchPath(),
+                                spec.payloads().get(scenario),
+                                conc,
+                                cfg.measureIters()
+                            )
+                        );
+                    }
                 }
             }
 
@@ -547,6 +881,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         } finally {
             if (http != null) {
                 http.close();
+            }
+            if (vespaHttp != null) {
+                vespaHttp.close();
             }
             if (embeddedNode != null) {
                 IOUtils.closeWhileHandlingException(embeddedNode);
@@ -562,9 +899,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
         Path configDir = tempHome.resolve("config");
         Files.createDirectories(configDir);
 
-        RedisEndpoint firstRedis = cfg.redisNodes().get(0);
         Settings.Builder builder = Settings.builder()
-            .put("cluster.name", "redis-knn-local-benchmark")
+            .put("cluster.name", "external-knn-local-benchmark")
             .put("node.name", "bench-node-0")
             .put(Environment.PATH_HOME_SETTING.getKey(), tempHome.toAbsolutePath().toString())
             .put("path.data", tempHome.resolve("data").toAbsolutePath().toString())
@@ -577,23 +913,46 @@ public final class ExternalVsEsKnnLocalBenchmark {
             .put("http.port", "0")
             .put("cluster.routing.allocation.disk.threshold_enabled", false)
             .put("indices.breaker.total.use_real_memory", false)
-            .put("external_knn.default_provider", "redis")
-            .put("external_knn.fallback_on_error", false)
-            .put("external_knn.providers.redis.type", "redis")
-            .put("external_knn.providers.redis.host", firstRedis.host())
-            .put("external_knn.providers.redis.port", firstRedis.port())
-            .put("external_knn.providers.redis.timeout", "5s")
-            .put("external_knn.providers.redis.channels_per_node", cfg.channelsPerNode())
-            .put("external_knn.providers.redis.max_in_flight_per_channel", 256)
-            .put("external_knn.providers.redis.max_connections", Math.max(16, cfg.channelsPerNode() * 2));
-        if (redisClusterMode || cfg.redisNodes().size() > 1) {
-            List<String> nodeSpecs = cfg.redisNodes().stream().map(RedisEndpoint::toString).toList();
-            builder.put("external_knn.providers.redis.cluster.enabled", redisClusterMode)
-                .putList("external_knn.providers.redis.nodes", nodeSpecs);
-        }
-        Settings settings = builder.build();
+            .put("external_knn.fallback_on_error", false);
 
-        Node node = new BenchmarkNode(settings, configDir, List.of(Netty4Plugin.class, ExternalKnnPlugin.class));
+        if (cfg.enableRedis()) {
+            RedisEndpoint firstRedis = cfg.redisNodes().get(0);
+            builder.put("external_knn.default_provider", "redis")
+                .put("external_knn.providers.redis.type", "redis")
+                .put("external_knn.providers.redis.host", firstRedis.host())
+                .put("external_knn.providers.redis.port", firstRedis.port())
+                .put("external_knn.providers.redis.timeout", "5s")
+                .put("external_knn.providers.redis.channels_per_node", cfg.channelsPerNode())
+                .put("external_knn.providers.redis.max_in_flight_per_channel", 256)
+                .put("external_knn.providers.redis.max_connections", Math.max(16, cfg.channelsPerNode() * 2))
+                .put("external_knn.providers.redis.cluster.allow_partial_results", false);
+            if (redisClusterMode || cfg.redisNodes().size() > 1) {
+                List<String> nodeSpecs = cfg.redisNodes().stream().map(RedisEndpoint::toString).toList();
+                builder.put("external_knn.providers.redis.cluster.enabled", redisClusterMode)
+                    .putList("external_knn.providers.redis.nodes", nodeSpecs);
+            }
+        }
+
+        if (cfg.enableVespa()) {
+            if (cfg.enableRedis() == false) {
+                builder.put("external_knn.default_provider", "vespa");
+            }
+            builder.put("external_knn.providers.vespa.type", "vespa")
+                .putList("external_knn.providers.vespa.endpoints", cfg.vespaUrls())
+                .put("external_knn.providers.vespa.http_version", "http2")
+                .put("external_knn.providers.vespa.timeout", "5s")
+                .put("external_knn.providers.vespa.connect_timeout", "5s")
+                .put("external_knn.providers.vespa.max_concurrent_requests", 256)
+                .put("external_knn.providers.vespa.ranking_profile", VESPA_RANK_PROFILE)
+                .put("external_knn.providers.vespa.query_tensor", VESPA_QUERY_TENSOR)
+                .put("external_knn.providers.vespa.summary", VESPA_SUMMARY)
+                .put("external_knn.providers.vespa.allow_partial_coverage", false)
+                .put("external_knn.providers.vespa.score_mode", "clamp_zero")
+                .put("external_knn.providers.vespa.vector_encoding", cfg.vespaVectorEncoding().getValue())
+                .put("external_knn.providers.vespa.target_hits_mode", "target_hits");
+        }
+
+        Node node = new BenchmarkNode(builder.build(), configDir, List.of(Netty4Plugin.class, ExternalKnnPlugin.class));
         node.start();
         return node;
     }
@@ -665,128 +1024,861 @@ public final class ExternalVsEsKnnLocalBenchmark {
     }
 
     @SuppressForbidden(reason = "CLI benchmark tool prints indexing progress to stdout")
-    private static IndexStats buildAndPopulateIndices(HttpClient http, List<String> esUrls, Config cfg, Dataset data) throws Exception {
+    private static IndexStats buildAndPopulateIndices(
+        HttpClient http,
+        HttpClient vespaHttp,
+        List<String> esUrls,
+        Config cfg,
+        Dataset data
+    ) throws Exception {
         String esBaseUrl = esUrls.get(0);
-        // Delete any pre-existing indices cleanly
-        httpRequest(http, "DELETE", esBaseUrl + "/" + ES_KNN_INDEX, null, true);
-        httpRequest(http, "DELETE", esBaseUrl + "/" + REDIS_KNN_INDEX, null, true);
-
         // Enforce strict 1-shard-per-node placement whenever ES node count matches shard count (e.g. 3 nodes / 3 shards)
         String perNodePlacement = esUrls.size() >= cfg.shards()
             ? ",\n                \"index.routing.allocation.total_shards_per_node\": 1"
             : "";
 
-        // 1. Create ES native KNN index (unquantized FLOAT32 HNSW, COSINE, M, ef_construction)
-        String esKnnMapping = String.format(Locale.ROOT, """
-            {
-              "settings": {
-                "index.number_of_shards": %d,
-                "index.number_of_replicas": 0,
-                "index.refresh_interval": "-1",
-                "index.requests.cache.enable": false%s
-              },
-              "mappings": {
-                "properties": {
-                  "ext_id": { "type": "long" },
-                  "title": { "type": "text" },
-                  "category": { "type": "keyword" },
-                  "price": { "type": "double" },
-                  "embedding": {
-                    "type": "dense_vector",
-                    "dims": %d,
-                    "element_type": "float",
-                    "index": true,
-                    "similarity": "cosine",
-                    "index_options": {
-                      "type": "hnsw",
-                      "m": %d,
-                      "ef_construction": %d
+        double esKnnIndexSec = 0.0;
+        double esKnnForceMergeSec = 0.0;
+        long esKnnStoreBytes = 0L;
+        if (cfg.enableEs()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + ES_KNN_INDEX, null, true);
+            String esKnnMapping = String.format(Locale.ROOT, """
+                {
+                  "settings": {
+                    "index.number_of_shards": %d,
+                    "index.number_of_replicas": 0,
+                    "index.refresh_interval": "-1",
+                    "index.requests.cache.enable": false%s
+                  },
+                  "mappings": {
+                    "properties": {
+                      "ext_id": { "type": "long" },
+                      "title": { "type": "text" },
+                      "category": { "type": "keyword" },
+                      "price": { "type": "double" },
+                      "embedding": {
+                        "type": "dense_vector",
+                        "dims": %d,
+                        "element_type": "float",
+                        "index": true,
+                        "similarity": "cosine",
+                        "index_options": {
+                          "type": "hnsw",
+                          "m": %d,
+                          "ef_construction": %d
+                        }
+                      }
                     }
                   }
                 }
-              }
-            }
-            """, cfg.shards(), perNodePlacement, cfg.dims(), cfg.hnswM(), cfg.efConstruction());
-        httpRequest(http, "PUT", esBaseUrl + "/" + ES_KNN_INDEX, esKnnMapping, false);
+                """, cfg.shards(), perNodePlacement, cfg.dims(), cfg.hnswM(), cfg.efConstruction());
+            httpRequest(http, "PUT", esBaseUrl + "/" + ES_KNN_INDEX, esKnnMapping, false);
 
-        // 2. Create ES index for redis_knn (identical settings & fields, NO dense_vector)
-        String esRedisMapping = String.format(Locale.ROOT, """
-            {
-              "settings": {
-                "index.number_of_shards": %d,
-                "index.number_of_replicas": 0,
-                "index.refresh_interval": "-1",
-                "index.requests.cache.enable": false%s
-              },
-              "mappings": {
-                "properties": {
-                  "ext_id": { "type": "long" },
-                  "title": { "type": "text" },
-                  "category": { "type": "keyword" },
-                  "price": { "type": "double" }
+            System.out.printf(
+                Locale.ROOT,
+                "Indexing %,d docs into [%s] (%d ES shards, native HNSW)...%n",
+                cfg.docs(),
+                ES_KNN_INDEX,
+                cfg.shards()
+            );
+            long t0 = System.nanoTime();
+            bulkIndexEs(http, esBaseUrl, ES_KNN_INDEX, data, true);
+            httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_refresh", "", false);
+            esKnnIndexSec = nanosToSec(System.nanoTime() - t0);
+
+            long tFm0 = System.nanoTime();
+            httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+            esKnnForceMergeSec = nanosToSec(System.nanoTime() - tFm0);
+            esKnnStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, ES_KNN_INDEX);
+        }
+
+        double esExtIndexSec = 0.0;
+        double esExtForceMergeSec = 0.0;
+        long esExtStoreBytes = 0L;
+        if (cfg.enableRedis() || cfg.enableVespa()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + EXT_KNN_INDEX, null, true);
+            String esExtMapping = String.format(Locale.ROOT, """
+                {
+                  "settings": {
+                    "index.number_of_shards": %d,
+                    "index.number_of_replicas": 0,
+                    "index.refresh_interval": "-1",
+                    "index.requests.cache.enable": false%s
+                  },
+                  "mappings": {
+                    "properties": {
+                      "ext_id": { "type": "long" },
+                      "title": { "type": "text" },
+                      "category": { "type": "keyword" },
+                      "price": { "type": "double" }
+                    }
+                  }
                 }
-              }
+                """, cfg.shards(), perNodePlacement);
+            httpRequest(http, "PUT", esBaseUrl + "/" + EXT_KNN_INDEX, esExtMapping, false);
+
+            System.out.printf(
+                Locale.ROOT,
+                "Indexing %,d docs into [%s] (%d ES shards, vector-less shared by external_knn)...%n",
+                cfg.docs(),
+                EXT_KNN_INDEX,
+                cfg.shards()
+            );
+            long t1 = System.nanoTime();
+            bulkIndexEs(http, esBaseUrl, EXT_KNN_INDEX, data, false);
+            httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_INDEX + "/_refresh", "", false);
+            esExtIndexSec = nanosToSec(System.nanoTime() - t1);
+
+            long tFm1 = System.nanoTime();
+            httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+            esExtForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
+            esExtStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, EXT_KNN_INDEX);
+        }
+
+        int[] docEsShard = (cfg.enableRedis() || cfg.enableVespa())
+            ? computeDocEsShards(http, esBaseUrl, EXT_KNN_INDEX, cfg.docs(), cfg.shards())
+            : null;
+
+        double redisIndexSec = 0.0;
+        long[] redisMem = new long[] { 0L, 0L };
+        if (cfg.enableRedis()) {
+            System.out.printf(
+                Locale.ROOT,
+                "Indexing %,d vectors into %d Redis shard(s) [%s] (FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d EF_RUNTIME=%d, Murmur3 aligned=%s)...%n",
+                cfg.docs(),
+                cfg.redisNodes().size(),
+                REDIS_FT_INDEX,
+                cfg.hnswM(),
+                cfg.efConstruction(),
+                cfg.efSearch(),
+                cfg.redisNodes().size() == cfg.shards()
+            );
+            long t2 = System.nanoTime();
+            populateRedis(cfg, data, docEsShard);
+            redisIndexSec = nanosToSec(System.nanoTime() - t2);
+            redisMem = fetchRedisMemoryBytes(cfg.redisNodes());
+        }
+
+        double vespaDeploySec = 0.0;
+        double vespaIndexSec = 0.0;
+        long[] vespaMem = new long[] { 0L, 0L };
+        if (cfg.enableVespa()) {
+            boolean shardAligned = cfg.vespaShardAligned();
+            if (cfg.vespaConfigUrl() != null) {
+                System.out.printf(
+                    Locale.ROOT,
+                    "Deploying Vespa 8 application package [%s] (%d node(s), %dd FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d, shardAligned=%s)...%n",
+                    shardAligned ? VESPA_SCHEMA + "_0.." + (cfg.shards() - 1) : VESPA_SCHEMA,
+                    cfg.vespaNodeHosts().size(),
+                    cfg.dims(),
+                    cfg.hnswM(),
+                    cfg.efConstruction(),
+                    shardAligned
+                );
+                long tDep = System.nanoTime();
+                deployVespaApplication(http, cfg);
+                vespaDeploySec = nanosToSec(System.nanoTime() - tDep);
+                System.out.printf(Locale.ROOT, "Vespa application deployed and ready in %.2fs%n", vespaDeploySec);
+            } else {
+                waitForVespaContainersReady(http, cfg.vespaUrls(), shardAligned);
             }
-            """, cfg.shards(), perNodePlacement);
-        httpRequest(http, "PUT", esBaseUrl + "/" + REDIS_KNN_INDEX, esRedisMapping, false);
 
-        // 3. Bulk index bench_es_knn
-        System.out.printf(Locale.ROOT, "Indexing %,d docs into [%s] (%d ES shards, native HNSW)...%n", cfg.docs(), ES_KNN_INDEX, cfg.shards());
-        long t0 = System.nanoTime();
-        bulkIndexEs(http, esBaseUrl, ES_KNN_INDEX, data, true);
-        httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_refresh", "", false);
-        double esKnnIndexSec = nanosToSec(System.nanoTime() - t0);
-
-        long tFm0 = System.nanoTime();
-        httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
-        double esKnnForceMergeSec = nanosToSec(System.nanoTime() - tFm0);
-        long esKnnStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, ES_KNN_INDEX);
-
-        // 4. Bulk index bench_redis_knn (ES lexical + ext_id side)
-        System.out.printf(
-            Locale.ROOT,
-            "Indexing %,d docs into [%s] (%d ES shards, without vectors)...%n",
-            cfg.docs(),
-            REDIS_KNN_INDEX,
-            cfg.shards()
-        );
-        long t1 = System.nanoTime();
-        bulkIndexEs(http, esBaseUrl, REDIS_KNN_INDEX, data, false);
-        httpRequest(http, "POST", esBaseUrl + "/" + REDIS_KNN_INDEX + "/_refresh", "", false);
-        double esRedisIndexSec = nanosToSec(System.nanoTime() - t1);
-
-        long tFm1 = System.nanoTime();
-        httpRequest(http, "POST", esBaseUrl + "/" + REDIS_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
-        double esRedisForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
-        long esRedisStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, REDIS_KNN_INDEX);
-
-        // 5. Reset & populate Redis RediSearch HNSW index across all configured Redis shard(s)
-        System.out.printf(
-            Locale.ROOT,
-            "Indexing %,d vectors into %d Redis shard(s) [%s] (FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d EF_RUNTIME=%d)...%n",
-            cfg.docs(),
-            cfg.redisNodes().size(),
-            REDIS_FT_INDEX,
-            cfg.hnswM(),
-            cfg.efConstruction(),
-            cfg.efSearch()
-        );
-        long t2 = System.nanoTime();
-        populateRedis(cfg, data);
-        double redisIndexSec = nanosToSec(System.nanoTime() - t2);
-        long[] redisMem = fetchRedisMemoryBytes(cfg.redisNodes());
+            System.out.printf(
+                Locale.ROOT,
+                "Feeding %,d vectors into %d Vespa node(s) [%s] (HTTP/2 concurrency=%d, shardAligned=%s)...%n",
+                cfg.docs(),
+                cfg.vespaUrls().size(),
+                shardAligned ? VESPA_SCHEMA + "_0.." + (cfg.shards() - 1) : VESPA_SCHEMA,
+                cfg.vespaFeedConcurrency(),
+                shardAligned
+            );
+            long tV = System.nanoTime();
+            populateVespa(http, vespaHttp, cfg, data, docEsShard);
+            vespaIndexSec = nanosToSec(System.nanoTime() - tV);
+            vespaMem = fetchVespaMemoryBytes(http, cfg.vespaMetricsUrls());
+        }
 
         return new IndexStats(
             esKnnIndexSec,
             esKnnForceMergeSec,
             esKnnStoreBytes,
-            esRedisIndexSec,
-            esRedisForceMergeSec,
-            esRedisStoreBytes,
+            esExtIndexSec,
+            esExtForceMergeSec,
+            esExtStoreBytes,
             redisIndexSec,
             redisMem[0],
-            redisMem[1]
+            redisMem[1],
+            vespaDeploySec,
+            vespaIndexSec,
+            vespaMem[0],
+            vespaMem[1]
         );
+    }
+
+    private static int[] computeDocEsShards(HttpClient http, String esBaseUrl, String indexName, int docs, int numShards)
+        throws Exception {
+        int routingNumShards = fetchRoutingNumShards(http, esBaseUrl, indexName);
+        IndexMetadata meta = IndexMetadata.builder(indexName)
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "bench-" + indexName)
+            )
+            .setRoutingNumShards(routingNumShards)
+            .build();
+        int[] shards = new int[docs];
+        for (int i = 0; i < docs; i++) {
+            shards[i] = ShardPartitioner.computeShardId(meta, Integer.toString(i));
+        }
+        // Verify local Murmur3 routing matches live Elasticsearch _search_shards for sample doc IDs
+        int verifyCount = Math.min(10, docs);
+        for (int i = 0; i < verifyCount; i++) {
+            int liveShard = fetchLiveShardForRouting(http, esBaseUrl, indexName, Integer.toString(i));
+            if (liveShard != shards[i]) {
+                throw new IllegalStateException(
+                    "Shard routing mismatch for _id="
+                        + i
+                        + ": computed shard="
+                        + shards[i]
+                        + " (routingNumShards="
+                        + routingNumShards
+                        + ") vs live ES shard="
+                        + liveShard
+                );
+            }
+        }
+        return shards;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int fetchRoutingNumShards(HttpClient http, String esBaseUrl, String indexName) throws Exception {
+        String json = httpRequest(http, "GET", esBaseUrl + "/_cluster/state/metadata/" + indexName, null, false);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            Map<String, Object> metadata = (Map<String, Object>) root.get("metadata");
+            if (metadata != null) {
+                Map<String, Object> indices = (Map<String, Object>) metadata.get("indices");
+                if (indices != null) {
+                    Map<String, Object> idx = (Map<String, Object>) indices.get(indexName);
+                    if (idx != null && idx.get("routing_num_shards") != null) {
+                        return ((Number) idx.get("routing_num_shards")).intValue();
+                    }
+                }
+            }
+        }
+        throw new IllegalStateException("Could not resolve routing_num_shards from /_cluster/state/metadata/" + indexName);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int fetchLiveShardForRouting(HttpClient http, String esBaseUrl, String indexName, String routing) throws Exception {
+        String json = httpRequest(http, "GET", esBaseUrl + "/" + indexName + "/_search_shards?routing=" + routing, null, false);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            List<List<Map<String, Object>>> shards = (List<List<Map<String, Object>>>) root.get("shards");
+            if (shards != null && shards.isEmpty() == false && shards.get(0).isEmpty() == false) {
+                return ((Number) shards.get(0).get(0).get("shard")).intValue();
+            }
+        }
+        throw new IllegalStateException("Could not resolve live shard from /_search_shards?routing=" + routing);
+    }
+
+    static byte[] buildVespaApplicationPackageZip(int dims, int hnswM, int efConstruction, List<String> nodeHosts) throws IOException {
+        return buildVespaApplicationPackageZip(dims, hnswM, efConstruction, nodeHosts, false);
+    }
+
+    static byte[] buildVespaApplicationPackageZip(
+        int dims,
+        int hnswM,
+        int efConstruction,
+        List<String> nodeHosts,
+        boolean shardAligned
+    ) throws IOException {
+        if (nodeHosts == null || nodeHosts.isEmpty()) {
+            throw new IllegalArgumentException("nodeHosts must not be empty");
+        }
+        StringBuilder hostsXml = new StringBuilder();
+        hostsXml.append("<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<hosts>\n");
+        for (int i = 0; i < nodeHosts.size(); i++) {
+            hostsXml.append("  <host name=\"")
+                .append(nodeHosts.get(i))
+                .append("\"><alias>node")
+                .append(i + 1)
+                .append("</alias></host>\n");
+        }
+        hostsXml.append("</hosts>\n");
+
+        StringBuilder containerNodesXml = new StringBuilder();
+        for (int i = 0; i < nodeHosts.size(); i++) {
+            containerNodesXml.append("      <node hostalias=\"node").append(i + 1).append("\" />\n");
+        }
+
+        StringBuilder contentBlocksXml = new StringBuilder();
+        if (shardAligned) {
+            for (int s = 0; s < nodeHosts.size(); s++) {
+                contentBlocksXml.append(
+                    String.format(
+                        Locale.ROOT,
+                        """
+                          <content id="shard_%d" version="1.0">
+                            <redundancy>1</redundancy>
+                            <documents>
+                              <document type="%s_%d" mode="index" />
+                            </documents>
+                            <nodes>
+                              <node hostalias="node%d" distribution-key="0" />
+                            </nodes>
+                            <engine>
+                              <proton>
+                                <tuning>
+                                  <searchnode>
+                                    <requestthreads>
+                                      <persearch>1</persearch>
+                                    </requestthreads>
+                                  </searchnode>
+                                </tuning>
+                              </proton>
+                            </engine>
+                            <tuning>
+                              <resource-limits>
+                                <disk>0.95</disk>
+                                <memory>0.88</memory>
+                              </resource-limits>
+                            </tuning>
+                          </content>
+                        """,
+                        s,
+                        VESPA_SCHEMA,
+                        s,
+                        s + 1
+                    )
+                );
+            }
+        } else {
+            StringBuilder contentNodesXml = new StringBuilder();
+            for (int i = 0; i < nodeHosts.size(); i++) {
+                contentNodesXml.append("      <node hostalias=\"node")
+                    .append(i + 1)
+                    .append("\" distribution-key=\"")
+                    .append(i)
+                    .append("\" />\n");
+            }
+            contentBlocksXml.append(
+                String.format(
+                    Locale.ROOT,
+                    """
+                      <content id="%s" version="1.0">
+                        <redundancy>1</redundancy>
+                        <documents>
+                          <document type="%s" mode="index" />
+                        </documents>
+                        <nodes>
+                    %s    </nodes>
+                        <engine>
+                          <proton>
+                            <tuning>
+                              <searchnode>
+                                <requestthreads>
+                                  <persearch>1</persearch>
+                                </requestthreads>
+                              </searchnode>
+                            </tuning>
+                          </proton>
+                        </engine>
+                        <tuning>
+                          <resource-limits>
+                            <disk>0.95</disk>
+                            <memory>0.88</memory>
+                          </resource-limits>
+                        </tuning>
+                      </content>
+                    """,
+                    VESPA_CONTENT_CLUSTER,
+                    VESPA_SCHEMA,
+                    contentNodesXml
+                )
+            );
+        }
+
+        String servicesXml = String.format(
+            Locale.ROOT,
+            """
+            <?xml version="1.0" encoding="utf-8" ?>
+            <services version="1.0">
+              <admin version="2.0">
+                <configservers>
+                  <configserver hostalias="node1" />
+                </configservers>
+                <cluster-controllers>
+                  <cluster-controller hostalias="node1" />
+                </cluster-controllers>
+                <slobroks>
+                  <slobrok hostalias="node1" />
+                </slobroks>
+                <adminserver hostalias="node1" />
+              </admin>
+              <container id="default" version="1.0">
+                <document-api />
+                <search />
+                <nodes>
+                  <jvm options="-Xms512m -Xmx512m" />
+            %s    </nodes>
+              </container>
+            %s</services>
+            """,
+            containerNodesXml,
+            contentBlocksXml
+        );
+
+        String queryProfileXml = """
+            <query-profile id="default">
+              <field name="maxHits">10000</field>
+            </query-profile>
+            """;
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+        try (ZipOutputStream zos = new ZipOutputStream(baos, StandardCharsets.UTF_8)) {
+            writeZipEntry(zos, "hosts.xml", hostsXml.toString());
+            writeZipEntry(zos, "services.xml", servicesXml);
+            if (shardAligned) {
+                for (int s = 0; s < nodeHosts.size(); s++) {
+                    String schemaName = VESPA_SCHEMA + "_" + s;
+                    writeZipEntry(zos, "schemas/" + schemaName + ".sd", buildVespaSchemaSd(schemaName, dims, hnswM, efConstruction));
+                }
+            } else {
+                writeZipEntry(zos, "schemas/" + VESPA_SCHEMA + ".sd", buildVespaSchemaSd(VESPA_SCHEMA, dims, hnswM, efConstruction));
+            }
+            writeZipEntry(zos, "search/query-profiles/default.xml", queryProfileXml);
+        }
+        return baos.toByteArray();
+    }
+
+    private static String buildVespaSchemaSd(String schemaName, int dims, int hnswM, int efConstruction) {
+        return String.format(
+            Locale.ROOT,
+            """
+            schema %s {
+                document %s {
+                    field ext_id type long {
+                        indexing: summary | attribute
+                    }
+                    field category type string {
+                        indexing: attribute
+                        attribute: fast-search
+                    }
+                    field embedding type tensor<float>(x[%d]) {
+                        indexing: attribute | index
+                        attribute {
+                            distance-metric: angular
+                        }
+                        index {
+                            hnsw {
+                                max-links-per-node: %d
+                                neighbors-to-explore-at-insert: %d
+                            }
+                        }
+                    }
+                }
+                document-summary %s {
+                    summary documentid {}
+                    omit-summary-features
+                }
+                rank-profile %s {
+                    inputs {
+                        query(%s) tensor<float>(x[%d])
+                    }
+                    first-phase {
+                        expression: (1.0 + cos(distance(field, embedding))) / 2.0
+                    }
+                    match-features {
+                        attribute(ext_id)
+                    }
+                }
+            }
+            """,
+            schemaName,
+            schemaName,
+            dims,
+            hnswM,
+            efConstruction,
+            VESPA_SUMMARY,
+            VESPA_RANK_PROFILE,
+            VESPA_QUERY_TENSOR,
+            dims
+        );
+    }
+
+    private static void writeZipEntry(ZipOutputStream zos, String name, String content) throws IOException {
+        zos.putNextEntry(new ZipEntry(name));
+        zos.write(content.getBytes(StandardCharsets.UTF_8));
+        zos.closeEntry();
+    }
+
+    private static void deployVespaApplication(HttpClient http, Config cfg) throws Exception {
+        waitForHttp200(http, cfg.vespaConfigUrl() + "/state/v1/health", 90);
+        boolean shardAligned = cfg.vespaShardAligned();
+        byte[] zipBytes = buildVespaApplicationPackageZip(
+            cfg.dims(),
+            cfg.hnswM(),
+            cfg.efConstruction(),
+            cfg.vespaNodeHosts(),
+            shardAligned
+        );
+        HttpRequest req = HttpRequest.newBuilder(
+            URI.create(cfg.vespaConfigUrl() + "/application/v2/tenant/default/prepareandactivate")
+        )
+            .timeout(Duration.ofSeconds(120))
+            .header("Content-Type", "application/zip")
+            .POST(HttpRequest.BodyPublishers.ofByteArray(zipBytes))
+            .build();
+        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException(
+                "Vespa prepareandactivate failed (" + resp.statusCode() + "): " + resp.body()
+            );
+        }
+        waitForVespaContainersReady(http, cfg.vespaUrls(), shardAligned);
+    }
+
+    private static void waitForHttp200(HttpClient http, String url, int maxWaitSec) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(maxWaitSec);
+        Throwable lastErr = null;
+        while (System.nanoTime() < deadline) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(3)).GET().build();
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 200) {
+                    return;
+                }
+                lastErr = new IllegalStateException("HTTP " + resp.statusCode() + ": " + resp.body());
+            } catch (Exception ex) {
+                lastErr = ex;
+            }
+            Thread.sleep(1000L);
+        }
+        throw new IllegalStateException("Timed out waiting for HTTP 200 from " + url, lastErr);
+    }
+
+    private static void waitForVespaContainersReady(HttpClient http, List<String> vespaUrls, boolean shardAligned) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(240);
+        for (String baseUrl : vespaUrls) {
+            boolean up = false;
+            Throwable lastErr = null;
+            while (System.nanoTime() < deadline) {
+                try {
+                    HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/state/v1/health"))
+                        .timeout(Duration.ofSeconds(3))
+                        .GET()
+                        .build();
+                    HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                    if (resp.statusCode() == 200 && resp.body().replace(" ", "").contains("\"code\":\"up\"")) {
+                        up = true;
+                        break;
+                    }
+                    lastErr = new IllegalStateException("Health HTTP " + resp.statusCode() + ": " + resp.body());
+                } catch (Exception ex) {
+                    lastErr = ex;
+                }
+                Thread.sleep(1000L);
+            }
+            if (up == false) {
+                throw new IllegalStateException("Timed out waiting for Vespa container [" + baseUrl + "] health=up", lastErr);
+            }
+        }
+
+        // Verify search/content readiness with a lightweight count query across all content nodes
+        String fromClause = shardAligned ? "sources *" : VESPA_SCHEMA;
+        String probeBody = "{\"yql\":\"select documentid from " + fromClause + " where true\",\"hits\":0,\"timeout\":\"5000ms\"}";
+        Throwable lastErr = null;
+        while (System.nanoTime() < deadline) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(vespaUrls.get(0) + "/search/"))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(probeBody, StandardCharsets.UTF_8))
+                    .build();
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 200 && resp.body().contains("\"full\":true")) {
+                    return;
+                }
+                lastErr = new IllegalStateException("Probe HTTP " + resp.statusCode() + ": " + resp.body());
+            } catch (Exception ex) {
+                lastErr = ex;
+            }
+            Thread.sleep(1000L);
+        }
+        throw new IllegalStateException("Timed out waiting for Vespa content cluster full search coverage", lastErr);
+    }
+
+    private static void clearVespaDocuments(HttpClient http, String vespaBaseUrl, String schemaName, String clusterName) throws Exception {
+        String continuation = null;
+        while (true) {
+            StringBuilder url = new StringBuilder(vespaBaseUrl)
+                .append("/document/v1/")
+                .append(VESPA_NAMESPACE)
+                .append('/')
+                .append(schemaName)
+                .append("/docid?selection=true&cluster=")
+                .append(clusterName);
+            if (continuation != null && continuation.isEmpty() == false) {
+                url.append("&continuation=").append(URLEncoder.encode(continuation, StandardCharsets.UTF_8));
+            }
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url.toString()))
+                .timeout(Duration.ofMinutes(2))
+                .DELETE()
+                .build();
+            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() == 404) {
+                return;
+            }
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IllegalStateException("Vespa bulk delete failed (" + resp.statusCode() + "): " + resp.body());
+            }
+            try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, resp.body())) {
+                Map<String, Object> root = parser.map();
+                Object contObj = root.get("continuation");
+                if (contObj == null || contObj.toString().isBlank()) {
+                    return;
+                }
+                continuation = contObj.toString();
+            }
+        }
+    }
+
+    private static void populateVespa(HttpClient http, HttpClient vespaHttp, Config cfg, Dataset data, int[] docEsShard) throws Exception {
+        List<String> vespaUrls = cfg.vespaUrls();
+        boolean shardAligned = cfg.vespaShardAligned() && docEsShard != null;
+        // Clear any pre-existing documents cleanly (important for --external-cluster re-runs)
+        if (shardAligned) {
+            for (int s = 0; s < cfg.shards(); s++) {
+                clearVespaDocuments(http, vespaUrls.get(s % vespaUrls.size()), VESPA_SCHEMA + "_" + s, "shard_" + s);
+            }
+        } else {
+            clearVespaDocuments(http, vespaUrls.get(0), VESPA_SCHEMA, VESPA_CONTENT_CLUSTER);
+        }
+
+        int totalDocs = data.docVectors().length;
+        int concurrency = cfg.vespaFeedConcurrency();
+        Semaphore permits = new Semaphore(concurrency);
+        AtomicReference<Throwable> firstError = new AtomicReference<>();
+        List<CompletableFuture<Void>> pending = new ArrayList<>(concurrency * 2);
+
+        for (int i = 0; i < totalDocs; i++) {
+            Throwable err = firstError.get();
+            if (err != null) {
+                throw new IllegalStateException("Vespa feeding aborted due to earlier failure", err);
+            }
+            permits.acquire();
+            final int docId = i;
+            final String baseUrl;
+            final String schemaName;
+            if (shardAligned) {
+                int shard = docEsShard[docId];
+                baseUrl = vespaUrls.get(shard % vespaUrls.size());
+                schemaName = VESPA_SCHEMA + "_" + shard;
+            } else {
+                baseUrl = vespaUrls.get(docId % vespaUrls.size());
+                schemaName = VESPA_SCHEMA;
+            }
+            String docUrl = baseUrl + "/document/v1/" + VESPA_NAMESPACE + "/" + schemaName + "/docid/" + docId;
+            String payload = buildVespaFeedDocJson(docId, data.categories()[docId], data.docVectors()[docId]);
+
+            CompletableFuture<Void> fut = sendVespaFeedWithRetry(vespaHttp, docUrl, payload, 0)
+                .whenComplete((ok, ex) -> {
+                    if (ex != null) {
+                        firstError.compareAndSet(null, ex);
+                    }
+                    permits.release();
+                });
+            pending.add(fut);
+            if (pending.size() >= concurrency * 4) {
+                CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0])).join();
+                pending.clear();
+            }
+        }
+        if (pending.isEmpty() == false) {
+            CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0])).join();
+        }
+        Throwable err = firstError.get();
+        if (err != null) {
+            throw new IllegalStateException("Vespa feeding failed", err);
+        }
+
+        // Verify all documents are visible and searchable across all Vespa content nodes
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        String fromClause = shardAligned ? "sources *" : VESPA_SCHEMA;
+        String countQuery = "{\"yql\":\"select documentid from " + fromClause + " where true\",\"hits\":0,\"timeout\":\"5000ms\"}";
+        long lastCount = -1L;
+        while (System.nanoTime() < deadline) {
+            String resp = httpRequest(http, "POST", vespaUrls.get(0) + "/search/", countQuery, false);
+            lastCount = parseVespaTotalCount(resp);
+            if (lastCount == totalDocs) {
+                return;
+            }
+            Thread.sleep(200L);
+        }
+        throw new IllegalStateException(
+            "Vespa document count mismatch after feeding: expected [" + totalDocs + "], got [" + lastCount + "]"
+        );
+    }
+
+    private static CompletableFuture<Void> sendVespaFeedWithRetry(HttpClient vespaHttp, String url, String payload, int attempt) {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+            .timeout(Duration.ofSeconds(30))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
+            .build();
+        return vespaHttp.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).handle((resp, ex) -> {
+            if (ex != null) {
+                if (attempt < 5) {
+                    return retryFeedAfterBackoff(vespaHttp, url, payload, attempt);
+                }
+                return CompletableFuture.<Void>failedFuture(new IOException("Vespa feed failed for " + url, ex));
+            }
+            int code = resp.statusCode();
+            if (code >= 200 && code < 300) {
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            if ((code == 429 || code == 503 || code == 504) && attempt < 5) {
+                return retryFeedAfterBackoff(vespaHttp, url, payload, attempt);
+            }
+            return CompletableFuture.<Void>failedFuture(
+                new IllegalStateException("Vespa feed returned HTTP " + code + " for " + url + ": " + resp.body())
+            );
+        }).thenCompose(f -> f);
+    }
+
+    private static CompletableFuture<Void> retryFeedAfterBackoff(HttpClient vespaHttp, String url, String payload, int attempt) {
+        long delayMs = 50L << Math.min(attempt, 4);
+        return CompletableFuture.runAsync(() -> {}, CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS))
+            .thenCompose(ignored -> sendVespaFeedWithRetry(vespaHttp, url, payload, attempt + 1));
+    }
+
+    private static String buildVespaFeedDocJson(int docId, String category, float[] vec) {
+        StringBuilder sb = new StringBuilder(128 + vec.length * 8);
+        sb.append("{\"fields\":{\"ext_id\":")
+            .append(docId)
+            .append(",\"category\":\"")
+            .append(category)
+            .append("\",\"embedding\":{\"values\":\"")
+            .append(VespaVectorEncoding.encodeHex(vec))
+            .append("\"}}}");
+        return sb.toString();
+    }
+
+    private static long parseVespaTotalCount(String json) throws IOException {
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> r = (Map<String, Object>) root.get("root");
+            if (r == null) {
+                return -1L;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> fields = (Map<String, Object>) r.get("fields");
+            if (fields == null || fields.get("totalCount") == null) {
+                return -1L;
+            }
+            return ((Number) fields.get("totalCount")).longValue();
+        }
+    }
+
+    private static long[] fetchVespaMemoryBytes(HttpClient http, List<String> metricsUrls) {
+        if (metricsUrls == null || metricsUrls.isEmpty()) {
+            return new long[] { 0L, 0L };
+        }
+        long totalUsed = 0L;
+        long totalAllocated = 0L;
+        for (String baseUrl : metricsUrls) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/metrics/v2/values?consumer=Vespa"))
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() != 200) {
+                    HttpRequest fallback = HttpRequest.newBuilder(URI.create(baseUrl + "/metrics/v2/values"))
+                        .timeout(Duration.ofSeconds(5))
+                        .GET()
+                        .build();
+                    resp = http.send(fallback, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                }
+                if (resp.statusCode() != 200) {
+                    continue;
+                }
+                long[] nodeMem = parseVespaNodeProtonMemoryBytes(resp.body());
+                totalUsed += nodeMem[0];
+                totalAllocated += nodeMem[1];
+            } catch (Exception ignored) {
+                // Best-effort metrics collection for external clusters where 19092 may not be exposed
+            }
+        }
+        return new long[] { totalUsed, totalAllocated };
+    }
+
+    @SuppressWarnings("unchecked")
+    static long[] parseVespaNodeProtonMemoryBytes(String metricsJson) throws IOException {
+        long used = 0L;
+        long allocated = 0L;
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, metricsJson)) {
+            Map<String, Object> root = parser.map();
+            List<Map<String, Object>> nodes = (List<Map<String, Object>>) root.get("nodes");
+            if (nodes == null) {
+                return new long[] { 0L, 0L };
+            }
+            for (Map<String, Object> node : nodes) {
+                List<Map<String, Object>> services = (List<Map<String, Object>>) node.get("services");
+                if (services == null) {
+                    continue;
+                }
+                for (Map<String, Object> svc : services) {
+                    String name = String.valueOf(svc.get("name"));
+                    if (name.contains("searchnode") == false) {
+                        continue;
+                    }
+                    List<Map<String, Object>> metrics = (List<Map<String, Object>>) svc.get("metrics");
+                    if (metrics == null) {
+                        continue;
+                    }
+                    long docDbUsed = 0L;
+                    long docDbAlloc = 0L;
+                    long attrUsed = 0L;
+                    long attrAlloc = 0L;
+                    for (Map<String, Object> m : metrics) {
+                        Map<String, Object> values = (Map<String, Object>) m.get("values");
+                        if (values == null) {
+                            continue;
+                        }
+                        for (Map.Entry<String, Object> e : values.entrySet()) {
+                            if (!(e.getValue() instanceof Number num)) {
+                                continue;
+                            }
+                            String k = e.getKey();
+                            if (matchesMetric(k, "content.proton.documentdb.memory_usage.used_bytes")) {
+                                docDbUsed = Math.max(docDbUsed, num.longValue());
+                            } else if (matchesMetric(k, "content.proton.documentdb.memory_usage.allocated_bytes")) {
+                                docDbAlloc = Math.max(docDbAlloc, num.longValue());
+                            } else if (matchesMetric(k, "content.proton.documentdb.ready.attribute.memory_usage.used_bytes")) {
+                                attrUsed = Math.max(attrUsed, num.longValue());
+                            } else if (matchesMetric(k, "content.proton.documentdb.ready.attribute.memory_usage.allocated_bytes")) {
+                                attrAlloc = Math.max(attrAlloc, num.longValue());
+                            }
+                        }
+                    }
+                    used += docDbUsed > 0L ? docDbUsed : attrUsed;
+                    allocated += docDbAlloc > 0L ? docDbAlloc : attrAlloc;
+                }
+            }
+        }
+        return new long[] { used, allocated };
+    }
+
+    private static boolean matchesMetric(String key, String baseName) {
+        return baseName.equals(key)
+            || (baseName + ".last").equals(key)
+            || (baseName + ".max").equals(key)
+            || (baseName + ".average").equals(key);
     }
 
     private static void bulkIndexEs(HttpClient http, String esBaseUrl, String indexName, Dataset data, boolean includeVectors)
@@ -1001,13 +2093,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
     }
 
     @SuppressForbidden(reason = "Benchmark bulk loader opens direct loopback TCP sockets to Redis master(s)")
-    private static void populateRedis(Config cfg, Dataset data) throws Exception {
+    private static void populateRedis(Config cfg, Dataset data, int[] docEsShard) throws Exception {
         List<RedisEndpoint> nodes = cfg.redisNodes();
         int numNodes = nodes.size();
         int initialCapPerNode = Math.max(100, (cfg.docs() + numNodes - 1) / numNodes);
 
-        // 1. Detect whether Redis nodes run as independent standalone shards (cluster-enabled no,
-        //    coordinated by redis_knn scatter-gather) or legacy cluster-enabled shards.
         int[] slotToMaster = new int[16384];
         Map<String, Integer> nodeIdToIdx = new HashMap<>();
         boolean redisClusterMode = false;
@@ -1046,20 +2136,17 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     builtInClusterSearch = Resp2Codec.parseModuleListHasClusterSearchCoordinator(modList);
                 }
                 if (builtInClusterSearch) {
-                    // Redis 8+ Cluster gossips RediSearch schemas cluster-wide: drop & create once on master 0.
                     dropRedisIndex(nodes.get(0));
                     waitForRedisIndexState(nodes, false);
                     createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
                     waitForRedisIndexState(nodes, true);
                 } else {
-                    // Legacy RediSearch 2.x OSS Cluster maintains independent per-master schemas.
                     for (RedisEndpoint ep : nodes) {
                         dropRedisIndex(ep);
                         createRedisIndex(ep, cfg, initialCapPerNode);
                     }
                 }
             } else {
-                // Independent standalone Redis shards: drop & create local index on each shard.
                 for (RedisEndpoint ep : nodes) {
                     dropRedisIndex(ep);
                     createRedisIndex(ep, cfg, initialCapPerNode);
@@ -1103,7 +2190,6 @@ public final class ExternalVsEsKnnLocalBenchmark {
             }
         }
 
-        // 2. Bucket document IDs by owning Redis shard and pipeline HSETs in parallel
         List<List<Integer>> docsPerMaster = new ArrayList<>(numNodes);
         for (int m = 0; m < numNodes; m++) {
             docsPerMaster.add(new ArrayList<>(initialCapPerNode));
@@ -1115,6 +2201,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 masterIdx = 0;
             } else if (redisClusterMode) {
                 masterIdx = slotToMaster[redisClusterHashSlot("doc:" + i)];
+            } else if (docEsShard != null && numNodes == cfg.shards()) {
+                masterIdx = docEsShard[i];
             } else {
                 masterIdx = Math.floorMod(redisClusterHashSlot("doc:" + i), numNodes);
             }
@@ -1201,9 +2289,6 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return String.valueOf(obj);
     }
 
-    /**
-     * Computes the exact Redis Cluster CRC16-CCITT (XModem) hash slot ({@code 0..16383}) for {@code key}.
-     */
     private static int redisClusterHashSlot(String key) {
         int s = key.indexOf('{');
         String hashPart = key;
@@ -1262,7 +2347,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 throw new IllegalStateException(
                     "Cannot reach Redis with RediSearch at "
                         + ep
-                        + ". Start the cluster via ./benchmark/run-benchmark.sh or docker compose -f benchmark/docker-compose.yml up -d.",
+                        + ". Start the stack via ./benchmark/run-benchmark.sh or docker compose --profile redis -f benchmark/docker-compose.yml up -d.",
                     e
                 );
             }
@@ -1299,81 +2384,194 @@ public final class ExternalVsEsKnnLocalBenchmark {
     private static RecallReport verifyRecallAndScoreParity(HttpClient http, List<String> esUrls, Config cfg, Dataset data) throws Exception {
         int sample = cfg.recallSample();
         int k = Math.min(10, cfg.docs());
-        String[] esPayloads = buildEsKnnPayloads(data, k, cfg.efSearch(), null);
-        String[] redisPayloads = buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null);
+        String vespaCoordIndex = cfg.vespaShardAligned() ? "*" : VESPA_SCHEMA;
+        String vespaShardIndex = cfg.vespaShardAligned() ? VESPA_SCHEMA + "_{shard_id}" : VESPA_SCHEMA;
 
-        double esRecallSum = 0.0;
-        double redisRecallSum = 0.0;
-        double maxScoreDelta = 0.0;
-        int overlapCount = 0;
+        record RecallTarget(String label, String indexName, String[] payloads, boolean isEsBaseline) {}
+
+        List<RecallTarget> targets = new ArrayList<>(6);
+        if (cfg.enableCoordinator()) {
+            if (cfg.enableEs()) {
+                targets.add(new RecallTarget(cfg.label("es", false), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), null), true));
+            }
+            if (cfg.enableRedis()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("redis", false),
+                        EXT_KNN_INDEX,
+                        buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null, false),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableVespa()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("vespa", false),
+                        EXT_KNN_INDEX,
+                        buildVespaKnnPayloads(data, k, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false),
+                        false
+                    )
+                );
+            }
+        }
+        if (cfg.enableShard()) {
+            if (cfg.enableEs()) {
+                targets.add(new RecallTarget(cfg.label("es", true), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), null), true));
+            }
+            if (cfg.enableRedis()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("redis", true),
+                        EXT_KNN_INDEX,
+                        buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null, true),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableVespa()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("vespa", true),
+                        EXT_KNN_INDEX,
+                        buildVespaKnnPayloads(data, k, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true),
+                        false
+                    )
+                );
+            }
+        }
+
+        double[] recallSums = new double[targets.size()];
+        double[] maxDeltas = new double[targets.size()];
+        int[] overlaps = new int[targets.size()];
 
         for (int q = 0; q < sample; q++) {
-            Set<Integer> truth = bruteForceTopK(data.docVectors(), data.queryVectors()[q], k);
+            Map<Integer, Double> truthScores = bruteForceTopKScores(data.docVectors(), data.queryVectors()[q], k);
+            Set<Integer> truth = truthScores.keySet();
             String esUrl = esUrls.get(q % esUrls.size());
 
-            Map<Integer, Double> esHits = parseHitsScores(
-                httpSearchAndVerifyNoDegradation(http, esUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads[q])
-            );
-            Map<Integer, Double> redisHits = parseHitsScores(
-                httpSearchAndVerifyNoDegradation(http, esUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads[q])
-            );
-
-            int esFound = 0;
-            for (Integer id : esHits.keySet()) {
-                if (truth.contains(id)) {
-                    esFound++;
+            Map<Integer, Double> referenceScores = null;
+            List<Map<Integer, Double>> hitMaps = new ArrayList<>(targets.size());
+            for (int t = 0; t < targets.size(); t++) {
+                RecallTarget target = targets.get(t);
+                Map<Integer, Double> hits = parseHitsScores(
+                    httpSearchAndVerifyNoDegradation(http, esUrl + "/" + target.indexName() + "/_search", target.payloads()[q])
+                );
+                hitMaps.add(hits);
+                if (target.isEsBaseline() && referenceScores == null) {
+                    referenceScores = hits;
                 }
             }
-            int redisFound = 0;
-            for (Integer id : redisHits.keySet()) {
-                if (truth.contains(id)) {
-                    redisFound++;
-                }
+            if (referenceScores == null) {
+                referenceScores = truthScores;
             }
-            esRecallSum += (double) esFound / k;
-            redisRecallSum += (double) redisFound / k;
 
-            for (Map.Entry<Integer, Double> e : esHits.entrySet()) {
-                Double rScore = redisHits.get(e.getKey());
-                if (rScore != null) {
-                    maxScoreDelta = Math.max(maxScoreDelta, Math.abs(e.getValue() - rScore));
-                    overlapCount++;
+            for (int t = 0; t < targets.size(); t++) {
+                Map<Integer, Double> hits = hitMaps.get(t);
+                recallSums[t] += (double) countOverlap(hits.keySet(), truth) / k;
+                if (targets.get(t).isEsBaseline() == false) {
+                    for (Map.Entry<Integer, Double> e : referenceScores.entrySet()) {
+                        Double score = hits.get(e.getKey());
+                        if (score != null) {
+                            maxDeltas[t] = Math.max(maxDeltas[t], Math.abs(e.getValue() - score));
+                            overlaps[t]++;
+                        }
+                    }
                 }
             }
         }
 
-        return new RecallReport(esRecallSum / sample, redisRecallSum / sample, maxScoreDelta, overlapCount);
+        Map<String, EngineRecall> byEngine = new LinkedHashMap<>();
+        double esRecall = 0.0;
+        double redisRecall = 0.0;
+        double redisMaxDelta = 0.0;
+        int redisOverlap = 0;
+        double vespaRecall = 0.0;
+        double vespaMaxDelta = 0.0;
+        int vespaOverlap = 0;
+
+        for (int t = 0; t < targets.size(); t++) {
+            String label = targets.get(t).label();
+            EngineRecall er = new EngineRecall(recallSums[t] / sample, maxDeltas[t], overlaps[t]);
+            byEngine.put(label, er);
+            if (label.startsWith("es_") && esRecall == 0.0) {
+                esRecall = er.recallAt10();
+            } else if (label.startsWith("redis_") && redisOverlap == 0) {
+                redisRecall = er.recallAt10();
+                redisMaxDelta = er.maxScoreDelta();
+                redisOverlap = er.overlappingPairs();
+            } else if (label.startsWith("vespa_") && vespaOverlap == 0) {
+                vespaRecall = er.recallAt10();
+                vespaMaxDelta = er.maxScoreDelta();
+                vespaOverlap = er.overlappingPairs();
+            }
+        }
+
+        return new RecallReport(esRecall, redisRecall, redisMaxDelta, redisOverlap, vespaRecall, vespaMaxDelta, vespaOverlap, byEngine);
+    }
+
+    private static int countOverlap(Set<Integer> foundIds, Set<Integer> truth) {
+        int found = 0;
+        for (Integer id : foundIds) {
+            if (truth.contains(id)) {
+                found++;
+            }
+        }
+        return found;
     }
 
     private static void enforceCorrectnessGate(Config cfg, RecallReport recall) {
-        if (recall.overlappingPairs() <= 0) {
-            throw new IllegalStateException("Correctness gate failed: zero overlapping hits between es_knn and redis_knn");
+        if (recall.byEngine().isEmpty() == false) {
+            for (Map.Entry<String, EngineRecall> entry : recall.byEngine().entrySet()) {
+                String label = entry.getKey();
+                EngineRecall er = entry.getValue();
+                if (er.recallAt10() < cfg.minRecall()) {
+                    throw new IllegalStateException(
+                        String.format(
+                            Locale.ROOT,
+                            "Correctness gate failed: %s Recall@10 %.4f below threshold %.2f",
+                            label,
+                            er.recallAt10(),
+                            cfg.minRecall()
+                        )
+                    );
+                }
+                if (label.startsWith("es_") == false) {
+                    if (er.overlappingPairs() <= 0) {
+                        throw new IllegalStateException("Correctness gate failed: zero overlapping hits for " + label + " score parity");
+                    }
+                    if (er.maxScoreDelta() > cfg.maxScoreDelta()) {
+                        throw new IllegalStateException(
+                            String.format(
+                                Locale.ROOT,
+                                "Correctness gate failed: %s max |score_ref - score| = %.2e exceeds threshold %.2e",
+                                label,
+                                er.maxScoreDelta(),
+                                cfg.maxScoreDelta()
+                            )
+                        );
+                    }
+                }
+            }
+            return;
         }
-        if (recall.maxScoreDelta() > cfg.maxScoreDelta()) {
+        if (cfg.enableEs() && recall.esRecallAt10() < cfg.minRecall()) {
             throw new IllegalStateException(
                 String.format(
                     Locale.ROOT,
-                    "Correctness gate failed: max |score_es - score_redis| = %.2e exceeds threshold %.2e",
-                    recall.maxScoreDelta(),
-                    cfg.maxScoreDelta()
-                )
-            );
-        }
-        if (recall.esRecallAt10() < cfg.minRecall() || recall.redisRecallAt10() < cfg.minRecall()) {
-            throw new IllegalStateException(
-                String.format(
-                    Locale.ROOT,
-                    "Correctness gate failed: Recall@10 below threshold %.2f (es=%.4f, redis=%.4f)",
-                    cfg.minRecall(),
+                    "Correctness gate failed: es_knn Recall@10 %.4f below threshold %.2f",
                     recall.esRecallAt10(),
-                    recall.redisRecallAt10()
+                    cfg.minRecall()
                 )
             );
         }
     }
 
-    private static Set<Integer> bruteForceTopK(float[][] docs, float[] query, int k) {
-        // Min-heap of [docId, dotProduct] (vectors are unit-normalized, so dot == cosine similarity)
+    /**
+     * Computes exact brute-force top-k document IDs and their exact Elasticsearch cosine similarity
+     * scores {@code (1 + cos(q, v)) / 2} over unit-normalized vectors.
+     */
+    private static Map<Integer, Double> bruteForceTopKScores(float[][] docs, float[] query, int k) {
         PriorityQueue<double[]> heap = new PriorityQueue<>(k + 1, Comparator.comparingDouble(a -> a[1]));
         for (int i = 0; i < docs.length; i++) {
             float[] v = docs[i];
@@ -1388,11 +2586,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 heap.offer(new double[] { i, dot });
             }
         }
-        Set<Integer> ids = new HashSet<>(k * 2);
+        Map<Integer, Double> scores = new HashMap<>(k * 2);
         for (double[] entry : heap) {
-            ids.add((int) entry[0]);
+            double esCosine = Math.max(0.0, Math.min(1.0, (1.0 + entry[1]) / 2.0));
+            scores.put((int) entry[0], esCosine);
         }
-        return ids;
+        return scores;
     }
 
     private static Map<Integer, Double> parseHitsScores(String json) throws IOException {
@@ -1413,6 +2612,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
             }
         }
         return scores;
+    }
+
+    static int vespaExploreAdditionalHits(int k, int efSearch) {
+        return Math.max(0, efSearch - k);
     }
 
     private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, String categoryFilter) {
@@ -1440,7 +2643,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int efRuntime,
         String esCategoryFilter,
         String redisFilter,
-        String hybridPolicy
+        String hybridPolicy,
+        boolean shardMode
     ) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
@@ -1452,13 +2656,16 @@ public final class ExternalVsEsKnnLocalBenchmark {
             }
             sb.append("{\"external_knn\":{");
             sb.append("\"provider\":\"redis\",");
+            sb.append("\"execution_mode\":\"").append(shardMode ? "shard" : "coordinator").append("\",");
             sb.append("\"index\":\"").append(REDIS_FT_INDEX).append("\",");
             sb.append("\"field\":\"embedding\",");
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"id_field\":\"ext_id\"");
             sb.append(",\"k\":").append(k);
-            sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
             if (redisFilter != null) {
                 sb.append(",\"filter\":\"").append(redisFilter).append("\"");
             }
@@ -1477,23 +2684,98 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
+    private static String[] buildVespaKnnPayloads(
+        Dataset data,
+        int k,
+        int efSearch,
+        String esCategoryFilter,
+        String vespaYqlFilter,
+        VespaVectorEncoding encoding,
+        String vespaIndex,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        int exploreAdditional = vespaExploreAdditionalHits(k, efSearch);
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":");
+            if (esCategoryFilter != null) {
+                sb.append("{\"bool\":{\"filter\":[{\"term\":{\"category\":\"").append(esCategoryFilter).append("\"}}],\"must\":[");
+            }
+            sb.append("{\"external_knn\":{");
+            sb.append("\"provider\":\"vespa\",");
+            sb.append("\"execution_mode\":\"").append(shardMode ? "shard" : "coordinator").append("\",");
+            sb.append("\"index\":\"").append(vespaIndex).append("\",");
+            sb.append("\"field\":\"embedding\",");
+            sb.append("\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            if (vespaYqlFilter != null) {
+                sb.append(",\"filter\":\"").append(escapeJsonString(vespaYqlFilter)).append("\"");
+            }
+            sb.append(",\"fallback_on_error\":false");
+            sb.append(",\"vespa\":{");
+            sb.append("\"ranking_profile\":\"").append(VESPA_RANK_PROFILE).append("\",");
+            sb.append("\"query_tensor\":\"").append(VESPA_QUERY_TENSOR).append("\",");
+            sb.append("\"id_from_match_features\":true,");
+            sb.append("\"target_hits_mode\":\"target_hits\",");
+            sb.append("\"explore_additional_hits\":").append(exploreAdditional).append(',');
+            sb.append("\"vector_encoding\":\"").append(encoding.getValue()).append("\",");
+            sb.append("\"score_mode\":\"clamp_zero\",");
+            sb.append("\"soft_timeout\":false");
+            sb.append("}}}");
+            if (esCategoryFilter != null) {
+                sb.append("]}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
     /**
-     * Builds Elasticsearch's true 2-hop global top-k Hybrid Search payloads using top-level
-     * {@code "knn"} (Hop 1: global {@code KnnSearchPhase} across all shards) combined with
-     * top-level {@code "query"} (Hop 2: BM25 + score merge + optional aggregations & rescore).
+     * Builds Elasticsearch Hybrid Search payloads:
+     * <ul>
+     *   <li>{@code shardMode=false} (Coordinator 2-hop): top-level {@code "knn"} (Hop 1 global
+     *       {@code KnnSearchPhase}) + top-level {@code "query"} (Hop 2 BM25 + optional aggs/rescore).</li>
+     *   <li>{@code shardMode=true} (Shard 1-hop): {@code "knn"} inside {@code bool.should} alongside
+     *       {@code match} executing in a single shard phase.</li>
+     * </ul>
      */
-    private static String[] buildEsHybridPayloads(Dataset data, int k, int numCandidates, boolean withAggsAndRescore) {
+    private static String[] buildEsHybridPayloads(
+        Dataset data,
+        int k,
+        int numCandidates,
+        boolean withAggsAndRescore,
+        boolean shardMode
+    ) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
             sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],");
-            sb.append("\"query\":{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
-            sb.append("\"knn\":{\"field\":\"embedding\",\"query_vector\":");
-            appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"k\":").append(k);
-            sb.append(",\"num_candidates\":").append(numCandidates);
-            sb.append(",\"boost\":2.0}");
+            if (shardMode) {
+                sb.append("\"query\":{\"bool\":{\"should\":[");
+                sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+                sb.append("{\"knn\":{\"field\":\"embedding\",\"query_vector\":");
+                appendFloatArrayJson(sb, data.queryVectors()[q]);
+                sb.append(",\"k\":").append(k);
+                sb.append(",\"num_candidates\":").append(numCandidates);
+                sb.append(",\"boost\":2.0}}");
+                sb.append("],\"minimum_should_match\":1}}");
+            } else {
+                sb.append("\"query\":{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+                sb.append("\"knn\":{\"field\":\"embedding\",\"query_vector\":");
+                appendFloatArrayJson(sb, data.queryVectors()[q]);
+                sb.append(",\"k\":").append(k);
+                sb.append(",\"num_candidates\":").append(numCandidates);
+                sb.append(",\"boost\":2.0}");
+            }
             if (withAggsAndRescore) {
                 sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
                 sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
@@ -1506,17 +2788,29 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildRedisHybridPayloads(Dataset data, int k, int efRuntime, boolean withAggsAndRescore) {
+    private static String[] buildRedisHybridPayloads(
+        Dataset data,
+        int k,
+        int efRuntime,
+        boolean withAggsAndRescore,
+        boolean shardMode
+    ) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
             sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
-            sb.append("{\"external_knn\":{\"provider\":\"redis\",\"index\":\"").append(REDIS_FT_INDEX).append("\",\"field\":\"embedding\",\"vector\":");
+            sb.append("{\"external_knn\":{\"provider\":\"redis\",\"execution_mode\":\"")
+                .append(shardMode ? "shard" : "coordinator")
+                .append("\",\"index\":\"")
+                .append(REDIS_FT_INDEX)
+                .append("\",\"field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
-            sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
             sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
             sb.append(",\"redis\":{\"key_id_prefix\":\"doc:\",\"ef_runtime\":").append(efRuntime).append("}}}");
             sb.append("],\"minimum_should_match\":1}}");
@@ -1532,6 +2826,60 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
+    private static String[] buildVespaHybridPayloads(
+        Dataset data,
+        int k,
+        int efSearch,
+        boolean withAggsAndRescore,
+        VespaVectorEncoding encoding,
+        String vespaIndex,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        int exploreAdditional = vespaExploreAdditionalHits(k, efSearch);
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"vespa\",\"execution_mode\":\"")
+                .append(shardMode ? "shard" : "coordinator")
+                .append("\",\"index\":\"")
+                .append(vespaIndex)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            sb.append(",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"vespa\":{");
+            sb.append("\"ranking_profile\":\"").append(VESPA_RANK_PROFILE).append("\",");
+            sb.append("\"query_tensor\":\"").append(VESPA_QUERY_TENSOR).append("\",");
+            sb.append("\"id_from_match_features\":true,");
+            sb.append("\"target_hits_mode\":\"target_hits\",");
+            sb.append("\"explore_additional_hits\":").append(exploreAdditional).append(',');
+            sb.append("\"vector_encoding\":\"").append(encoding.getValue()).append("\",");
+            sb.append("\"score_mode\":\"clamp_zero\",");
+            sb.append("\"soft_timeout\":false");
+            sb.append("}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            if (withAggsAndRescore) {
+                sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+                sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                    .append(data.queryRescore()[q])
+                    .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String escapeJsonString(String raw) {
+        return raw.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
     private record WorkloadRun(long[] latenciesNs, long elapsedNs) {}
 
     private static LatencyStats measureWorkload(
@@ -1542,10 +2890,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String searchPath,
         String[] bodies,
         int concurrency,
-        int totalRequests,
-        boolean isEsKnn
+        int totalRequests
     ) throws Exception {
-        WorkloadRun run = runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, isEsKnn);
+        WorkloadRun run = runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, engine);
         long[] latenciesNs = run.latenciesNs();
         long elapsedNs = run.elapsedNs();
 
@@ -1572,12 +2919,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] bodies,
         int concurrency,
         int totalRequests,
-        boolean isEsKnn
+        String engine
     ) throws Exception {
         if (totalRequests <= 0) {
             return new long[0];
         }
-        return runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, isEsKnn).latenciesNs();
+        return runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, engine).latenciesNs();
     }
 
     private static WorkloadRun runWorkloadTimed(
@@ -1587,7 +2934,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] bodies,
         int concurrency,
         int totalRequests,
-        boolean isEsKnn
+        String engine
     ) throws Exception {
         long[] latencies = new long[totalRequests];
         AtomicInteger cursor = new AtomicInteger(0);
@@ -1621,18 +2968,24 @@ public final class ExternalVsEsKnnLocalBenchmark {
                         long dt = System.nanoTime() - t0;
                         if (resp.statusCode() != 200) {
                             throw new IllegalStateException(
-                                (isEsKnn ? "es_knn" : "redis_knn") + " search returned HTTP " + resp.statusCode() + ": " + resp.body()
+                                engine + " search returned HTTP " + resp.statusCode() + ": " + resp.body()
                             );
                         }
-                        if (resp.headers().firstValue("X-Redis-Knn-Degraded").isPresent()) {
+                        if (resp.headers().firstValue(ExternalKnnService.DEGRADED_HEADER).isPresent()) {
                             throw new IllegalStateException(
-                                "Unexpected X-Redis-Knn-Degraded header in benchmark response: "
-                                    + resp.headers().allValues("X-Redis-Knn-Degraded-Reason")
+                                "Unexpected "
+                                    + ExternalKnnService.DEGRADED_HEADER
+                                    + " header in benchmark response ("
+                                    + engine
+                                    + "): "
+                                    + resp.headers().allValues(ExternalKnnService.DEGRADED_REASON_HEADER)
                             );
                         }
                         String respBody = resp.body();
                         if (respBody.contains("\"timed_out\":true") || respBody.contains("\"failed\":0") == false) {
-                            throw new IllegalStateException("Degraded, failed-shard, or timed-out search response: " + respBody);
+                            throw new IllegalStateException(
+                                "Degraded, failed-shard, or timed-out search response (" + engine + "): " + respBody
+                            );
                         }
                         latencies[idx] = dt;
                     }
@@ -1686,10 +3039,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         if (resp.statusCode() != 200) {
             throw new IllegalStateException("POST " + url + " failed (" + resp.statusCode() + "): " + resp.body());
         }
-        if (resp.headers().firstValue("X-Redis-Knn-Degraded").isPresent()) {
+        if (resp.headers().firstValue(ExternalKnnService.DEGRADED_HEADER).isPresent()) {
             throw new IllegalStateException(
-                "Unexpected X-Redis-Knn-Degraded header during recall verification: "
-                    + resp.headers().allValues("X-Redis-Knn-Degraded-Reason")
+                "Unexpected "
+                    + ExternalKnnService.DEGRADED_HEADER
+                    + " header during recall verification: "
+                    + resp.headers().allValues(ExternalKnnService.DEGRADED_REASON_HEADER)
             );
         }
         return resp.body();
@@ -1745,9 +3100,13 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
     @SuppressForbidden(reason = "CLI benchmark tool writes formatted summary to stdout")
     private static void printBanner(Config cfg) {
-        System.out.println("==============================================================================================");
-        System.out.println("  LOCAL APPLES-TO-APPLES BENCHMARK: Elasticsearch Native KNN vs Elasticsearch + redis_knn");
-        System.out.println("==============================================================================================");
+        System.out.println("========================================================================================================");
+        System.out.printf(
+            Locale.ROOT,
+            "  LOCAL APPLES-TO-APPLES BENCHMARK: %s%n",
+            String.join(" vs ", cfg.enabledEngineNames())
+        );
+        System.out.println("========================================================================================================");
         System.out.printf(
             Locale.ROOT,
             "  Dataset         : %,d docs | %dd FLOAT32 | %d Gaussian clusters | COSINE similarity%n",
@@ -1757,76 +3116,118 @@ public final class ExternalVsEsKnnLocalBenchmark {
         );
         System.out.printf(
             Locale.ROOT,
-            "  HNSW Parity     : M=%d | ef_construction=%d | ef_search=%d (ES num_candidates == Redis EF_RUNTIME)%n",
+            "  HNSW Parity     : M=%d | ef_construction=%d | ef_search=%d (ES num_candidates == Redis EF_RUNTIME == Vespa targetHits+exploreAdditionalHits)%n",
             cfg.hnswM(),
             cfg.efConstruction(),
             cfg.efSearch()
         );
         int esNodeCount = Math.max(1, cfg.externalEsUrls().size());
-        System.out.printf(
-            Locale.ROOT,
-            "  Topology        : %d ES node(s) x %d shard(s) (1 seg/shard) | %d Redis shard(s) (%s)%n",
-            esNodeCount,
-            cfg.shards(),
-            cfg.redisNodes().size(),
-            cfg.redisNodes()
-        );
+        StringBuilder topo = new StringBuilder();
+        topo.append(esNodeCount).append(" ES node(s) x ").append(cfg.shards()).append(" shard(s) (1 seg/shard)");
+        if (cfg.enableRedis()) {
+            topo.append(" | ").append(cfg.redisNodes().size()).append(" Redis shard(s)");
+        }
+        if (cfg.enableVespa()) {
+            topo.append(" | ")
+                .append(cfg.vespaUrls().size())
+                .append(" Vespa node(s) (encoding=")
+                .append(cfg.vespaVectorEncoding().getValue())
+                .append(')');
+        }
+        System.out.printf(Locale.ROOT, "  Topology        : %s%n", topo);
         if (cfg.cpuPinInfo() != null && cfg.cpuPinInfo().isBlank() == false) {
             System.out.printf(Locale.ROOT, "  CPU Pinning     : %s%n", cfg.cpuPinInfo());
         }
         System.out.printf(
             Locale.ROOT,
-            "  Load Config     : warmup=%d | measure=%d reqs/cell | concurrency=%s | channels_per_node=%d%n",
+            "  Load Config     : warmup=%d | measure=%d reqs/cell | concurrency=%s%n",
             cfg.warmupIters(),
             cfg.measureIters(),
-            Arrays.toString(cfg.concurrencies()),
-            cfg.channelsPerNode()
+            Arrays.toString(cfg.concurrencies())
         );
-        System.out.println("==============================================================================================");
+        System.out.println("========================================================================================================");
     }
 
     @SuppressForbidden(reason = "CLI benchmark tool writes index & footprint summary to stdout")
-    private static void printIndexSummary(IndexStats s) {
+    private static void printIndexSummary(Config cfg, IndexStats s) {
         System.out.println();
         System.out.println("--- Indexing & Footprint Summary ---");
-        System.out.printf(
-            Locale.ROOT,
-            "  %-28s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
-            "ES Native KNN (" + ES_KNN_INDEX + ")",
-            s.esKnnIndexSec(),
-            s.esKnnForceMergeSec(),
-            humanBytes(s.esKnnStoreBytes())
-        );
-        System.out.printf(
-            Locale.ROOT,
-            "  %-28s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
-            "ES + redis_knn (ES side)",
-            s.esRedisIndexSec(),
-            s.esRedisForceMergeSec(),
-            humanBytes(s.esRedisStoreBytes())
-        );
-        System.out.printf(
-            Locale.ROOT,
-            "  %-28s : index=%.2fs | Redis used_mem=%s | Redis RSS=%s%n",
-            "ES + redis_knn (Redis side)",
-            s.redisIndexSec(),
-            humanBytes(s.redisUsedMemoryBytes()),
-            humanBytes(s.redisRssMemoryBytes())
-        );
+        if (cfg.enableEs()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
+                "ES Native KNN (" + ES_KNN_INDEX + ")",
+                s.esKnnIndexSec(),
+                s.esKnnForceMergeSec(),
+                humanBytes(s.esKnnStoreBytes())
+            );
+        }
+        if (cfg.enableRedis() || cfg.enableVespa()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
+                "ES external_knn (" + EXT_KNN_INDEX + ")",
+                s.esExtIndexSec(),
+                s.esExtForceMergeSec(),
+                humanBytes(s.esExtStoreBytes())
+            );
+        }
+        if (cfg.enableRedis()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : index=%.2fs | Redis used_mem=%s | Redis RSS=%s%n",
+                "Redis HNSW (" + REDIS_FT_INDEX + ")",
+                s.redisIndexSec(),
+                humanBytes(s.redisUsedMemoryBytes()),
+                humanBytes(s.redisRssMemoryBytes())
+            );
+        }
+        if (cfg.enableVespa()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : deploy=%.2fs | feed=%.2fs | Vespa proton used=%s | allocated=%s%n",
+                "Vespa HNSW (" + VESPA_SCHEMA + ")",
+                s.vespaDeploySec(),
+                s.vespaIndexSec(),
+                s.vespaUsedMemoryBytes() > 0 ? humanBytes(s.vespaUsedMemoryBytes()) : "n/a",
+                s.vespaAllocatedMemoryBytes() > 0 ? humanBytes(s.vespaAllocatedMemoryBytes()) : "n/a"
+            );
+        }
     }
 
     @SuppressForbidden(reason = "CLI benchmark tool writes recall & score parity summary to stdout")
-    private static void printRecallSummary(RecallReport r, int sample) {
+    private static void printRecallSummary(Config cfg, RecallReport r, int sample) {
         System.out.println();
         System.out.printf(Locale.ROOT, "--- Exact Ground-Truth Recall@10 & Score Parity (%d unseen queries) ---%n", sample);
-        System.out.printf(Locale.ROOT, "  ES Native KNN Recall@10 : %.4f (%.2f%%)%n", r.esRecallAt10(), r.esRecallAt10() * 100.0);
-        System.out.printf(Locale.ROOT, "  Redis KNN Recall@10     : %.4f (%.2f%%)%n", r.redisRecallAt10(), r.redisRecallAt10() * 100.0);
-        System.out.printf(
-            Locale.ROOT,
-            "  Score Parity            : max |score_es - score_redis| = %.2e across %d overlapping hits%n",
-            r.maxScoreDelta(),
-            r.overlappingPairs()
-        );
+        if (r.byEngine().isEmpty() == false) {
+            for (Map.Entry<String, EngineRecall> entry : r.byEngine().entrySet()) {
+                String label = entry.getKey();
+                EngineRecall er = entry.getValue();
+                if (label.startsWith("es_")) {
+                    System.out.printf(
+                        Locale.ROOT,
+                        "  %-16s Recall@10 : %.4f (%.2f%%)%n",
+                        label,
+                        er.recallAt10(),
+                        er.recallAt10() * 100.0
+                    );
+                } else {
+                    System.out.printf(
+                        Locale.ROOT,
+                        "  %-16s Recall@10 : %.4f (%.2f%%) | max |delta| = %.2e across %d overlapping hits%n",
+                        label,
+                        er.recallAt10(),
+                        er.recallAt10() * 100.0,
+                        er.maxScoreDelta(),
+                        er.overlappingPairs()
+                    );
+                }
+            }
+            return;
+        }
+        if (cfg.enableEs()) {
+            System.out.printf(Locale.ROOT, "  ES Native KNN Recall@10  : %.4f (%.2f%%)%n", r.esRecallAt10(), r.esRecallAt10() * 100.0);
+        }
     }
 
     @SuppressForbidden(reason = "CLI benchmark tool writes comparison table to stdout")
@@ -1834,20 +3235,26 @@ public final class ExternalVsEsKnnLocalBenchmark {
         System.out.println();
         System.out.println("--- Search Performance Results (Lower latency / Higher QPS is better) ---");
         System.out.println(
-            "| Scenario | Conc | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | QPS Ratio (redis/es) |"
+            "| Scenario | Conc | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | QPS Ratio (vs ES baseline) |"
         );
         System.out.println("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|");
 
         Map<String, Double> esQpsByKey = new HashMap<>();
         for (LatencyStats st : results) {
-            if ("es_knn".equals(st.engine())) {
-                esQpsByKey.put(st.scenario() + "#" + st.concurrency(), st.qps());
+            if ("es_knn".equals(st.engine()) || "es_coord".equals(st.engine())) {
+                esQpsByKey.put(st.scenario() + "#" + st.concurrency() + "#coord", st.qps());
+            } else if ("es_shard".equals(st.engine())) {
+                esQpsByKey.put(st.scenario() + "#" + st.concurrency() + "#shard", st.qps());
             }
         }
         for (LatencyStats st : results) {
             String ratioStr = "-";
-            if ("redis_knn".equals(st.engine())) {
-                Double esQps = esQpsByKey.get(st.scenario() + "#" + st.concurrency());
+            if (st.engine().startsWith("es_") == false) {
+                String modeSuffix = st.engine().endsWith("_shard") ? "#shard" : "#coord";
+                Double esQps = esQpsByKey.get(st.scenario() + "#" + st.concurrency() + modeSuffix);
+                if (esQps == null) {
+                    esQps = esQpsByKey.get(st.scenario() + "#" + st.concurrency() + "#coord");
+                }
                 if (esQps != null && esQps > 0.0) {
                     ratioStr = String.format(Locale.ROOT, "%.2fx", st.qps() / esQps);
                 }
@@ -1877,6 +3284,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
         try (XContentBuilder b = XContentFactory.jsonBuilder().prettyPrint()) {
             b.startObject();
             b.startObject("config");
+            b.field("engines", cfg.enabledEngineNames());
+            b.field("modes", cfg.enabledModeNames());
             b.field("docs", cfg.docs());
             b.field("dims", cfg.dims());
             b.field("clusters", cfg.clusters());
@@ -1887,7 +3296,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
             b.field("warmup_iters", cfg.warmupIters());
             b.field("measure_iters", cfg.measureIters());
             b.field("es_nodes", Math.max(1, cfg.externalEsUrls().size()));
-            b.field("redis_masters", cfg.redisNodes().size());
+            b.field("redis_masters", cfg.enableRedis() ? cfg.redisNodes().size() : 0);
+            b.field("vespa_nodes", cfg.enableVespa() ? cfg.vespaUrls().size() : 0);
+            b.field("vespa_shard_aligned", cfg.vespaShardAligned());
+            b.field("vespa_vector_encoding", cfg.vespaVectorEncoding().getValue());
             b.field("channels_per_node", cfg.channelsPerNode());
             b.field("es_processors", cfg.esProcessors());
             b.field("cpu_pin_info", cfg.cpuPinInfo());
@@ -1897,19 +3309,37 @@ public final class ExternalVsEsKnnLocalBenchmark {
             b.field("es_knn_index_sec", round(idx.esKnnIndexSec(), 3));
             b.field("es_knn_forcemerge_sec", round(idx.esKnnForceMergeSec(), 3));
             b.field("es_knn_store_bytes", idx.esKnnStoreBytes());
-            b.field("es_redis_index_sec", round(idx.esRedisIndexSec(), 3));
-            b.field("es_redis_forcemerge_sec", round(idx.esRedisForceMergeSec(), 3));
-            b.field("es_redis_store_bytes", idx.esRedisStoreBytes());
+            b.field("es_ext_index_sec", round(idx.esExtIndexSec(), 3));
+            b.field("es_ext_forcemerge_sec", round(idx.esExtForceMergeSec(), 3));
+            b.field("es_ext_store_bytes", idx.esExtStoreBytes());
             b.field("redis_index_sec", round(idx.redisIndexSec(), 3));
             b.field("redis_used_memory_bytes", idx.redisUsedMemoryBytes());
             b.field("redis_rss_memory_bytes", idx.redisRssMemoryBytes());
+            b.field("vespa_deploy_sec", round(idx.vespaDeploySec(), 3));
+            b.field("vespa_index_sec", round(idx.vespaIndexSec(), 3));
+            b.field("vespa_used_memory_bytes", idx.vespaUsedMemoryBytes());
+            b.field("vespa_allocated_memory_bytes", idx.vespaAllocatedMemoryBytes());
             b.endObject();
 
             b.startObject("recall");
             b.field("es_recall_at_10", round(recall.esRecallAt10(), 6));
             b.field("redis_recall_at_10", round(recall.redisRecallAt10(), 6));
-            b.field("max_score_delta", round(recall.maxScoreDelta(), 9));
-            b.field("overlapping_pairs", recall.overlappingPairs());
+            b.field("redis_max_score_delta", round(recall.redisMaxScoreDelta(), 9));
+            b.field("redis_overlapping_pairs", recall.redisOverlappingPairs());
+            b.field("vespa_recall_at_10", round(recall.vespaRecallAt10(), 6));
+            b.field("vespa_max_score_delta", round(recall.vespaMaxScoreDelta(), 9));
+            b.field("vespa_overlapping_pairs", recall.vespaOverlappingPairs());
+            if (recall.byEngine().isEmpty() == false) {
+                b.startObject("by_engine");
+                for (Map.Entry<String, EngineRecall> entry : recall.byEngine().entrySet()) {
+                    b.startObject(entry.getKey());
+                    b.field("recall_at_10", round(entry.getValue().recallAt10(), 6));
+                    b.field("max_score_delta", round(entry.getValue().maxScoreDelta(), 9));
+                    b.field("overlapping_pairs", entry.getValue().overlappingPairs());
+                    b.endObject();
+                }
+                b.endObject();
+            }
             b.endObject();
 
             b.startArray("results");

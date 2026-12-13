@@ -41,6 +41,7 @@ public final class VespaCodec {
 
     public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
     public static final int MAX_ERROR_BODY_BYTES = 4096;
+    public static final long MAX_SAFE_DOUBLE_INTEGER = 1L << 53;
     private static final int MAX_ERROR_SNIPPET_CHARS = 256;
 
     private VespaCodec() {}
@@ -60,9 +61,47 @@ public final class VespaCodec {
         @Nullable Integer exploreAdditionalHits,
         @Nullable Boolean approximate
     ) {
+        return buildYql(
+            schema,
+            vectorField,
+            idField,
+            k,
+            queryTensor,
+            filter,
+            idFromDocumentId,
+            false,
+            targetHitsMode,
+            exploreAdditionalHits,
+            approximate
+        );
+    }
+
+    /**
+     * Builds the Vespa YQL {@code select ... from ... where ... nearestNeighbor(...)} string,
+     * supporting Phase-1-only {@code select matchfeatures} (zero Phase-2 docsum fill RPC).
+     */
+    public static String buildYql(
+        String schema,
+        String vectorField,
+        String idField,
+        int k,
+        String queryTensor,
+        @Nullable String filter,
+        boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
+        VespaTargetHitsMode targetHitsMode,
+        @Nullable Integer exploreAdditionalHits,
+        @Nullable Boolean approximate
+    ) {
         StringBuilder sb = new StringBuilder(160);
         sb.append("select ");
-        sb.append(idFromDocumentId ? "documentid" : idField);
+        if (idFromMatchFeatures) {
+            sb.append("matchfeatures");
+        } else if (idFromDocumentId) {
+            sb.append("documentid");
+        } else {
+            sb.append(idField);
+        }
         sb.append(" from ");
         if ("*".equals(schema)) {
             sb.append("sources *");
@@ -105,6 +144,49 @@ public final class VespaCodec {
         boolean softTimeout,
         long timeoutMillis
     ) throws IOException {
+        return buildSearchRequestJson(
+            schema,
+            vectorField,
+            vector,
+            idField,
+            k,
+            queryTensor,
+            filter,
+            rankingProfile,
+            summary,
+            idFromDocumentId,
+            false,
+            targetHitsMode,
+            exploreAdditionalHits,
+            approximate,
+            vectorEncoding,
+            softTimeout,
+            timeoutMillis
+        );
+    }
+
+    /**
+     * Serializes a complete Vespa {@code POST /search/} JSON request body.
+     */
+    public static byte[] buildSearchRequestJson(
+        String schema,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String queryTensor,
+        @Nullable String filter,
+        @Nullable String rankingProfile,
+        @Nullable String summary,
+        boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
+        VespaTargetHitsMode targetHitsMode,
+        @Nullable Integer exploreAdditionalHits,
+        @Nullable Boolean approximate,
+        VespaVectorEncoding vectorEncoding,
+        boolean softTimeout,
+        long timeoutMillis
+    ) throws IOException {
         String yql = buildYql(
             schema,
             vectorField,
@@ -113,6 +195,7 @@ public final class VespaCodec {
             queryTensor,
             filter,
             idFromDocumentId,
+            idFromMatchFeatures,
             targetHitsMode,
             exploreAdditionalHits,
             approximate
@@ -180,6 +263,22 @@ public final class VespaCodec {
         ScoreNormalization scoreMode,
         boolean allowPartialCoverage
     ) throws VespaProtocolException {
+        return parseSearchResponse(responseBytes, idField, maxHits, idFromDocumentId, false, scoreMode, allowPartialCoverage);
+    }
+
+    /**
+     * Streams a Vespa Search API JSON response directly into primitive {@link KnnHitList} arrays,
+     * supporting extraction from summary field, {@code documentid}, or Phase-1 {@code matchfeatures}.
+     */
+    public static KnnHitList parseSearchResponse(
+        byte[] responseBytes,
+        String idField,
+        int maxHits,
+        boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
+        ScoreNormalization scoreMode,
+        boolean allowPartialCoverage
+    ) throws VespaProtocolException {
         if (responseBytes == null || responseBytes.length == 0) {
             throw new VespaProtocolException("Empty JSON response body from Vespa");
         }
@@ -231,7 +330,7 @@ public final class VespaCodec {
                                     parser.skipChildren();
                                     continue;
                                 }
-                                ParsedHit hit = parseChildHit(parser, idField, idFromDocumentId, scoreMode);
+                                ParsedHit hit = parseChildHit(parser, idField, idFromDocumentId, idFromMatchFeatures, scoreMode);
                                 if (hit != null) {
                                     if (hitCount == ids.length) {
                                         int newCap = Math.min(maxHits, Math.max(ids.length * 2, hitCount + 1));
@@ -395,6 +494,7 @@ public final class VespaCodec {
         XContentParser parser,
         String idField,
         boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
         ScoreNormalization scoreMode
     ) throws IOException {
         String topId = null;
@@ -402,6 +502,9 @@ public final class VespaCodec {
         double relevance = 0.0d;
         boolean hasFieldId = false;
         long fieldId = -1L;
+        boolean hasMatchFeatureId = false;
+        long matchFeatureId = -1L;
+        String expectedAttrKey = idFromMatchFeatures ? "attribute(" + idField + ")" : null;
 
         XContentParser.Token token;
         String field = null;
@@ -417,9 +520,33 @@ public final class VespaCodec {
                 while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
                     if (token == XContentParser.Token.FIELD_NAME) {
                         innerField = parser.currentName();
+                    } else if (idFromMatchFeatures
+                        && "matchfeatures".equals(innerField)
+                        && token == XContentParser.Token.START_OBJECT) {
+                        String mfField = null;
+                        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                            if (token == XContentParser.Token.FIELD_NAME) {
+                                mfField = parser.currentName();
+                            } else if (expectedAttrKey.equals(mfField)
+                                || (hasMatchFeatureId == false && idField.equals(mfField))) {
+                                if (token == XContentParser.Token.VALUE_NUMBER) {
+                                    matchFeatureId = parseMatchFeatureLong(parser, mfField);
+                                    hasMatchFeatureId = true;
+                                } else if (token == XContentParser.Token.VALUE_STRING) {
+                                    matchFeatureId = parseNonNegativeLong(parser.text(), "matchfeatures [" + mfField + "]");
+                                    hasMatchFeatureId = true;
+                                } else {
+                                    parser.skipChildren();
+                                }
+                            } else {
+                                parser.skipChildren();
+                            }
+                        }
                     } else if (idFromDocumentId && "documentid".equals(innerField) && token == XContentParser.Token.VALUE_STRING) {
                         fieldsDocumentId = parser.text();
-                    } else if (idFromDocumentId == false && idField.equals(innerField)) {
+                    } else if (idFromDocumentId == false
+                        && idFromMatchFeatures == false
+                        && idField.equals(innerField)) {
                         if (token == XContentParser.Token.VALUE_NUMBER) {
                             long parsed = parser.longValue();
                             if (parsed < 0L) {
@@ -445,7 +572,12 @@ public final class VespaCodec {
         }
 
         final long extId;
-        if (idFromDocumentId) {
+        if (idFromMatchFeatures) {
+            if (hasMatchFeatureId == false) {
+                return null;
+            }
+            extId = matchFeatureId;
+        } else if (idFromDocumentId) {
             // Prefer explicit fields.documentid (populated by "select documentid") when present;
             // fall back to top-level hit.id if it is a Vespa document URI ("id:...::...").
             String candidateUri = (fieldsDocumentId != null && fieldsDocumentId.isEmpty() == false)
@@ -463,6 +595,26 @@ public final class VespaCodec {
             extId = fieldId;
         }
         return new ParsedHit(extId, scoreMode.normalize(relevance));
+    }
+
+    private static long parseMatchFeatureLong(XContentParser parser, String mfField) throws IOException {
+        XContentParser.NumberType numType = parser.numberType();
+        if (numType == XContentParser.NumberType.INT || numType == XContentParser.NumberType.LONG) {
+            long parsed = parser.longValue();
+            if (parsed < 0L) {
+                throw new VespaProtocolException(
+                    "Vespa matchfeatures [" + mfField + "] must be non-negative integer, got [" + parsed + "]"
+                );
+            }
+            return parsed;
+        }
+        double d = parser.doubleValue();
+        if (Double.isFinite(d) == false || d < 0.0d || d > MAX_SAFE_DOUBLE_INTEGER || Math.rint(d) != d) {
+            throw new VespaProtocolException(
+                "Vespa matchfeatures [" + mfField + "] must be an exact non-negative integer <= 2^53, got [" + d + "]"
+            );
+        }
+        return (long) d;
     }
 
     /**

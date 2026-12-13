@@ -1,0 +1,246 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 810" width="1120" height="810" role="img" aria-label="Median Latency (p50 ms) Comparison: Coordinator vs Shard Mode">
+  <title>Median Latency (p50 ms) Comparison: Coordinator vs Shard Mode</title>
+  <defs>
+    <style>
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+      .panel-title { font: 700 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .panel-sub { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+      .axis-label { font: 600 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+      .tick { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+      .cat { font: 600 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .cat-sub { font: 400 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+      .val { font: 700 9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .val-muted { font: 600 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+      .legend { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .badge { font: 700 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #ffffff; }
+      .footnote { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="1119" height="809" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="560.0" y="34" text-anchor="middle" class="title">Median Latency (p50 ms) — Coordinator vs. Shard Mode (Lower is Better)</text>
+  <text x="560.0" y="54" text-anchor="middle" class="subtitle">Top: Single-query latency (Concurrency 1) · Bottom: Concurrent load (Concurrency 8) · 50,000 × 384d FLOAT32 (2 CPU/node)</text>
+  <rect x="262.5" y="69.0" width="12" height="12" rx="3" fill="#2563eb"/>
+  <text x="279.5" y="79.0" class="legend">Elasticsearch Native</text>
+  <rect x="444.5" y="69.0" width="12" height="12" rx="3" fill="#dc2626"/>
+  <text x="461.5" y="79.0" class="legend">ES + Redis (external_knn)</text>
+  <rect x="662.0" y="69.0" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="679.0" y="79.0" class="legend">ES + Vespa (external_knn)</text>
+  <rect x="20" y="96" width="530" height="325" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="122" class="panel-title">Coordinator Mode — Concurrency 1 (p50 ms)</text>
+  <text x="38" y="139" class="panel-sub">2-hop global top-k search (ES coordinator → external backend → ES shards)</text>
+  <line x1="74.0" y1="369.0" x2="532.0" y2="369.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="66.0" y="373.0" text-anchor="end" class="tick">0</text>
+  <line x1="74.0" y1="316.2" x2="532.0" y2="316.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="320.2" text-anchor="end" class="tick">4</text>
+  <line x1="74.0" y1="263.5" x2="532.0" y2="263.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="267.5" text-anchor="end" class="tick">8</text>
+  <line x1="74.0" y1="210.8" x2="532.0" y2="210.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="214.8" text-anchor="end" class="tick">12</text>
+  <line x1="74.0" y1="158.0" x2="532.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="162.0" text-anchor="end" class="tick">16</text>
+  <text x="36.0" y="263.5" text-anchor="middle" transform="rotate(-90 36.0 263.5)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
+  <text x="119.8" y="387.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="119.8" y="401.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="82.2" y="321.4" width="21.0" height="47.6" rx="3" fill="#2563eb"/>
+  <text x="92.8" y="316.4" text-anchor="middle" class="val">3.6</text>
+  <rect x="109.3" y="314.9" width="21.0" height="54.1" rx="3" fill="#dc2626"/>
+  <text x="119.8" y="309.9" text-anchor="middle" class="val">4.1</text>
+  <rect x="136.3" y="259.7" width="21.0" height="109.3" rx="3" fill="#059669"/>
+  <text x="146.8" y="254.7" text-anchor="middle" class="val">8.3</text>
+  <text x="211.4" y="387.0" text-anchor="middle" class="cat">High-K KNN</text>
+  <text x="211.4" y="401.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="173.8" y="331.2" width="21.0" height="37.8" rx="3" fill="#2563eb"/>
+  <text x="184.4" y="326.2" text-anchor="middle" class="val">2.9</text>
+  <rect x="200.9" y="316.6" width="21.0" height="52.4" rx="3" fill="#dc2626"/>
+  <text x="211.4" y="311.6" text-anchor="middle" class="val">4.0</text>
+  <rect x="227.9" y="271.2" width="21.0" height="97.8" rx="3" fill="#059669"/>
+  <text x="238.4" y="266.2" text-anchor="middle" class="val">7.4</text>
+  <text x="303.0" y="387.0" text-anchor="middle" class="cat">Filtered 10%</text>
+  <text x="303.0" y="401.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
+  <rect x="265.4" y="323.4" width="21.0" height="45.6" rx="3" fill="#2563eb"/>
+  <text x="276.0" y="318.4" text-anchor="middle" class="val">3.5</text>
+  <rect x="292.5" y="309.0" width="21.0" height="60.0" rx="3" fill="#dc2626"/>
+  <text x="303.0" y="304.0" text-anchor="middle" class="val">4.6</text>
+  <rect x="319.5" y="230.5" width="21.0" height="138.5" rx="3" fill="#059669"/>
+  <text x="330.0" y="225.5" text-anchor="middle" class="val">10.5</text>
+  <text x="394.6" y="387.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="394.6" y="401.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="357.0" y="316.0" width="21.0" height="53.0" rx="3" fill="#2563eb"/>
+  <text x="367.6" y="311.0" text-anchor="middle" class="val">4.0</text>
+  <rect x="384.1" y="311.8" width="21.0" height="57.2" rx="3" fill="#dc2626"/>
+  <text x="394.6" y="306.8" text-anchor="middle" class="val">4.3</text>
+  <rect x="411.1" y="270.2" width="21.0" height="98.8" rx="3" fill="#059669"/>
+  <text x="421.6" y="265.2" text-anchor="middle" class="val">7.5</text>
+  <text x="486.2" y="387.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="486.2" y="401.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="448.6" y="301.6" width="21.0" height="67.4" rx="3" fill="#2563eb"/>
+  <text x="459.2" y="296.6" text-anchor="middle" class="val">5.1</text>
+  <rect x="475.7" y="302.8" width="21.0" height="66.2" rx="3" fill="#dc2626"/>
+  <text x="486.2" y="297.8" text-anchor="middle" class="val">5.0</text>
+  <rect x="502.7" y="265.1" width="21.0" height="103.9" rx="3" fill="#059669"/>
+  <text x="513.2" y="260.1" text-anchor="middle" class="val">7.9</text>
+  <rect x="570" y="96" width="530" height="325" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="588" y="122" class="panel-title">Shard Mode — Concurrency 1 (p50 ms)</text>
+  <text x="588" y="139" class="panel-sub">1-hop shard-local search removes the coordinator round-trip at low concurrency</text>
+  <line x1="624.0" y1="369.0" x2="1082.0" y2="369.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="616.0" y="373.0" text-anchor="end" class="tick">0</text>
+  <line x1="624.0" y1="316.2" x2="1082.0" y2="316.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="320.2" text-anchor="end" class="tick">4</text>
+  <line x1="624.0" y1="263.5" x2="1082.0" y2="263.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="267.5" text-anchor="end" class="tick">8</text>
+  <line x1="624.0" y1="210.8" x2="1082.0" y2="210.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="214.8" text-anchor="end" class="tick">12</text>
+  <line x1="624.0" y1="158.0" x2="1082.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="162.0" text-anchor="end" class="tick">16</text>
+  <text x="586.0" y="263.5" text-anchor="middle" transform="rotate(-90 586.0 263.5)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
+  <text x="669.8" y="387.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="669.8" y="401.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="632.2" y="328.2" width="21.0" height="40.8" rx="3" fill="#2563eb"/>
+  <text x="642.8" y="323.2" text-anchor="middle" class="val">3.1</text>
+  <rect x="659.3" y="321.4" width="21.0" height="47.6" rx="3" fill="#dc2626"/>
+  <text x="669.8" y="316.4" text-anchor="middle" class="val">3.6</text>
+  <rect x="686.3" y="265.1" width="21.0" height="103.9" rx="3" fill="#059669"/>
+  <text x="696.8" y="260.1" text-anchor="middle" class="val">7.9</text>
+  <text x="761.4" y="387.0" text-anchor="middle" class="cat">High-K KNN</text>
+  <text x="761.4" y="401.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="723.8" y="332.0" width="21.0" height="37.0" rx="3" fill="#2563eb"/>
+  <text x="734.4" y="327.0" text-anchor="middle" class="val">2.8</text>
+  <rect x="750.9" y="313.6" width="21.0" height="55.4" rx="3" fill="#dc2626"/>
+  <text x="761.4" y="308.6" text-anchor="middle" class="val">4.2</text>
+  <rect x="777.9" y="266.4" width="21.0" height="102.6" rx="3" fill="#059669"/>
+  <text x="788.4" y="261.4" text-anchor="middle" class="val">7.8</text>
+  <text x="853.0" y="387.0" text-anchor="middle" class="cat">Filtered 10%</text>
+  <text x="853.0" y="401.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
+  <rect x="815.4" y="327.4" width="21.0" height="41.6" rx="3" fill="#2563eb"/>
+  <text x="826.0" y="322.4" text-anchor="middle" class="val">3.2</text>
+  <rect x="842.5" y="314.8" width="21.0" height="54.2" rx="3" fill="#dc2626"/>
+  <text x="853.0" y="309.8" text-anchor="middle" class="val">4.1</text>
+  <rect x="869.5" y="258.5" width="21.0" height="110.5" rx="3" fill="#059669"/>
+  <text x="880.0" y="253.5" text-anchor="middle" class="val">8.4</text>
+  <text x="944.6" y="387.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="944.6" y="401.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="907.0" y="328.3" width="21.0" height="40.7" rx="3" fill="#2563eb"/>
+  <text x="917.6" y="323.3" text-anchor="middle" class="val">3.1</text>
+  <rect x="934.1" y="311.5" width="21.0" height="57.5" rx="3" fill="#dc2626"/>
+  <text x="944.6" y="306.5" text-anchor="middle" class="val">4.4</text>
+  <rect x="961.1" y="273.7" width="21.0" height="95.3" rx="3" fill="#059669"/>
+  <text x="971.6" y="268.7" text-anchor="middle" class="val">7.2</text>
+  <text x="1036.2" y="387.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="1036.2" y="401.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="998.6" y="316.8" width="21.0" height="52.2" rx="3" fill="#2563eb"/>
+  <text x="1009.2" y="311.8" text-anchor="middle" class="val">4.0</text>
+  <rect x="1025.7" y="304.1" width="21.0" height="64.9" rx="3" fill="#dc2626"/>
+  <text x="1036.2" y="299.1" text-anchor="middle" class="val">4.9</text>
+  <rect x="1052.7" y="268.7" width="21.0" height="100.3" rx="3" fill="#059669"/>
+  <text x="1063.2" y="263.7" text-anchor="middle" class="val">7.6</text>
+  <rect x="20" y="440" width="530" height="325" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="466" class="panel-title">Coordinator Mode — Concurrency 8 (p50 ms)</text>
+  <text x="38" y="483" class="panel-sub">Non-blocking async rewrite keeps ES search threads free under concurrent load</text>
+  <line x1="74.0" y1="713.0" x2="532.0" y2="713.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="66.0" y="717.0" text-anchor="end" class="tick">0</text>
+  <line x1="74.0" y1="660.2" x2="532.0" y2="660.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="664.2" text-anchor="end" class="tick">10</text>
+  <line x1="74.0" y1="607.5" x2="532.0" y2="607.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="611.5" text-anchor="end" class="tick">20</text>
+  <line x1="74.0" y1="554.8" x2="532.0" y2="554.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="558.8" text-anchor="end" class="tick">30</text>
+  <line x1="74.0" y1="502.0" x2="532.0" y2="502.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="66.0" y="506.0" text-anchor="end" class="tick">40</text>
+  <text x="36.0" y="607.5" text-anchor="middle" transform="rotate(-90 36.0 607.5)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
+  <text x="119.8" y="731.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="119.8" y="745.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="82.2" y="670.0" width="21.0" height="43.0" rx="3" fill="#2563eb"/>
+  <text x="92.8" y="665.0" text-anchor="middle" class="val">8.1</text>
+  <rect x="109.3" y="673.9" width="21.0" height="39.1" rx="3" fill="#dc2626"/>
+  <text x="119.8" y="668.9" text-anchor="middle" class="val">7.4</text>
+  <rect x="136.3" y="637.4" width="21.0" height="75.6" rx="3" fill="#059669"/>
+  <text x="146.8" y="632.4" text-anchor="middle" class="val">14.3</text>
+  <text x="211.4" y="731.0" text-anchor="middle" class="cat">High-K KNN</text>
+  <text x="211.4" y="745.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="173.8" y="680.5" width="21.0" height="32.5" rx="3" fill="#2563eb"/>
+  <text x="184.4" y="675.5" text-anchor="middle" class="val">6.2</text>
+  <rect x="200.9" y="674.4" width="21.0" height="38.6" rx="3" fill="#dc2626"/>
+  <text x="211.4" y="669.4" text-anchor="middle" class="val">7.3</text>
+  <rect x="227.9" y="638.3" width="21.0" height="74.7" rx="3" fill="#059669"/>
+  <text x="238.4" y="633.3" text-anchor="middle" class="val">14.2</text>
+  <text x="303.0" y="731.0" text-anchor="middle" class="cat">Filtered 10%</text>
+  <text x="303.0" y="745.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
+  <rect x="265.4" y="670.7" width="21.0" height="42.3" rx="3" fill="#2563eb"/>
+  <text x="276.0" y="665.7" text-anchor="middle" class="val">8.0</text>
+  <rect x="292.5" y="668.8" width="21.0" height="44.2" rx="3" fill="#dc2626"/>
+  <text x="303.0" y="663.8" text-anchor="middle" class="val">8.4</text>
+  <rect x="319.5" y="627.7" width="21.0" height="85.3" rx="3" fill="#059669"/>
+  <text x="330.0" y="622.7" text-anchor="middle" class="val">16.2</text>
+  <text x="394.6" y="731.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="394.6" y="745.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="357.0" y="652.4" width="21.0" height="60.6" rx="3" fill="#2563eb"/>
+  <text x="367.6" y="647.4" text-anchor="middle" class="val">11.5</text>
+  <rect x="384.1" y="665.1" width="21.0" height="47.9" rx="3" fill="#dc2626"/>
+  <text x="394.6" y="660.1" text-anchor="middle" class="val">9.1</text>
+  <rect x="411.1" y="638.6" width="21.0" height="74.4" rx="3" fill="#059669"/>
+  <text x="421.6" y="633.6" text-anchor="middle" class="val">14.1</text>
+  <text x="486.2" y="731.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="486.2" y="745.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="448.6" y="646.8" width="21.0" height="66.2" rx="3" fill="#2563eb"/>
+  <text x="459.2" y="641.8" text-anchor="middle" class="val">12.6</text>
+  <rect x="475.7" y="652.9" width="21.0" height="60.1" rx="3" fill="#dc2626"/>
+  <text x="486.2" y="647.9" text-anchor="middle" class="val">11.4</text>
+  <rect x="502.7" y="631.4" width="21.0" height="81.6" rx="3" fill="#059669"/>
+  <text x="513.2" y="626.4" text-anchor="middle" class="val">15.5</text>
+  <rect x="570" y="440" width="530" height="325" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="588" y="466" class="panel-title">Shard Mode — Concurrency 8 (p50 ms)</text>
+  <text x="588" y="483" class="panel-sub">Blocking shard RPC uses ES search pool (4 threads/node at 2 CPU/node)</text>
+  <line x1="624.0" y1="713.0" x2="1082.0" y2="713.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="616.0" y="717.0" text-anchor="end" class="tick">0</text>
+  <line x1="624.0" y1="660.2" x2="1082.0" y2="660.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="664.2" text-anchor="end" class="tick">10</text>
+  <line x1="624.0" y1="607.5" x2="1082.0" y2="607.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="611.5" text-anchor="end" class="tick">20</text>
+  <line x1="624.0" y1="554.8" x2="1082.0" y2="554.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="558.8" text-anchor="end" class="tick">30</text>
+  <line x1="624.0" y1="502.0" x2="1082.0" y2="502.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="616.0" y="506.0" text-anchor="end" class="tick">40</text>
+  <text x="586.0" y="607.5" text-anchor="middle" transform="rotate(-90 586.0 607.5)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
+  <text x="669.8" y="731.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="669.8" y="745.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="632.2" y="674.2" width="21.0" height="38.8" rx="3" fill="#2563eb"/>
+  <text x="642.8" y="669.2" text-anchor="middle" class="val">7.4</text>
+  <rect x="659.3" y="668.4" width="21.0" height="44.6" rx="3" fill="#dc2626"/>
+  <text x="669.8" y="663.4" text-anchor="middle" class="val">8.4</text>
+  <rect x="686.3" y="607.7" width="21.0" height="105.3" rx="3" fill="#059669"/>
+  <text x="696.8" y="602.7" text-anchor="middle" class="val">20.0</text>
+  <text x="761.4" y="731.0" text-anchor="middle" class="cat">High-K KNN</text>
+  <text x="761.4" y="745.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="723.8" y="677.9" width="21.0" height="35.1" rx="3" fill="#2563eb"/>
+  <text x="734.4" y="672.9" text-anchor="middle" class="val">6.7</text>
+  <rect x="750.9" y="658.8" width="21.0" height="54.2" rx="3" fill="#dc2626"/>
+  <text x="761.4" y="653.8" text-anchor="middle" class="val">10.3</text>
+  <rect x="777.9" y="606.4" width="21.0" height="106.6" rx="3" fill="#059669"/>
+  <text x="788.4" y="601.4" text-anchor="middle" class="val">20.2</text>
+  <text x="853.0" y="731.0" text-anchor="middle" class="cat">Filtered 10%</text>
+  <text x="853.0" y="745.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
+  <rect x="815.4" y="673.9" width="21.0" height="39.1" rx="3" fill="#2563eb"/>
+  <text x="826.0" y="668.9" text-anchor="middle" class="val">7.4</text>
+  <rect x="842.5" y="666.1" width="21.0" height="46.9" rx="3" fill="#dc2626"/>
+  <text x="853.0" y="661.1" text-anchor="middle" class="val">8.9</text>
+  <rect x="869.5" y="592.5" width="21.0" height="120.5" rx="3" fill="#059669"/>
+  <text x="880.0" y="587.5" text-anchor="middle" class="val">22.8</text>
+  <text x="944.6" y="731.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="944.6" y="745.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="907.0" y="661.6" width="21.0" height="51.4" rx="3" fill="#2563eb"/>
+  <text x="917.6" y="656.6" text-anchor="middle" class="val">9.7</text>
+  <rect x="934.1" y="656.4" width="21.0" height="56.6" rx="3" fill="#dc2626"/>
+  <text x="944.6" y="651.4" text-anchor="middle" class="val">10.7</text>
+  <rect x="961.1" y="602.8" width="21.0" height="110.2" rx="3" fill="#059669"/>
+  <text x="971.6" y="597.8" text-anchor="middle" class="val">20.9</text>
+  <text x="1036.2" y="731.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="1036.2" y="745.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="998.6" y="664.7" width="21.0" height="48.3" rx="3" fill="#2563eb"/>
+  <text x="1009.2" y="659.7" text-anchor="middle" class="val">9.2</text>
+  <rect x="1025.7" y="647.4" width="21.0" height="65.6" rx="3" fill="#dc2626"/>
+  <text x="1036.2" y="642.4" text-anchor="middle" class="val">12.4</text>
+  <rect x="1052.7" y="603.9" width="21.0" height="109.1" rx="3" fill="#059669"/>
+  <text x="1063.2" y="598.9" text-anchor="middle" class="val">20.7</text>
+  <text x="560.0" y="796" text-anchor="middle" class="footnote">All external_knn runs use zero-cache Lucene BKD intersection, binary/$vec (Redis) &amp; IEEE-754 hex tensors (Vespa), and 100% disjoint ES vs. vector-tier CPU pinning.</text>
+</svg>

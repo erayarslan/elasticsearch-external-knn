@@ -48,12 +48,13 @@ public final class VespaQueryOptions implements DriverQueryOptions {
     public static final ParseField APPROXIMATE_FIELD = new ParseField("approximate");
     public static final ParseField SUMMARY_FIELD = new ParseField("summary");
     public static final ParseField ID_FROM_DOCUMENT_ID_FIELD = new ParseField("id_from_document_id");
+    public static final ParseField ID_FROM_MATCH_FEATURES_FIELD = new ParseField("id_from_match_features");
     public static final ParseField TARGET_HITS_MODE_FIELD = new ParseField("target_hits_mode");
     public static final ParseField SCORE_MODE_FIELD = new ParseField("score_mode");
     public static final ParseField VECTOR_ENCODING_FIELD = new ParseField("vector_encoding");
     public static final ParseField SOFT_TIMEOUT_FIELD = new ParseField("soft_timeout");
 
-    public static final VespaQueryOptions EMPTY = new VespaQueryOptions(null, null, null, null, null, null, null, null, null, null);
+    public static final VespaQueryOptions EMPTY = new VespaQueryOptions(null, null, null, null, null, null, null, null, null, null, null);
 
     @Nullable
     private final String rankingProfile;
@@ -67,6 +68,8 @@ public final class VespaQueryOptions implements DriverQueryOptions {
     private final String summary;
     @Nullable
     private final Boolean idFromDocumentId;
+    @Nullable
+    private final Boolean idFromMatchFeatures;
     @Nullable
     private final VespaTargetHitsMode targetHitsMode;
     @Nullable
@@ -88,6 +91,34 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         @Nullable VespaVectorEncoding vectorEncoding,
         @Nullable Boolean softTimeout
     ) {
+        this(
+            rankingProfile,
+            queryTensor,
+            exploreAdditionalHits,
+            approximate,
+            summary,
+            idFromDocumentId,
+            null,
+            targetHitsMode,
+            scoreMode,
+            vectorEncoding,
+            softTimeout
+        );
+    }
+
+    public VespaQueryOptions(
+        @Nullable String rankingProfile,
+        @Nullable String queryTensor,
+        @Nullable Integer exploreAdditionalHits,
+        @Nullable Boolean approximate,
+        @Nullable String summary,
+        @Nullable Boolean idFromDocumentId,
+        @Nullable Boolean idFromMatchFeatures,
+        @Nullable VespaTargetHitsMode targetHitsMode,
+        @Nullable ScoreNormalization scoreMode,
+        @Nullable VespaVectorEncoding vectorEncoding,
+        @Nullable Boolean softTimeout
+    ) {
         String normalizedProfile = normalizeOptionalIdentifier("vespa.ranking_profile", rankingProfile);
         String normalizedTensor = normalizeOptionalIdentifier("vespa.query_tensor", queryTensor);
         String normalizedSummary = normalizeOptionalIdentifier("vespa.summary", summary);
@@ -101,12 +132,18 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                     + "]"
             );
         }
+        if (Boolean.TRUE.equals(idFromDocumentId) && Boolean.TRUE.equals(idFromMatchFeatures)) {
+            throw new IllegalArgumentException(
+                "[external_knn.vespa] [id_from_document_id] and [id_from_match_features] are mutually exclusive"
+            );
+        }
         this.rankingProfile = normalizedProfile;
         this.queryTensor = normalizedTensor;
         this.exploreAdditionalHits = exploreAdditionalHits;
         this.approximate = approximate;
         this.summary = normalizedSummary;
         this.idFromDocumentId = idFromDocumentId;
+        this.idFromMatchFeatures = idFromMatchFeatures;
         this.targetHitsMode = targetHitsMode;
         this.scoreMode = scoreMode;
         this.vectorEncoding = vectorEncoding;
@@ -120,6 +157,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         Boolean approximate = in.readOptionalBoolean();
         String summary = in.readOptionalString();
         Boolean idFromDocumentId = in.readOptionalBoolean();
+        Boolean idFromMatchFeatures = in.readOptionalBoolean();
         VespaTargetHitsMode targetHitsMode = in.readOptionalWriteable(VespaTargetHitsMode::readFrom);
         ScoreNormalization scoreMode = in.readOptionalWriteable(ScoreNormalization::readFrom);
         VespaVectorEncoding vectorEncoding = in.readOptionalWriteable(VespaVectorEncoding::readFrom);
@@ -131,6 +169,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
             approximate,
             summary,
             idFromDocumentId,
+            idFromMatchFeatures,
             targetHitsMode,
             scoreMode,
             vectorEncoding,
@@ -145,6 +184,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         Boolean approximate = null;
         String summary = null;
         Boolean idFromDocumentId = null;
+        Boolean idFromMatchFeatures = null;
         VespaTargetHitsMode targetHitsMode = null;
         ScoreNormalization scoreMode = null;
         VespaVectorEncoding vectorEncoding = null;
@@ -168,6 +208,8 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                     summary = null;
                 } else if (ID_FROM_DOCUMENT_ID_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     idFromDocumentId = null;
+                } else if (ID_FROM_MATCH_FEATURES_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    idFromMatchFeatures = null;
                 } else if (TARGET_HITS_MODE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     targetHitsMode = null;
                 } else if (SCORE_MODE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -201,6 +243,8 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                     summary = requireString(parser, token, currentFieldName);
                 } else if (ID_FROM_DOCUMENT_ID_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     idFromDocumentId = requireBoolean(parser, token, currentFieldName);
+                } else if (ID_FROM_MATCH_FEATURES_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    idFromMatchFeatures = requireBoolean(parser, token, currentFieldName);
                 } else if (TARGET_HITS_MODE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     String raw = requireString(parser, token, currentFieldName);
                     try {
@@ -238,18 +282,23 @@ public final class VespaQueryOptions implements DriverQueryOptions {
             }
         }
 
-        return new VespaQueryOptions(
-            rankingProfile,
-            queryTensor,
-            exploreAdditionalHits,
-            approximate,
-            summary,
-            idFromDocumentId,
-            targetHitsMode,
-            scoreMode,
-            vectorEncoding,
-            softTimeout
-        );
+        try {
+            return new VespaQueryOptions(
+                rankingProfile,
+                queryTensor,
+                exploreAdditionalHits,
+                approximate,
+                summary,
+                idFromDocumentId,
+                idFromMatchFeatures,
+                targetHitsMode,
+                scoreMode,
+                vectorEncoding,
+                softTimeout
+            );
+        } catch (IllegalArgumentException ex) {
+            throw new ParsingException(parser.getTokenLocation(), ex.getMessage(), ex);
+        }
     }
 
     private static String requireString(XContentParser parser, XContentParser.Token token, String field) throws IOException {
@@ -476,6 +525,11 @@ public final class VespaQueryOptions implements DriverQueryOptions {
     }
 
     @Nullable
+    public Boolean idFromMatchFeatures() {
+        return idFromMatchFeatures;
+    }
+
+    @Nullable
     public VespaTargetHitsMode targetHitsMode() {
         return targetHitsMode;
     }
@@ -503,6 +557,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         out.writeOptionalBoolean(approximate);
         out.writeOptionalString(summary);
         out.writeOptionalBoolean(idFromDocumentId);
+        out.writeOptionalBoolean(idFromMatchFeatures);
         out.writeOptionalWriteable(targetHitsMode);
         out.writeOptionalWriteable(scoreMode);
         out.writeOptionalWriteable(vectorEncoding);
@@ -528,6 +583,9 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         }
         if (idFromDocumentId != null) {
             builder.field(ID_FROM_DOCUMENT_ID_FIELD.getPreferredName(), idFromDocumentId);
+        }
+        if (idFromMatchFeatures != null) {
+            builder.field(ID_FROM_MATCH_FEATURES_FIELD.getPreferredName(), idFromMatchFeatures);
         }
         if (targetHitsMode != null) {
             builder.field(TARGET_HITS_MODE_FIELD.getPreferredName(), targetHitsMode.getValue());
@@ -557,6 +615,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
             && Objects.equals(approximate, other.approximate)
             && Objects.equals(summary, other.summary)
             && Objects.equals(idFromDocumentId, other.idFromDocumentId)
+            && Objects.equals(idFromMatchFeatures, other.idFromMatchFeatures)
             && targetHitsMode == other.targetHitsMode
             && scoreMode == other.scoreMode
             && vectorEncoding == other.vectorEncoding
@@ -572,6 +631,7 @@ public final class VespaQueryOptions implements DriverQueryOptions {
             approximate,
             summary,
             idFromDocumentId,
+            idFromMatchFeatures,
             targetHitsMode,
             scoreMode,
             vectorEncoding,

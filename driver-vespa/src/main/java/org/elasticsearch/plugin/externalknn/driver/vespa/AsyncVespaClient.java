@@ -133,6 +133,7 @@ public final class AsyncVespaClient implements AutoCloseable {
         @Nullable String effectiveProfile,
         @Nullable String effectiveSummary,
         boolean idFromDocumentId,
+        boolean idFromMatchFeatures,
         VespaTargetHitsMode targetHitsMode,
         @Nullable Integer exploreAdditionalHits,
         @Nullable Boolean approximate,
@@ -449,8 +450,13 @@ public final class AsyncVespaClient implements AutoCloseable {
         try {
             String effectiveProfile = options.rankingProfile() != null ? options.rankingProfile() : cfg.rankingProfile();
             String effectiveTensor = options.queryTensor() != null ? options.queryTensor() : cfg.queryTensor();
-            String effectiveSummary = options.summary() != null ? options.summary() : cfg.summary();
             boolean idFromDocumentId = Boolean.TRUE.equals(options.idFromDocumentId());
+            boolean idFromMatchFeatures = Boolean.TRUE.equals(options.idFromMatchFeatures());
+            // When id_from_match_features is enabled and query-level summary is unset, omit
+            // presentation.summary (ignoring provider default summary) so Vespa skips Phase-2 docsum fill.
+            String effectiveSummary = options.summary() != null
+                ? options.summary()
+                : (idFromMatchFeatures ? null : cfg.summary());
             VespaTargetHitsMode targetHitsMode = options.targetHitsMode() != null ? options.targetHitsMode() : cfg.targetHitsMode();
             ScoreNormalization scoreMode = options.scoreMode() != null ? options.scoreMode() : cfg.scoreMode();
             VespaVectorEncoding encoding = options.vectorEncoding() != null ? options.vectorEncoding() : cfg.vectorEncoding();
@@ -468,6 +474,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 effectiveProfile,
                 effectiveSummary,
                 idFromDocumentId,
+                idFromMatchFeatures,
                 targetHitsMode,
                 options.exploreAdditionalHits(),
                 options.approximate(),
@@ -524,6 +531,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 spec.effectiveProfile(),
                 spec.effectiveSummary(),
                 spec.idFromDocumentId(),
+                spec.idFromMatchFeatures(),
                 spec.targetHitsMode(),
                 spec.exploreAdditionalHits(),
                 spec.approximate(),
@@ -539,6 +547,13 @@ public final class AsyncVespaClient implements AutoCloseable {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)));
+            // JDK HttpClient does not support h2c prior knowledge; requesting HTTP_2 over plaintext
+            // http:// sends "Upgrade: h2c" on every POST (which Vespa Jetty declines on requests with
+            // bodies, degrading throughput ~30-40%). Use keep-alive HTTP/1.1 for plaintext http://
+            // while keeping true ALPN HTTP/2 multiplexing for https:// endpoints.
+            if (cfg.httpVersion() == VespaHttpVersion.HTTP_2 && endpoint.isPlaintextHttp()) {
+                reqBuilder.version(HttpClient.Version.HTTP_1_1);
+            }
 
             if (cfg.apiKey() != null && cfg.apiKey().isEmpty() == false) {
                 String headerValue = cfg.authScheme().isEmpty() ? cfg.apiKey() : cfg.authScheme() + " " + cfg.apiKey();
@@ -637,6 +652,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                         spec.idField(),
                         spec.k(),
                         spec.idFromDocumentId(),
+                        spec.idFromMatchFeatures(),
                         spec.scoreMode(),
                         spec.allowPartialCoverage()
                     );

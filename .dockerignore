@@ -4,4 +4,4 @@
 build/*
 !build/distributions/
 build/distributions/*
-!build/distributions/redis-knn-*.zip
+!build/distributions/external-knn-*.zip

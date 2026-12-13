@@ -7,6 +7,12 @@ services:
     cpuset: "${REDIS2_CPUSET}"
   redis-3:
     cpuset: "${REDIS3_CPUSET}"
+  vespa-1:
+    cpuset: "${VESPA1_CPUSET}"
+  vespa-2:
+    cpuset: "${VESPA2_CPUSET}"
+  vespa-3:
+    cpuset: "${VESPA3_CPUSET}"
   es-node-1:
     cpuset: "${ES1_CPUSET}"
   es-node-2:

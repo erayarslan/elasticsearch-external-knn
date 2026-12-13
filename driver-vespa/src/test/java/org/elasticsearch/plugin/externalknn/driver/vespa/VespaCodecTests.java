@@ -298,6 +298,7 @@ public class VespaCodecTests extends ESTestCase {
             true,
             "id_only",
             true,
+            null,
             VespaTargetHitsMode.TOTAL_TARGET_HITS,
             ScoreNormalization.SIGMOID,
             VespaVectorEncoding.HEX,
@@ -309,5 +310,144 @@ public class VespaCodecTests extends ESTestCase {
             assertThat(decoded, equalTo(original));
             assertThat(decoded.hashCode(), equalTo(original.hashCode()));
         }
+
+        VespaQueryOptions matchFeaturesOpts = new VespaQueryOptions(
+            "es_cosine",
+            "q_emb",
+            90,
+            null,
+            null,
+            null,
+            true,
+            VespaTargetHitsMode.TARGET_HITS,
+            ScoreNormalization.CLAMP_ZERO,
+            VespaVectorEncoding.HEX,
+            false
+        );
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            matchFeaturesOpts.writeTo(out);
+            VespaQueryOptions decoded = VespaQueryOptions.readFrom(out.bytes().streamInput());
+            assertThat(decoded, equalTo(matchFeaturesOpts));
+            assertThat(decoded.idFromMatchFeatures(), equalTo(Boolean.TRUE));
+        }
+
+        // id_from_document_id=true and id_from_match_features=true are mutually exclusive
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new VespaQueryOptions(null, null, null, null, null, true, true, null, null, null, null)
+        );
+    }
+
+    public void testMatchFeaturesYqlEncodingAndResponseParsing() throws Exception {
+        String yql = VespaCodec.buildYql(
+            "*",
+            "embedding",
+            "ext_id",
+            100,
+            "q_embedding",
+            "category contains 'cat_0'",
+            false,
+            true,
+            VespaTargetHitsMode.TARGET_HITS,
+            0,
+            null
+        );
+        assertThat(
+            yql,
+            equalTo(
+                "select matchfeatures from sources * where {targetHits:100, hnsw.exploreAdditionalHits:0}"
+                    + "nearestNeighbor(embedding,q_embedding) and (category contains 'cat_0')"
+            )
+        );
+
+        String respJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true, "results": 3, "resultsFull": 3 },
+                "children": [
+                  {
+                    "id": "index:shard_0/0/abc",
+                    "relevance": 0.9125,
+                    "fields": { "matchfeatures": { "attribute(ext_id)": 0.0 } }
+                  },
+                  {
+                    "id": "index:shard_1/0/def",
+                    "relevance": 0.875,
+                    "fields": { "matchfeatures": { "attribute(ext_id)": 4294967296.0 } }
+                  },
+                  {
+                    "id": "index:shard_2/0/ghi",
+                    "relevance": 0.80,
+                    "fields": { "matchfeatures": { "ext_id": 77 } }
+                  },
+                  {
+                    "id": "group:root:0",
+                    "relevance": 1.0
+                  }
+                ]
+              }
+            }
+            """;
+        KnnHitList hits = VespaCodec.parseSearchResponse(
+            respJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            false,
+            true,
+            ScoreNormalization.CLAMP_ZERO,
+            false
+        );
+        assertThat(hits.size(), equalTo(3));
+        assertThat(hits.ids()[0], equalTo(0L));
+        assertThat(hits.ids()[1], equalTo(4294967296L));
+        assertThat(hits.ids()[2], equalTo(77L));
+        assertThat((double) hits.scores()[0], closeTo(0.9125d, 1e-5));
+
+        // Fractional or >2^53 matchfeature ID must fail loudly rather than silently losing precision
+        String fractionalJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "index:x/0/a", "relevance": 0.9, "fields": { "matchfeatures": { "attribute(ext_id)": 12.5 } } }
+                ]
+              }
+            }
+            """;
+        expectThrows(
+            VespaProtocolException.class,
+            () -> VespaCodec.parseSearchResponse(
+                fractionalJson.getBytes(StandardCharsets.UTF_8),
+                "ext_id",
+                10,
+                false,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                false
+            )
+        );
+
+        String overflowJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "index:x/0/a", "relevance": 0.9, "fields": { "matchfeatures": { "attribute(ext_id)": 9007199254740994.0 } } }
+                ]
+              }
+            }
+            """;
+        expectThrows(
+            VespaProtocolException.class,
+            () -> VespaCodec.parseSearchResponse(
+                overflowJson.getBytes(StandardCharsets.UTF_8),
+                "ext_id",
+                10,
+                false,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                false
+            )
+        );
     }
 }

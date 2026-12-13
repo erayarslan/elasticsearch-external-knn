@@ -16,16 +16,23 @@
 
 package org.elasticsearch.plugin.externalknn.benchmark;
 
+import org.elasticsearch.plugin.externalknn.driver.vespa.VespaVectorEncoding;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
@@ -36,20 +43,146 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--measure-iters=0" }));
         expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--recall-sample=0" }));
         expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--m=1" }));
+        expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--engines=unknown" }));
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--vespa-feed-concurrency=0" })
+        );
 
         ExternalVsEsKnnLocalBenchmark.Config valid = ExternalVsEsKnnLocalBenchmark.Config.parse(
-            new String[] { "--docs=5", "--ef-search=5", "--measure-iters=10", "--recall-sample=2" }
+            new String[] {
+                "--engines=es,redis,vespa",
+                "--docs=5",
+                "--ef-search=5",
+                "--measure-iters=10",
+                "--recall-sample=2",
+                "--vespa-urls=http://127.0.0.1:18081,http://127.0.0.1:18082,http://127.0.0.1:18083",
+                "--vespa-config-url=http://127.0.0.1:19071/",
+                "--vespa-vector-encoding=array"
+            }
         );
         assertThat(valid.docs(), equalTo(5));
         assertThat(valid.efSearch(), equalTo(5));
+        assertTrue(valid.enableEs());
+        assertTrue(valid.enableRedis());
+        assertTrue(valid.enableVespa());
+        assertThat(valid.vespaUrls().size(), equalTo(3));
+        assertThat(valid.vespaConfigUrl(), equalTo("http://127.0.0.1:19071"));
+        assertThat(valid.vespaNodeHosts(), equalTo(List.of("vespa-1", "vespa-2", "vespa-3")));
+        assertThat(valid.vespaVectorEncoding(), equalTo(VespaVectorEncoding.ARRAY));
     }
 
-    public void testWriteJsonReportProducesValidEscapedJson() throws Exception {
+    public void testVespaExploreAdditionalHitsParity() {
+        assertThat(ExternalVsEsKnnLocalBenchmark.vespaExploreAdditionalHits(10, 100), equalTo(90));
+        assertThat(ExternalVsEsKnnLocalBenchmark.vespaExploreAdditionalHits(100, 100), equalTo(0));
+        assertThat(ExternalVsEsKnnLocalBenchmark.vespaExploreAdditionalHits(100, 200), equalTo(100));
+        assertThat(ExternalVsEsKnnLocalBenchmark.vespaExploreAdditionalHits(100, 50), equalTo(0));
+    }
+
+    public void testBuildVespaApplicationPackageZipMatchesHnswParameters() throws Exception {
+        byte[] zipBytes = ExternalVsEsKnnLocalBenchmark.buildVespaApplicationPackageZip(
+            768,
+            24,
+            256,
+            List.of("vespa-1", "vespa-2", "vespa-3")
+        );
+        Map<String, String> entries = new HashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                entries.put(entry.getName(), new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+
+        assertTrue(entries.containsKey("hosts.xml"));
+        assertTrue(entries.containsKey("services.xml"));
+        assertTrue(entries.containsKey("schemas/bench_doc.sd"));
+        assertTrue(entries.containsKey("search/query-profiles/default.xml"));
+
+        assertThat(entries.get("hosts.xml"), containsString("vespa-3"));
+        assertThat(entries.get("services.xml"), containsString("distribution-key=\"2\""));
+        assertThat(entries.get("services.xml"), containsString("<redundancy>1</redundancy>"));
+        assertThat(entries.get("services.xml"), containsString("<persearch>1</persearch>"));
+        assertThat(entries.get("schemas/bench_doc.sd"), containsString("tensor<float>(x[768])"));
+        assertThat(entries.get("schemas/bench_doc.sd"), containsString("max-links-per-node: 24"));
+        assertThat(entries.get("schemas/bench_doc.sd"), containsString("neighbors-to-explore-at-insert: 256"));
+        assertThat(entries.get("schemas/bench_doc.sd"), containsString("(1.0 + cos(distance(field, embedding))) / 2.0"));
+        assertThat(entries.get("schemas/bench_doc.sd"), containsString("attribute(ext_id)"));
+        assertThat(entries.get("search/query-profiles/default.xml"), containsString("<field name=\"maxHits\">10000</field>"));
+
+        // Shard-aligned dual-mode package: 3 single-node content clusters shard_0..2 with bench_doc_0..2
+        byte[] shardZip = ExternalVsEsKnnLocalBenchmark.buildVespaApplicationPackageZip(
+            384,
+            16,
+            200,
+            List.of("vespa-1", "vespa-2", "vespa-3"),
+            true
+        );
+        Map<String, String> shardEntries = new HashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(shardZip), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                shardEntries.put(entry.getName(), new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        assertTrue(shardEntries.containsKey("schemas/bench_doc_0.sd"));
+        assertTrue(shardEntries.containsKey("schemas/bench_doc_1.sd"));
+        assertTrue(shardEntries.containsKey("schemas/bench_doc_2.sd"));
+        assertThat(shardEntries.get("services.xml"), containsString("<content id=\"shard_0\""));
+        assertThat(shardEntries.get("services.xml"), containsString("<content id=\"shard_2\""));
+        assertThat(shardEntries.get("schemas/bench_doc_2.sd"), containsString("schema bench_doc_2"));
+    }
+
+    public void testModesConfigParsing() {
+        expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--modes=invalid" }));
+        ExternalVsEsKnnLocalBenchmark.Config both = ExternalVsEsKnnLocalBenchmark.Config.parse(
+            new String[] { "--engines=es,redis,vespa", "--modes=coordinator,shard", "--docs=100", "--shards=3", "--vespa-urls=http://v1:8080,http://v2:8080,http://v3:8080" }
+        );
+        assertTrue(both.enableCoordinator());
+        assertTrue(both.enableShard());
+        assertTrue(both.vespaShardAligned());
+        assertThat(
+            both.enabledEngineNames(),
+            equalTo(List.of("es_coord", "redis_coord", "vespa_coord", "es_shard", "redis_shard", "vespa_shard"))
+        );
+    }
+
+    public void testParseVespaNodeProtonMemoryBytes() throws Exception {
+        String sample = """
+            {
+              "nodes": [
+                {
+                  "hostname": "vespa-1",
+                  "services": [
+                    {
+                      "name": "vespa.searchnode",
+                      "metrics": [
+                        {
+                          "values": {
+                            "content.proton.documentdb.memory_usage.used_bytes.last": 104857600,
+                            "content.proton.documentdb.memory_usage.allocated_bytes.last": 134217728
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """;
+        long[] mem = ExternalVsEsKnnLocalBenchmark.parseVespaNodeProtonMemoryBytes(sample);
+        assertThat(mem[0], equalTo(104857600L));
+        assertThat(mem[1], equalTo(134217728L));
+    }
+
+    public void testWriteJsonReportProducesValidEscapedJsonForAllThreeEngines() throws Exception {
         Path outFile = createTempDir().resolve("report.json");
         ExternalVsEsKnnLocalBenchmark.Config cfg = ExternalVsEsKnnLocalBenchmark.Config.parse(
             new String[] {
+                "--engines=es,redis,vespa",
                 "--docs=100",
                 "--dims=16",
+                "--vespa-urls=http://127.0.0.1:18081,http://127.0.0.1:18082,http://127.0.0.1:18083",
                 "--cpu-pin-info=es=[0\\1] \"quoted\"\nline2",
                 "--output-json=" + outFile.toAbsolutePath()
             }
@@ -63,11 +196,25 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             256L,
             0.88,
             4096L,
-            8192L
+            8192L,
+            15.2,
+            2.11,
+            6144L,
+            12288L
         );
-        ExternalVsEsKnnLocalBenchmark.RecallReport recall = new ExternalVsEsKnnLocalBenchmark.RecallReport(1.0, 1.0, 1e-7, 100);
+        ExternalVsEsKnnLocalBenchmark.RecallReport recall = new ExternalVsEsKnnLocalBenchmark.RecallReport(
+            1.0,
+            1.0,
+            1e-7,
+            100,
+            0.99,
+            2e-7,
+            98
+        );
         List<ExternalVsEsKnnLocalBenchmark.LatencyStats> results = List.of(
-            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "redis_knn", 8, 200, 0.25, 800.0, 10.0, 9.5, 15.0, 20.0, 25.0)
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "es_knn", 8, 200, 0.40, 500.0, 16.0, 15.0, 22.0, 28.0, 35.0),
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "redis_knn", 8, 200, 0.25, 800.0, 10.0, 9.5, 15.0, 20.0, 25.0),
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "vespa_knn", 8, 200, 0.28, 714.3, 11.2, 10.8, 16.0, 21.0, 27.0)
         );
 
         ExternalVsEsKnnLocalBenchmark.writeJsonReportForTest(cfg, idx, recall, results);
@@ -79,11 +226,16 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             @SuppressWarnings("unchecked")
             Map<String, Object> configMap = (Map<String, Object>) root.get("config");
             assertThat(configMap.get("docs"), equalTo(100));
+            assertThat(configMap.get("vespa_nodes"), equalTo(3));
+            assertThat(configMap.get("vespa_vector_encoding"), equalTo("hex"));
             assertThat(configMap.get("cpu_pin_info"), equalTo("es=[0\\1] \"quoted\"\nline2"));
             @SuppressWarnings("unchecked")
+            Map<String, Object> recallMap = (Map<String, Object>) root.get("recall");
+            assertThat(recallMap.get("vespa_overlapping_pairs"), equalTo(98));
+            @SuppressWarnings("unchecked")
             List<Map<String, Object>> resList = (List<Map<String, Object>>) root.get("results");
-            assertThat(resList.size(), equalTo(1));
-            assertThat(resList.get(0).get("engine"), equalTo("redis_knn"));
+            assertThat(resList.size(), equalTo(3));
+            assertThat(resList.get(2).get("engine"), equalTo("vespa_knn"));
         }
     }
 }
