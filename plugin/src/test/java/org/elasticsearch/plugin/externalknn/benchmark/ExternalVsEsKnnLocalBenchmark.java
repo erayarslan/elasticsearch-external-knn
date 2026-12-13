@@ -44,6 +44,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -61,9 +62,13 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -76,20 +81,24 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
- * Local apples-to-apples performance benchmark comparing up to three engines over identical
+ * Local apples-to-apples performance benchmark comparing up to five engines over identical
  * clustered unit-normalized float32 datasets, HNSW parameters, sharding symmetry, and scoring:
  * <ol>
  *   <li><b>Elasticsearch Native KNN ({@code es_knn})</b>: {@code dense_vector} ({@code element_type=float},
@@ -105,6 +114,14 @@ import java.util.zip.ZipOutputStream;
  *       {@code neighbors-to-explore-at-insert=ef_construction}, per-content-node
  *       {@code targetHits=k + hnsw.exploreAdditionalHits=max(0, ef_search-k)}, exact ES cosine
  *       {@code rank-profile es_cosine}, {@code id_from_match_features=true} Phase-1 zero-fill).</li>
+ *   <li><b>Elasticsearch + {@code external_knn} Qdrant Driver ({@code qdrant_knn})</b>:
+ *       Same vector-less ES index paired with standalone Qdrant HNSW shards ({@code distance=Cosine},
+ *       {@code on_disk=false}, {@code default_segment_number=1}, identical {@code m}, {@code ef_construct},
+ *       {@code hnsw_ef=ef_search}, {@code id_from_point_id=true}, Murmur3 shard-aligned).</li>
+ *   <li><b>Elasticsearch + {@code external_knn} Milvus Driver ({@code milvus_knn})</b>:
+ *       Same vector-less ES index paired with standalone Milvus 2.5 HNSW shards ({@code metricType=COSINE},
+ *       {@code shardsNum=1}, identical {@code M}, {@code efConstruction}, {@code ef=ef_search},
+ *       {@code consistencyLevel=Eventually}, {@code id_from_primary_key=true}, Murmur3 shard-aligned).</li>
  * </ol>
  */
 public final class ExternalVsEsKnnLocalBenchmark {
@@ -118,9 +135,16 @@ public final class ExternalVsEsKnnLocalBenchmark {
     private static final String VESPA_RANK_PROFILE = "es_cosine";
     private static final String VESPA_QUERY_TENSOR = "q_embedding";
     private static final String VESPA_SUMMARY = "id_only";
+    private static final String QDRANT_COLLECTION = "bench_qdrant";
+    private static final int QDRANT_UPSERT_BATCH = 250;
+    private static final String MILVUS_COLLECTION = "bench_milvus";
+    private static final int MILVUS_INSERT_BATCH = 250;
     private static final int NUM_CATEGORIES = 10;
-    private static final int BULK_BATCH_SIZE = 500;
+    private static final int BULK_BATCH_SIZE = 250;
     private static final int REDIS_PIPELINE_BATCH = 500;
+    private static final double FILTER_PRICE_MIN = 100.0;
+    private static final double FILTER_PRICE_MAX = 300.0;
+    private static final double LIVE_WRITE_MIN_DURATION_SEC = 5.0;
 
     private static final String[] VOCAB = new String[] {
         "running",
@@ -180,6 +204,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         boolean enableEs,
         boolean enableRedis,
         boolean enableVespa,
+        boolean enableQdrant,
+        boolean enableMilvus,
+        String esLabel,
         boolean enableCoordinator,
         boolean enableShard,
         int docs,
@@ -195,6 +222,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int[] concurrencies,
         int recallSample,
         long seed,
+        boolean forceMerge,
+        int liveWriteRate,
+        Path tlsCaCert,
+        String vespaTlsCert,
+        String vespaTlsKey,
         List<RedisEndpoint> redisNodes,
         int channelsPerNode,
         List<String> vespaUrls,
@@ -203,6 +235,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         List<String> vespaMetricsUrls,
         VespaVectorEncoding vespaVectorEncoding,
         int vespaFeedConcurrency,
+        List<String> qdrantUrls,
+        List<String> milvusUrls,
+        List<String> milvusMetricsUrls,
         int esProcessors,
         List<String> externalEsUrls,
         boolean skipIndex,
@@ -211,8 +246,16 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String cpuPinInfo,
         Path outputJson
     ) {
+        boolean anyExternal() {
+            return enableRedis || enableVespa || enableQdrant || enableMilvus;
+        }
+
         boolean vespaShardAligned() {
             return enableShard && vespaNodeHosts.size() == shards;
+        }
+
+        boolean vespaTlsEnabled() {
+            return vespaTlsCert != null && vespaTlsCert.isBlank() == false && vespaTlsKey != null && vespaTlsKey.isBlank() == false;
         }
 
         List<String> enabledModeNames() {
@@ -227,10 +270,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
         }
 
         List<String> enabledEngineNames() {
-            List<String> names = new ArrayList<>(6);
+            List<String> names = new ArrayList<>(10);
             if (enableCoordinator && enableShard == false) {
                 if (enableEs) {
-                    names.add("es_knn");
+                    names.add(esLabel + "_knn");
                 }
                 if (enableRedis) {
                     names.add("redis_knn");
@@ -238,11 +281,17 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 if (enableVespa) {
                     names.add("vespa_knn");
                 }
+                if (enableQdrant) {
+                    names.add("qdrant_knn");
+                }
+                if (enableMilvus) {
+                    names.add("milvus_knn");
+                }
                 return List.copyOf(names);
             }
             if (enableCoordinator) {
                 if (enableEs) {
-                    names.add("es_coord");
+                    names.add(esLabel + "_coord");
                 }
                 if (enableRedis) {
                     names.add("redis_coord");
@@ -250,10 +299,16 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 if (enableVespa) {
                     names.add("vespa_coord");
                 }
+                if (enableQdrant) {
+                    names.add("qdrant_coord");
+                }
+                if (enableMilvus) {
+                    names.add("milvus_coord");
+                }
             }
             if (enableShard) {
                 if (enableEs) {
-                    names.add("es_shard");
+                    names.add(esLabel + "_shard");
                 }
                 if (enableRedis) {
                     names.add("redis_shard");
@@ -261,36 +316,51 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 if (enableVespa) {
                     names.add("vespa_shard");
                 }
+                if (enableQdrant) {
+                    names.add("qdrant_shard");
+                }
+                if (enableMilvus) {
+                    names.add("milvus_shard");
+                }
             }
             return List.copyOf(names);
         }
 
         String label(String baseEngine, boolean shardMode) {
+            String resolvedBase = "es".equals(baseEngine) ? esLabel : baseEngine;
             if (enableCoordinator && enableShard == false && shardMode == false) {
-                return baseEngine + "_knn";
+                return resolvedBase + "_knn";
             }
-            return baseEngine + (shardMode ? "_shard" : "_coord");
+            return resolvedBase + (shardMode ? "_shard" : "_coord");
         }
 
         static Config parse(String[] args) {
             Boolean explicitEs = null;
             Boolean explicitRedis = null;
             Boolean explicitVespa = null;
+            Boolean explicitQdrant = null;
+            Boolean explicitMilvus = null;
+            String esLabel = "es";
             Boolean explicitCoord = null;
             Boolean explicitShard = null;
-            int docs = 50_000;
-            int dims = 384;
-            int clusters = 64;
+            int docs = 250_000;
+            int dims = 768;
+            int clusters = 256;
             int shards = 3;
             int hnswM = 16;
-            int efConstruction = 200;
+            int efConstruction = 100;
             int efSearch = 100;
             int queryCount = 200;
             int warmupIters = 50;
-            int measureIters = 400;
-            int[] concurrencies = new int[] { 1, 8 };
+            int measureIters = 500;
+            int[] concurrencies = new int[] { 1, 16, 32 };
             int recallSample = 50;
             long seed = 42L;
+            boolean forceMerge = false;
+            int liveWriteRate = 60;
+            Path tlsCaCert = null;
+            String vespaTlsCert = null;
+            String vespaTlsKey = null;
             String redisHost = "127.0.0.1";
             int redisPort = 16379;
             List<RedisEndpoint> explicitRedisNodes = null;
@@ -300,7 +370,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
             List<String> vespaNodeHosts = new ArrayList<>();
             List<String> vespaMetricsUrls = new ArrayList<>();
             VespaVectorEncoding vespaVectorEncoding = VespaVectorEncoding.HEX;
-            int vespaFeedConcurrency = 32;
+            int vespaFeedConcurrency = 64;
+            List<String> explicitQdrantUrls = new ArrayList<>();
+            List<String> explicitMilvusUrls = new ArrayList<>();
+            List<String> milvusMetricsUrls = new ArrayList<>();
             int esProcessors = 2;
             List<String> externalEsUrls = new ArrayList<>();
             boolean skipIndex = false;
@@ -320,6 +393,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 } else if (arg.equals("--skip-index")) {
                     skipIndex = true;
                     continue;
+                } else if (arg.equals("--force-merge")) {
+                    forceMerge = true;
+                    continue;
+                } else if (arg.equals("--no-force-merge")) {
+                    forceMerge = false;
+                    continue;
                 } else if (i + 1 < args.length) {
                     key = arg;
                     val = args[++i];
@@ -332,6 +411,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
                         explicitEs = false;
                         explicitRedis = false;
                         explicitVespa = false;
+                        explicitQdrant = false;
+                        explicitMilvus = false;
                         for (String part : val.split(",")) {
                             String tok = part.trim().toLowerCase(Locale.ROOT);
                             if (tok.isEmpty()) {
@@ -339,18 +420,35 @@ public final class ExternalVsEsKnnLocalBenchmark {
                             }
                             switch (tok) {
                                 case "es", "es_knn" -> explicitEs = true;
+                                case "es_matched" -> {
+                                    explicitEs = true;
+                                    esLabel = "es_matched";
+                                }
                                 case "redis", "redis_knn" -> explicitRedis = true;
                                 case "vespa", "vespa_knn" -> explicitVespa = true;
+                                case "qdrant", "qdrant_knn" -> explicitQdrant = true;
+                                case "milvus", "milvus_knn" -> explicitMilvus = true;
                                 case "all" -> {
                                     explicitEs = true;
                                     explicitRedis = true;
                                     explicitVespa = true;
+                                    explicitQdrant = true;
+                                    explicitMilvus = true;
                                 }
                                 default -> throw new IllegalArgumentException(
-                                    "Unknown engine [" + part + "] in --engines (supported: es, redis, vespa, all)"
+                                    "Unknown engine ["
+                                        + part
+                                        + "] in --engines (supported: es, es_matched, redis, vespa, qdrant, milvus, all)"
                                 );
                             }
                         }
+                    }
+                    case "--es-label" -> {
+                        String trimmed = val.trim().toLowerCase(Locale.ROOT);
+                        if (trimmed.isEmpty() || trimmed.matches("[a-z0-9_]+") == false) {
+                            throw new IllegalArgumentException("--es-label must match [a-z0-9_]+, got [" + val + "]");
+                        }
+                        esLabel = trimmed;
                     }
                     case "--modes" -> {
                         explicitCoord = false;
@@ -392,6 +490,20 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     }
                     case "--recall-sample" -> recallSample = Integer.parseInt(val);
                     case "--seed" -> seed = Long.parseLong(val);
+                    case "--force-merge" -> forceMerge = Boolean.parseBoolean(val);
+                    case "--live-write-rate" -> liveWriteRate = Integer.parseInt(val);
+                    case "--tls-ca-cert" -> {
+                        String trimmed = val.trim();
+                        tlsCaCert = trimmed.isEmpty() ? null : PathUtils.get(trimmed);
+                    }
+                    case "--vespa-tls-cert" -> {
+                        String trimmed = val.trim();
+                        vespaTlsCert = trimmed.isEmpty() ? null : trimmed;
+                    }
+                    case "--vespa-tls-key" -> {
+                        String trimmed = val.trim();
+                        vespaTlsKey = trimmed.isEmpty() ? null : trimmed;
+                    }
                     case "--redis-host" -> redisHost = val;
                     case "--redis-port" -> redisPort = Integer.parseInt(val);
                     case "--redis-nodes" -> {
@@ -416,6 +528,21 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     }
                     case "--vespa-vector-encoding" -> vespaVectorEncoding = VespaVectorEncoding.fromString(val);
                     case "--vespa-feed-concurrency" -> vespaFeedConcurrency = Integer.parseInt(val);
+                    case "--qdrant-url", "--qdrant-urls" -> {
+                        for (String u : splitCsv(val)) {
+                            explicitQdrantUrls.add(stripTrailingSlash(u));
+                        }
+                    }
+                    case "--milvus-url", "--milvus-urls" -> {
+                        for (String u : splitCsv(val)) {
+                            explicitMilvusUrls.add(stripTrailingSlash(u));
+                        }
+                    }
+                    case "--milvus-metrics-urls" -> {
+                        for (String u : splitCsv(val)) {
+                            milvusMetricsUrls.add(stripTrailingSlash(u));
+                        }
+                    }
                     case "--es-processors" -> esProcessors = Integer.parseInt(val);
                     case "--es-url", "--es-urls" -> {
                         for (String u : splitCsv(val)) {
@@ -433,8 +560,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
             boolean enableEs = explicitEs != null ? explicitEs : true;
             boolean enableRedis = explicitRedis != null ? explicitRedis : true;
             boolean enableVespa = explicitVespa != null ? explicitVespa : (explicitVespaUrls.isEmpty() == false);
-            if (enableEs == false && enableRedis == false && enableVespa == false) {
-                throw new IllegalArgumentException("--engines must select at least one engine (es, redis, vespa)");
+            boolean enableQdrant = explicitQdrant != null ? explicitQdrant : (explicitQdrantUrls.isEmpty() == false);
+            boolean enableMilvus = explicitMilvus != null ? explicitMilvus : (explicitMilvusUrls.isEmpty() == false);
+            if (enableEs == false && enableRedis == false && enableVespa == false && enableQdrant == false && enableMilvus == false) {
+                throw new IllegalArgumentException("--engines must select at least one engine (es, es_matched, redis, vespa, qdrant, milvus)");
             }
             boolean enableCoordinator = explicitCoord != null ? explicitCoord : true;
             boolean enableShard = explicitShard != null ? explicitShard : false;
@@ -448,6 +577,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
             List<String> resolvedVespaUrls = explicitVespaUrls.isEmpty() == false
                 ? List.copyOf(explicitVespaUrls)
                 : List.of("http://127.0.0.1:18081");
+            List<String> resolvedQdrantUrls = explicitQdrantUrls.isEmpty() == false
+                ? List.copyOf(explicitQdrantUrls)
+                : List.of("http://127.0.0.1:16331");
+            List<String> resolvedMilvusUrls = explicitMilvusUrls.isEmpty() == false
+                ? List.copyOf(explicitMilvusUrls)
+                : List.of("http://127.0.0.1:19531");
             List<String> resolvedVespaNodeHosts;
             if (vespaNodeHosts.isEmpty() == false) {
                 resolvedVespaNodeHosts = List.copyOf(vespaNodeHosts);
@@ -495,6 +630,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
             if (recallSample < 1) {
                 throw new IllegalArgumentException("--recall-sample must be >= 1, got [" + recallSample + "]");
             }
+            if (liveWriteRate < 0 || liveWriteRate > 10_000) {
+                throw new IllegalArgumentException("--live-write-rate must be in [0, 10000], got [" + liveWriteRate + "]");
+            }
             if (concurrencies.length == 0) {
                 throw new IllegalArgumentException("--concurrency must contain at least one positive integer");
             }
@@ -516,6 +654,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 enableEs,
                 enableRedis,
                 enableVespa,
+                enableQdrant,
+                enableMilvus,
+                esLabel,
                 enableCoordinator,
                 enableShard,
                 docs,
@@ -531,6 +672,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 concurrencies,
                 Math.min(recallSample, queryCount),
                 seed,
+                forceMerge,
+                liveWriteRate,
+                tlsCaCert,
+                vespaTlsCert,
+                vespaTlsKey,
                 resolvedRedisNodes,
                 channelsPerNode,
                 resolvedVespaUrls,
@@ -539,6 +685,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 List.copyOf(vespaMetricsUrls),
                 vespaVectorEncoding,
                 vespaFeedConcurrency,
+                resolvedQdrantUrls,
+                resolvedMilvusUrls,
+                List.copyOf(milvusMetricsUrls),
                 esProcessors,
                 List.copyOf(externalEsUrls),
                 skipIndex,
@@ -569,6 +718,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         float[][] docVectors,
         String[] titles,
         String[] categories,
+        boolean[] inStock,
         double[] prices,
         float[][] queryVectors,
         String[] queryLexical,
@@ -599,6 +749,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         double vespaRecallAt10,
         double vespaMaxScoreDelta,
         int vespaOverlappingPairs,
+        double qdrantRecallAt10,
+        double qdrantMaxScoreDelta,
+        int qdrantOverlappingPairs,
+        double milvusRecallAt10,
+        double milvusMaxScoreDelta,
+        int milvusOverlappingPairs,
         Map<String, EngineRecall> byEngine
     ) {
         RecallReport(
@@ -618,6 +774,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 vespaRecallAt10,
                 vespaMaxScoreDelta,
                 vespaOverlappingPairs,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                0,
                 Map.of()
             );
         }
@@ -636,8 +798,52 @@ public final class ExternalVsEsKnnLocalBenchmark {
         double vespaDeploySec,
         double vespaIndexSec,
         long vespaUsedMemoryBytes,
-        long vespaAllocatedMemoryBytes
-    ) {}
+        long vespaAllocatedMemoryBytes,
+        double qdrantIndexSec,
+        long qdrantUsedMemoryBytes,
+        long qdrantRssMemoryBytes,
+        double milvusIndexSec,
+        long milvusUsedMemoryBytes,
+        long milvusRssMemoryBytes
+    ) {
+        IndexStats(
+            double esKnnIndexSec,
+            double esKnnForceMergeSec,
+            long esKnnStoreBytes,
+            double esExtIndexSec,
+            double esExtForceMergeSec,
+            long esExtStoreBytes,
+            double redisIndexSec,
+            long redisUsedMemoryBytes,
+            long redisRssMemoryBytes,
+            double vespaDeploySec,
+            double vespaIndexSec,
+            long vespaUsedMemoryBytes,
+            long vespaAllocatedMemoryBytes
+        ) {
+            this(
+                esKnnIndexSec,
+                esKnnForceMergeSec,
+                esKnnStoreBytes,
+                esExtIndexSec,
+                esExtForceMergeSec,
+                esExtStoreBytes,
+                redisIndexSec,
+                redisUsedMemoryBytes,
+                redisRssMemoryBytes,
+                vespaDeploySec,
+                vespaIndexSec,
+                vespaUsedMemoryBytes,
+                vespaAllocatedMemoryBytes,
+                0.0,
+                0L,
+                0L,
+                0.0,
+                0L,
+                0L
+            );
+        }
+    }
 
     @SuppressForbidden(reason = "CLI benchmark tool writes formatted progress and tables to stdout")
     public static void main(String[] args) throws Exception {
@@ -674,14 +880,30 @@ public final class ExternalVsEsKnnLocalBenchmark {
             }
 
             String primaryEsUrl = esUrls.get(0);
-            http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
+            SSLContext sslContext = cfg.tlsCaCert() != null ? buildSslContextFromPem(cfg.tlsCaCert()) : null;
+            HttpClient.Builder httpBuilder = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(10));
+            if (sslContext != null) {
+                httpBuilder.sslContext(sslContext);
+            }
+            http = httpBuilder.build();
             boolean vespaUsesHttps = cfg.vespaUrls().stream().anyMatch(u -> u.toLowerCase(Locale.ROOT).startsWith("https://"));
-            vespaHttp = HttpClient.newBuilder()
+            HttpClient.Builder vespaHttpBuilder = HttpClient.newBuilder()
                 .version(vespaUsesHttps ? HttpClient.Version.HTTP_2 : HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+                .connectTimeout(Duration.ofSeconds(10));
+            if (sslContext != null) {
+                vespaHttpBuilder.sslContext(sslContext);
+            }
+            vespaHttp = vespaHttpBuilder.build();
 
             waitForEsGreen(http, esUrls);
+            if (cfg.enableQdrant()) {
+                verifyQdrantReady(http, cfg.qdrantUrls());
+            }
+            if (cfg.enableMilvus()) {
+                verifyMilvusReady(http, cfg.milvusUrls(), cfg.milvusMetricsUrls());
+            }
 
             // 3. Generate deterministic clustered unit-normalized dataset & query pool
             System.out.printf(
@@ -698,14 +920,20 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
             // 4. Create indices & load identical data into enabled engines
             IndexStats indexStats;
+            int[] docEsShard = null;
             if (cfg.skipIndex()) {
                 long esKnnBytes = cfg.enableEs() ? fetchStoreSizeBytes(http, primaryEsUrl, ES_KNN_INDEX) : 0L;
-                long esExtBytes = (cfg.enableRedis() || cfg.enableVespa()) ? fetchStoreSizeBytes(http, primaryEsUrl, EXT_KNN_INDEX) : 0L;
+                long esExtBytes = cfg.anyExternal() ? fetchStoreSizeBytes(http, primaryEsUrl, EXT_KNN_INDEX) : 0L;
                 long[] redisMem = cfg.enableRedis() ? fetchRedisMemoryBytes(cfg.redisNodes()) : new long[] { 0L, 0L };
                 if (cfg.enableVespa()) {
                     waitForVespaContainersReady(http, cfg.vespaUrls(), cfg.vespaShardAligned());
                 }
                 long[] vespaMem = cfg.enableVespa() ? fetchVespaMemoryBytes(http, cfg.vespaMetricsUrls()) : new long[] { 0L, 0L };
+                long[] qdrantMem = cfg.enableQdrant() ? fetchQdrantMemoryBytes(http, cfg.qdrantUrls()) : new long[] { 0L, 0L };
+                long[] milvusMem = cfg.enableMilvus() ? fetchMilvusMemoryBytes(http, cfg.milvusMetricsUrls()) : new long[] { 0L, 0L };
+                if (cfg.anyExternal()) {
+                    docEsShard = computeDocEsShards(http, primaryEsUrl, EXT_KNN_INDEX, cfg.docs(), cfg.shards());
+                }
                 indexStats = new IndexStats(
                     0,
                     0,
@@ -719,11 +947,19 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     0,
                     0,
                     vespaMem[0],
-                    vespaMem[1]
+                    vespaMem[1],
+                    0,
+                    qdrantMem[0],
+                    qdrantMem[1],
+                    0,
+                    milvusMem[0],
+                    milvusMem[1]
                 );
                 System.out.println("Skipping indexing (--skip-index). Reusing existing indices.");
             } else {
-                indexStats = buildAndPopulateIndices(http, vespaHttp, esUrls, cfg, data);
+                PopulateOutcome pop = buildAndPopulateIndices(http, vespaHttp, esUrls, cfg, data);
+                indexStats = pop.stats();
+                docEsShard = pop.docEsShard();
             }
             printIndexSummary(cfg, indexStats);
 
@@ -732,22 +968,50 @@ public final class ExternalVsEsKnnLocalBenchmark {
             printRecallSummary(cfg, recall, cfg.recallSample());
             enforceCorrectnessGate(cfg, recall);
 
-            // 6. Pre-build identical HTTP JSON payloads for all 5 benchmark scenarios across enabled engines & modes
+            // 6. Pre-build identical HTTP JSON payloads for all production scenarios across enabled engines & modes
             int lowK = Math.min(10, cfg.docs());
             int highK = Math.min(100, cfg.docs());
             int highEf = Math.max(cfg.efSearch(), highK);
             String vespaCoordIndex = cfg.vespaShardAligned() ? "*" : VESPA_SCHEMA;
             String vespaShardIndex = cfg.vespaShardAligned() ? VESPA_SCHEMA + "_{shard_id}" : VESPA_SCHEMA;
 
-            List<String> scenarios = new ArrayList<>(5);
             String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=%d, ef=%d)", lowK, cfg.efSearch());
             String s2 = String.format(Locale.ROOT, "2. High-K KNN (k=%d, ef=%d)", highK, highEf);
-            String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=%d, ef=%d)", lowK, cfg.efSearch());
+            String s3 = String.format(Locale.ROOT, "3. Filtered 1%% (cat+stock+price, k=%d)", lowK);
             String s4 = String.format(Locale.ROOT, "4. Hybrid (BM25+KNN, k=%d)", highK);
             String s5 = String.format(Locale.ROOT, "5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=%d)", highK);
-            scenarios.addAll(List.of(s1, s2, s3, s4, s5));
+            String s6 = cfg.liveWriteRate() > 0
+                ? String.format(Locale.ROOT, "6. Live Traffic (Hybrid Full + %d writes/s)", cfg.liveWriteRate())
+                : null;
 
-            record EngineRunSpec(String label, String searchPath, Map<String, String[]> payloads) {}
+            List<String> readScenarios = List.of(s1, s2, s3, s4, s5);
+
+            String redisFilter1Pct = String.format(
+                Locale.ROOT,
+                "@category:{cat_0} @in_stock:{true} @price:[%.0f %.0f]",
+                FILTER_PRICE_MIN,
+                FILTER_PRICE_MAX
+            );
+            String vespaFilter1Pct = String.format(
+                Locale.ROOT,
+                "category contains \"cat_0\" and in_stock = true and price >= %.1f and price <= %.1f",
+                FILTER_PRICE_MIN,
+                FILTER_PRICE_MAX
+            );
+            String qdrantFilter1Pct = String.format(
+                Locale.ROOT,
+                "{\"must\":[{\"key\":\"category\",\"match\":{\"value\":\"cat_0\"}},"
+                    + "{\"key\":\"in_stock\",\"match\":{\"value\":true}},"
+                    + "{\"key\":\"price\",\"range\":{\"gte\":%.1f,\"lte\":%.1f}}]}",
+                FILTER_PRICE_MIN,
+                FILTER_PRICE_MAX
+            );
+            String milvusFilter1Pct = String.format(
+                Locale.ROOT,
+                "category == \"cat_0\" and in_stock == true and price >= %.1f and price <= %.1f",
+                FILTER_PRICE_MIN,
+                FILTER_PRICE_MAX
+            );
 
             List<EngineRunSpec> engineSpecs = new ArrayList<>(6);
             String esSearchPath = "/" + ES_KNN_INDEX + "/_search";
@@ -756,34 +1020,40 @@ public final class ExternalVsEsKnnLocalBenchmark {
             if (cfg.enableCoordinator()) {
                 if (cfg.enableEs()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
-                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
-                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true));
                     p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, false));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("es", false), esSearchPath, p));
                 }
                 if (cfg.enableRedis()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null, false));
-                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null, false));
-                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches", false));
+                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, null, null, false));
+                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, false, null, null, false));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), true, redisFilter1Pct, "batches", false));
                     p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, false));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("redis", false), extSearchPath, p));
                 }
                 if (cfg.enableVespa()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
-                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), false, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, false, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
                     p.put(
                         s3,
                         buildVespaKnnPayloads(
                             data,
                             lowK,
                             cfg.efSearch(),
-                            "cat_0",
-                            "category contains \"cat_0\"",
+                            true,
+                            vespaFilter1Pct,
                             cfg.vespaVectorEncoding(),
                             vespaCoordIndex,
                             false
@@ -791,40 +1061,73 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     );
                     p.put(s4, buildVespaHybridPayloads(data, highK, highEf, false, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
                     p.put(s5, buildVespaHybridPayloads(data, highK, highEf, true, cfg.vespaVectorEncoding(), vespaCoordIndex, false));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("vespa", false), extSearchPath, p));
+                }
+                if (cfg.enableQdrant()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, null, false));
+                    p.put(s2, buildQdrantKnnPayloads(data, highK, highEf, false, null, false));
+                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), true, qdrantFilter1Pct, false));
+                    p.put(s4, buildQdrantHybridPayloads(data, highK, highEf, false, false));
+                    p.put(s5, buildQdrantHybridPayloads(data, highK, highEf, true, false));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
+                    engineSpecs.add(new EngineRunSpec(cfg.label("qdrant", false), extSearchPath, p));
+                }
+                if (cfg.enableMilvus()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, null, false));
+                    p.put(s2, buildMilvusKnnPayloads(data, highK, highEf, false, null, false));
+                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), true, milvusFilter1Pct, false));
+                    p.put(s4, buildMilvusHybridPayloads(data, highK, highEf, false, false));
+                    p.put(s5, buildMilvusHybridPayloads(data, highK, highEf, true, false));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
+                    engineSpecs.add(new EngineRunSpec(cfg.label("milvus", false), extSearchPath, p));
                 }
             }
             if (cfg.enableShard()) {
                 if (cfg.enableEs()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
-                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
-                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true));
                     p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, true));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("es", true), esSearchPath, p));
                 }
                 if (cfg.enableRedis()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null, true));
-                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null, true));
-                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches", true));
+                    p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, null, null, true));
+                    p.put(s2, buildRedisKnnPayloads(data, highK, highEf, false, null, null, true));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), true, redisFilter1Pct, "batches", true));
                     p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, true));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("redis", true), extSearchPath, p));
                 }
                 if (cfg.enableVespa()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
-                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    p.put(s1, buildVespaKnnPayloads(data, lowK, cfg.efSearch(), false, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    p.put(s2, buildVespaKnnPayloads(data, highK, highEf, false, null, cfg.vespaVectorEncoding(), vespaShardIndex, true));
                     p.put(
                         s3,
                         buildVespaKnnPayloads(
                             data,
                             lowK,
                             cfg.efSearch(),
-                            "cat_0",
-                            "category contains \"cat_0\"",
+                            true,
+                            vespaFilter1Pct,
                             cfg.vespaVectorEncoding(),
                             vespaShardIndex,
                             true
@@ -832,12 +1135,42 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     );
                     p.put(s4, buildVespaHybridPayloads(data, highK, highEf, false, cfg.vespaVectorEncoding(), vespaShardIndex, true));
                     p.put(s5, buildVespaHybridPayloads(data, highK, highEf, true, cfg.vespaVectorEncoding(), vespaShardIndex, true));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
                     engineSpecs.add(new EngineRunSpec(cfg.label("vespa", true), extSearchPath, p));
+                }
+                if (cfg.enableQdrant()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, null, true));
+                    p.put(s2, buildQdrantKnnPayloads(data, highK, highEf, false, null, true));
+                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), true, qdrantFilter1Pct, true));
+                    p.put(s4, buildQdrantHybridPayloads(data, highK, highEf, false, true));
+                    p.put(s5, buildQdrantHybridPayloads(data, highK, highEf, true, true));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
+                    engineSpecs.add(new EngineRunSpec(cfg.label("qdrant", true), extSearchPath, p));
+                }
+                if (cfg.enableMilvus()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s1, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, null, true));
+                    p.put(s2, buildMilvusKnnPayloads(data, highK, highEf, false, null, true));
+                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), true, milvusFilter1Pct, true));
+                    p.put(s4, buildMilvusHybridPayloads(data, highK, highEf, false, true));
+                    p.put(s5, buildMilvusHybridPayloads(data, highK, highEf, true, true));
+                    if (s6 != null) {
+                        p.put(s6, p.get(s5));
+                    }
+                    engineSpecs.add(new EngineRunSpec(cfg.label("milvus", true), extSearchPath, p));
                 }
             }
 
-            // 7. Global JVM/JIT + HNSW page-cache warmup across all ES nodes before timing Scenario 1
-            int globalWarmup = cfg.warmupIters() > 0 ? Math.max(200 * esUrls.size(), cfg.warmupIters() * 4) : 0;
+            // 7. Verify 1% multi-predicate range filter returns valid matching hits across all enabled engines
+            verifyFilteredSanity(http, esUrls, engineSpecs, s3, data);
+
+            // 8. Global JVM/JIT + HNSW page-cache warmup across all ES nodes before timing Scenario 1
+            int globalWarmup = cfg.warmupIters() > 0 ? Math.max(150 * esUrls.size(), cfg.warmupIters() * 3) : 0;
             System.out.printf(
                 Locale.ROOT,
                 "%nRunning global JIT & cache warmup (%d requests/engine-mode across pure + hybrid queries)...%n",
@@ -848,13 +1181,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(s5), 4, globalWarmup / 2, spec.label());
             }
 
-            // 8. Run per-scenario warmup & timed measurements across all scenarios and concurrency levels
+            // 9. Run per-scenario warmup & timed measurements across read-only Scenarios 1..5
             List<LatencyStats> results = new ArrayList<>();
-            for (String scenario : scenarios) {
+            for (String scenario : readScenarios) {
                 for (EngineRunSpec spec : engineSpecs) {
-                    runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(scenario), 2, cfg.warmupIters(), spec.label());
+                    runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(scenario), 4, cfg.warmupIters(), spec.label());
                 }
                 for (int conc : cfg.concurrencies()) {
+                    int iters = conc == 1 ? Math.min(cfg.measureIters(), 200) : cfg.measureIters();
                     for (EngineRunSpec spec : engineSpecs) {
                         results.add(
                             measureWorkload(
@@ -865,10 +1199,52 @@ public final class ExternalVsEsKnnLocalBenchmark {
                                 spec.searchPath(),
                                 spec.payloads().get(scenario),
                                 conc,
-                                cfg.measureIters()
+                                iters,
+                                0.0
                             )
                         );
                     }
+                }
+            }
+
+            // 10. Run Scenario 6: Live Traffic (Hybrid Full + concurrent background upserts into ES + external backend)
+            if (s6 != null) {
+                System.out.printf(
+                    Locale.ROOT,
+                    "%nStarting Scenario 6 background live writer (%d docs/sec concurrent upserts, ES refresh_interval=1s)...%n",
+                    cfg.liveWriteRate()
+                );
+                try (LiveWriteDriver writer = LiveWriteDriver.start(http, vespaHttp, esUrls, cfg, data, docEsShard)) {
+                    // Let background writes run for 2s so ES refresh & WAL/AOF pipelines are active before warmup
+                    Thread.sleep(2000L);
+                    for (EngineRunSpec spec : engineSpecs) {
+                        runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(s6), 4, cfg.warmupIters(), spec.label());
+                    }
+                    for (int conc : cfg.concurrencies()) {
+                        int iters = conc == 1 ? Math.min(cfg.measureIters(), 150) : cfg.measureIters();
+                        double minDurSec = conc >= 8 ? LIVE_WRITE_MIN_DURATION_SEC : 0.0;
+                        for (EngineRunSpec spec : engineSpecs) {
+                            results.add(
+                                measureWorkload(
+                                    s6,
+                                    spec.label(),
+                                    http,
+                                    esUrls,
+                                    spec.searchPath(),
+                                    spec.payloads().get(s6),
+                                    conc,
+                                    iters,
+                                    minDurSec
+                                )
+                            );
+                        }
+                    }
+                    writer.checkHealthy();
+                    System.out.printf(
+                        Locale.ROOT,
+                        "Scenario 6 live writer completed %,d concurrent doc upserts cleanly (0 errors).%n",
+                        writer.totalDocsWritten()
+                    );
                 }
             }
 
@@ -952,6 +1328,39 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .put("external_knn.providers.vespa.target_hits_mode", "target_hits");
         }
 
+        if (cfg.enableQdrant()) {
+            if (cfg.enableRedis() == false && cfg.enableVespa() == false) {
+                builder.put("external_knn.default_provider", "qdrant");
+            }
+            builder.put("external_knn.providers.qdrant.type", "qdrant")
+                .putList("external_knn.providers.qdrant.endpoints", cfg.qdrantUrls())
+                .put("external_knn.providers.qdrant.http_version", "http2")
+                .put("external_knn.providers.qdrant.timeout", "5s")
+                .put("external_knn.providers.qdrant.connect_timeout", "5s")
+                .put("external_knn.providers.qdrant.max_concurrent_requests", 256)
+                .put("external_knn.providers.qdrant.scatter_gather", cfg.qdrantUrls().size() > 1)
+                .put("external_knn.providers.qdrant.allow_partial_results", false)
+                .put("external_knn.providers.qdrant.hnsw_ef", cfg.efSearch())
+                .put("external_knn.providers.qdrant.id_from_point_id", true);
+        }
+
+        if (cfg.enableMilvus()) {
+            if (cfg.enableRedis() == false && cfg.enableVespa() == false && cfg.enableQdrant() == false) {
+                builder.put("external_knn.default_provider", "milvus");
+            }
+            builder.put("external_knn.providers.milvus.type", "milvus")
+                .putList("external_knn.providers.milvus.endpoints", cfg.milvusUrls())
+                .put("external_knn.providers.milvus.http_version", "http2")
+                .put("external_knn.providers.milvus.timeout", "5s")
+                .put("external_knn.providers.milvus.connect_timeout", "5s")
+                .put("external_knn.providers.milvus.max_concurrent_requests", 256)
+                .put("external_knn.providers.milvus.scatter_gather", cfg.milvusUrls().size() > 1)
+                .put("external_knn.providers.milvus.allow_partial_results", false)
+                .put("external_knn.providers.milvus.ef", cfg.efSearch())
+                .put("external_knn.providers.milvus.consistency_level", "Eventually")
+                .put("external_knn.providers.milvus.id_from_primary_key", true);
+        }
+
         Node node = new BenchmarkNode(builder.build(), configDir, List.of(Netty4Plugin.class, ExternalKnnPlugin.class));
         node.start();
         return node;
@@ -973,6 +1382,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         float[][] docVectors = new float[cfg.docs()][dims];
         String[] titles = new String[cfg.docs()];
         String[] categories = new String[cfg.docs()];
+        boolean[] inStock = new boolean[cfg.docs()];
         double[] prices = new double[cfg.docs()];
 
         // Dimension-scaled Gaussian noise so intra-cluster cosine similarity stays realistic (~0.75-0.90)
@@ -987,7 +1397,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
             normalizeInPlace(vec);
 
             categories[i] = "cat_" + (i % NUM_CATEGORIES);
-            prices[i] = Math.round((15.0 + rnd.nextDouble() * 485.0) * 100.0) / 100.0;
+            // Independent of category (i % 10): exact 50% true / 50% false within every category
+            inStock[i] = ((i / NUM_CATEGORIES) % 2) == 0;
+            // Uniform [10.0, 1000.0] rounded to 2 decimals so [100.0, 300.0] is ~20.2% (combined ~1.01% filter selectivity)
+            prices[i] = Math.round((10.0 + rnd.nextDouble() * 990.0) * 100.0) / 100.0;
             String w1 = VOCAB[rnd.nextInt(VOCAB.length)];
             String w2 = VOCAB[rnd.nextInt(VOCAB.length)];
             String w3 = VOCAB[rnd.nextInt(VOCAB.length)];
@@ -1009,7 +1422,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             queryRescore[q] = RESCORE_TERMS[q % RESCORE_TERMS.length];
         }
 
-        return new Dataset(docVectors, titles, categories, prices, queryVectors, queryLexical, queryRescore);
+        return new Dataset(docVectors, titles, categories, inStock, prices, queryVectors, queryLexical, queryRescore);
     }
 
     private static void normalizeInPlace(float[] v) {
@@ -1023,8 +1436,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
         }
     }
 
+    private record PopulateOutcome(IndexStats stats, int[] docEsShard) {}
+
     @SuppressForbidden(reason = "CLI benchmark tool prints indexing progress to stdout")
-    private static IndexStats buildAndPopulateIndices(
+    private static PopulateOutcome buildAndPopulateIndices(
         HttpClient http,
         HttpClient vespaHttp,
         List<String> esUrls,
@@ -1055,6 +1470,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                       "ext_id": { "type": "long" },
                       "title": { "type": "text" },
                       "category": { "type": "keyword" },
+                      "in_stock": { "type": "boolean" },
                       "price": { "type": "double" },
                       "embedding": {
                         "type": "dense_vector",
@@ -1076,26 +1492,31 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
             System.out.printf(
                 Locale.ROOT,
-                "Indexing %,d docs into [%s] (%d ES shards, native HNSW)...%n",
+                "Indexing %,d docs into [%s] (%d ES shards, native HNSW, forceMerge=%s)...%n",
                 cfg.docs(),
                 ES_KNN_INDEX,
-                cfg.shards()
+                cfg.shards(),
+                cfg.forceMerge()
             );
             long t0 = System.nanoTime();
-            bulkIndexEs(http, esBaseUrl, ES_KNN_INDEX, data, true);
+            bulkIndexEs(http, esUrls, ES_KNN_INDEX, data, true);
             httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_refresh", "", false);
             esKnnIndexSec = nanosToSec(System.nanoTime() - t0);
 
-            long tFm0 = System.nanoTime();
-            httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
-            esKnnForceMergeSec = nanosToSec(System.nanoTime() - tFm0);
+            if (cfg.forceMerge()) {
+                long tFm0 = System.nanoTime();
+                httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+                esKnnForceMergeSec = nanosToSec(System.nanoTime() - tFm0);
+            }
+            // Restore production 1s refresh interval for live writes (Scenario 6)
+            httpRequest(http, "PUT", esBaseUrl + "/" + ES_KNN_INDEX + "/_settings", "{\"index.refresh_interval\":\"1s\"}", false);
             esKnnStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, ES_KNN_INDEX);
         }
 
         double esExtIndexSec = 0.0;
         double esExtForceMergeSec = 0.0;
         long esExtStoreBytes = 0L;
-        if (cfg.enableRedis() || cfg.enableVespa()) {
+        if (cfg.anyExternal()) {
             httpRequest(http, "DELETE", esBaseUrl + "/" + EXT_KNN_INDEX, null, true);
             String esExtMapping = String.format(Locale.ROOT, """
                 {
@@ -1110,6 +1531,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                       "ext_id": { "type": "long" },
                       "title": { "type": "text" },
                       "category": { "type": "keyword" },
+                      "in_stock": { "type": "boolean" },
                       "price": { "type": "double" }
                     }
                   }
@@ -1119,23 +1541,28 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
             System.out.printf(
                 Locale.ROOT,
-                "Indexing %,d docs into [%s] (%d ES shards, vector-less shared by external_knn)...%n",
+                "Indexing %,d docs into [%s] (%d ES shards, vector-less shared by external_knn, forceMerge=%s)...%n",
                 cfg.docs(),
                 EXT_KNN_INDEX,
-                cfg.shards()
+                cfg.shards(),
+                cfg.forceMerge()
             );
             long t1 = System.nanoTime();
-            bulkIndexEs(http, esBaseUrl, EXT_KNN_INDEX, data, false);
+            bulkIndexEs(http, esUrls, EXT_KNN_INDEX, data, false);
             httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_INDEX + "/_refresh", "", false);
             esExtIndexSec = nanosToSec(System.nanoTime() - t1);
 
-            long tFm1 = System.nanoTime();
-            httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
-            esExtForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
+            if (cfg.forceMerge()) {
+                long tFm1 = System.nanoTime();
+                httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+                esExtForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
+            }
+            // Restore production 1s refresh interval for live writes (Scenario 6)
+            httpRequest(http, "PUT", esBaseUrl + "/" + EXT_KNN_INDEX + "/_settings", "{\"index.refresh_interval\":\"1s\"}", false);
             esExtStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, EXT_KNN_INDEX);
         }
 
-        int[] docEsShard = (cfg.enableRedis() || cfg.enableVespa())
+        int[] docEsShard = cfg.anyExternal()
             ? computeDocEsShards(http, esBaseUrl, EXT_KNN_INDEX, cfg.docs(), cfg.shards())
             : null;
 
@@ -1198,20 +1625,69 @@ public final class ExternalVsEsKnnLocalBenchmark {
             vespaMem = fetchVespaMemoryBytes(http, cfg.vespaMetricsUrls());
         }
 
-        return new IndexStats(
-            esKnnIndexSec,
-            esKnnForceMergeSec,
-            esKnnStoreBytes,
-            esExtIndexSec,
-            esExtForceMergeSec,
-            esExtStoreBytes,
-            redisIndexSec,
-            redisMem[0],
-            redisMem[1],
-            vespaDeploySec,
-            vespaIndexSec,
-            vespaMem[0],
-            vespaMem[1]
+        double qdrantIndexSec = 0.0;
+        long[] qdrantMem = new long[] { 0L, 0L };
+        if (cfg.enableQdrant()) {
+            System.out.printf(
+                Locale.ROOT,
+                "Indexing %,d vectors into %d Qdrant shard(s) [%s] (FLOAT32 Cosine HNSW M=%d ef_construct=%d hnsw_ef=%d, Murmur3 aligned=%s)...%n",
+                cfg.docs(),
+                cfg.qdrantUrls().size(),
+                QDRANT_COLLECTION,
+                cfg.hnswM(),
+                cfg.efConstruction(),
+                cfg.efSearch(),
+                cfg.qdrantUrls().size() == cfg.shards()
+            );
+            long tQ = System.nanoTime();
+            populateQdrant(http, cfg, data, docEsShard);
+            qdrantIndexSec = nanosToSec(System.nanoTime() - tQ);
+            qdrantMem = fetchQdrantMemoryBytes(http, cfg.qdrantUrls());
+        }
+
+        double milvusIndexSec = 0.0;
+        long[] milvusMem = new long[] { 0L, 0L };
+        if (cfg.enableMilvus()) {
+            System.out.printf(
+                Locale.ROOT,
+                "Indexing %,d vectors into %d Milvus shard(s) [%s] (FLOAT32 COSINE HNSW M=%d efConstruction=%d ef=%d, Murmur3 aligned=%s)...%n",
+                cfg.docs(),
+                cfg.milvusUrls().size(),
+                MILVUS_COLLECTION,
+                cfg.hnswM(),
+                cfg.efConstruction(),
+                cfg.efSearch(),
+                cfg.milvusUrls().size() == cfg.shards()
+            );
+            long tM = System.nanoTime();
+            populateMilvus(http, cfg, data, docEsShard);
+            milvusIndexSec = nanosToSec(System.nanoTime() - tM);
+            milvusMem = fetchMilvusMemoryBytes(http, cfg.milvusMetricsUrls());
+        }
+
+        return new PopulateOutcome(
+            new IndexStats(
+                esKnnIndexSec,
+                esKnnForceMergeSec,
+                esKnnStoreBytes,
+                esExtIndexSec,
+                esExtForceMergeSec,
+                esExtStoreBytes,
+                redisIndexSec,
+                redisMem[0],
+                redisMem[1],
+                vespaDeploySec,
+                vespaIndexSec,
+                vespaMem[0],
+                vespaMem[1],
+                qdrantIndexSec,
+                qdrantMem[0],
+                qdrantMem[1],
+                milvusIndexSec,
+                milvusMem[0],
+                milvusMem[1]
+            ),
+            docEsShard
         );
     }
 
@@ -1285,7 +1761,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
     }
 
     static byte[] buildVespaApplicationPackageZip(int dims, int hnswM, int efConstruction, List<String> nodeHosts) throws IOException {
-        return buildVespaApplicationPackageZip(dims, hnswM, efConstruction, nodeHosts, false);
+        return buildVespaApplicationPackageZip(dims, hnswM, efConstruction, nodeHosts, false, null, null);
     }
 
     static byte[] buildVespaApplicationPackageZip(
@@ -1294,6 +1770,18 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int efConstruction,
         List<String> nodeHosts,
         boolean shardAligned
+    ) throws IOException {
+        return buildVespaApplicationPackageZip(dims, hnswM, efConstruction, nodeHosts, shardAligned, null, null);
+    }
+
+    static byte[] buildVespaApplicationPackageZip(
+        int dims,
+        int hnswM,
+        int efConstruction,
+        List<String> nodeHosts,
+        boolean shardAligned,
+        String tlsCertPath,
+        String tlsKeyPath
     ) throws IOException {
         if (nodeHosts == null || nodeHosts.isEmpty()) {
             throw new IllegalArgumentException("nodeHosts must not be empty");
@@ -1401,6 +1889,27 @@ public final class ExternalVsEsKnnLocalBenchmark {
             );
         }
 
+        String httpBlockXml = "";
+        if (tlsCertPath != null && tlsCertPath.isBlank() == false && tlsKeyPath != null && tlsKeyPath.isBlank() == false) {
+            httpBlockXml = String.format(
+                Locale.ROOT,
+                """
+                    <http>
+                      <server id="default" port="8080" />
+                      <server id="tls" port="8443">
+                        <ssl>
+                          <private-key-file>%s</private-key-file>
+                          <certificate-file>%s</certificate-file>
+                          <client-authentication>disabled</client-authentication>
+                        </ssl>
+                      </server>
+                    </http>
+                """,
+                tlsKeyPath,
+                tlsCertPath
+            );
+        }
+
         String servicesXml = String.format(
             Locale.ROOT,
             """
@@ -1419,14 +1928,15 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 <adminserver hostalias="node1" />
               </admin>
               <container id="default" version="1.0">
-                <document-api />
+            %s    <document-api />
                 <search />
                 <nodes>
-                  <jvm options="-Xms512m -Xmx512m" />
+                  <jvm options="-Xms768m -Xmx768m" />
             %s    </nodes>
               </container>
             %s</services>
             """,
+            httpBlockXml,
             containerNodesXml,
             contentBlocksXml
         );
@@ -1464,6 +1974,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
                         indexing: summary | attribute
                     }
                     field category type string {
+                        indexing: attribute
+                        attribute: fast-search
+                    }
+                    field in_stock type bool {
+                        indexing: attribute
+                        attribute: fast-search
+                    }
+                    field price type float {
                         indexing: attribute
                         attribute: fast-search
                     }
@@ -1523,7 +2041,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
             cfg.hnswM(),
             cfg.efConstruction(),
             cfg.vespaNodeHosts(),
-            shardAligned
+            shardAligned,
+            cfg.vespaTlsCert(),
+            cfg.vespaTlsKey()
         );
         HttpRequest req = HttpRequest.newBuilder(
             URI.create(cfg.vespaConfigUrl() + "/application/v2/tenant/default/prepareandactivate")
@@ -1661,8 +2181,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int totalDocs = data.docVectors().length;
         int concurrency = cfg.vespaFeedConcurrency();
         Semaphore permits = new Semaphore(concurrency);
+        CountDownLatch remaining = new CountDownLatch(totalDocs);
         AtomicReference<Throwable> firstError = new AtomicReference<>();
-        List<CompletableFuture<Void>> pending = new ArrayList<>(concurrency * 2);
 
         for (int i = 0; i < totalDocs; i++) {
             Throwable err = firstError.get();
@@ -1682,24 +2202,24 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 schemaName = VESPA_SCHEMA;
             }
             String docUrl = baseUrl + "/document/v1/" + VESPA_NAMESPACE + "/" + schemaName + "/docid/" + docId;
-            String payload = buildVespaFeedDocJson(docId, data.categories()[docId], data.docVectors()[docId]);
+            String payload = buildVespaFeedDocJson(
+                docId,
+                data.categories()[docId],
+                data.inStock()[docId],
+                data.prices()[docId],
+                data.docVectors()[docId]
+            );
 
-            CompletableFuture<Void> fut = sendVespaFeedWithRetry(vespaHttp, docUrl, payload, 0)
+            sendVespaFeedWithRetry(vespaHttp, docUrl, payload, 0)
                 .whenComplete((ok, ex) -> {
                     if (ex != null) {
                         firstError.compareAndSet(null, ex);
                     }
                     permits.release();
+                    remaining.countDown();
                 });
-            pending.add(fut);
-            if (pending.size() >= concurrency * 4) {
-                CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0])).join();
-                pending.clear();
-            }
         }
-        if (pending.isEmpty() == false) {
-            CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0])).join();
-        }
+        remaining.await();
         Throwable err = firstError.get();
         if (err != null) {
             throw new IllegalStateException("Vespa feeding failed", err);
@@ -1755,13 +2275,17 @@ public final class ExternalVsEsKnnLocalBenchmark {
             .thenCompose(ignored -> sendVespaFeedWithRetry(vespaHttp, url, payload, attempt + 1));
     }
 
-    private static String buildVespaFeedDocJson(int docId, String category, float[] vec) {
-        StringBuilder sb = new StringBuilder(128 + vec.length * 8);
+    private static String buildVespaFeedDocJson(int docId, String category, boolean inStock, double price, float[] vec) {
+        StringBuilder sb = new StringBuilder(160 + vec.length * 8);
         sb.append("{\"fields\":{\"ext_id\":")
             .append(docId)
             .append(",\"category\":\"")
             .append(category)
-            .append("\",\"embedding\":{\"values\":\"")
+            .append("\",\"in_stock\":")
+            .append(inStock)
+            .append(",\"price\":")
+            .append(price)
+            .append(",\"embedding\":{\"values\":\"")
             .append(VespaVectorEncoding.encodeHex(vec))
             .append("\"}}}");
         return sb.toString();
@@ -1881,36 +2405,603 @@ public final class ExternalVsEsKnnLocalBenchmark {
             || (baseName + ".average").equals(key);
     }
 
-    private static void bulkIndexEs(HttpClient http, String esBaseUrl, String indexName, Dataset data, boolean includeVectors)
-        throws Exception {
-        int n = data.docVectors().length;
-        StringBuilder sb = new StringBuilder(BULK_BATCH_SIZE * (includeVectors ? 4096 : 256));
-        for (int i = 0; i < n; i++) {
-            sb.append("{\"index\":{\"_index\":\"").append(indexName).append("\",\"_id\":\"").append(i).append("\"}}\n");
-            sb.append("{\"ext_id\":")
-                .append(i)
-                .append(",\"title\":\"")
-                .append(data.titles()[i])
-                .append("\",\"category\":\"")
-                .append(data.categories()[i])
-                .append("\",\"price\":")
-                .append(data.prices()[i]);
-            if (includeVectors) {
-                sb.append(",\"embedding\":");
-                appendFloatArrayJson(sb, data.docVectors()[i]);
-            }
-            sb.append("}\n");
-
-            if ((i + 1) % BULK_BATCH_SIZE == 0 || i == n - 1) {
-                String resp = httpRequest(http, "POST", esBaseUrl + "/_bulk", sb.toString(), false);
-                if (resp.contains("\"errors\":true")) {
-                    throw new IllegalStateException(
-                        "Bulk indexing had errors into " + indexName + ": " + resp.substring(0, Math.min(500, resp.length()))
-                    );
-                }
-                sb.setLength(0);
+    private static void verifyQdrantReady(HttpClient http, List<String> qdrantUrls) throws Exception {
+        for (String baseUrl : qdrantUrls) {
+            try {
+                waitForHttp200(http, baseUrl + "/readyz", 30);
+            } catch (Exception e) {
+                throw new IllegalStateException(
+                    "Cannot reach Qdrant at "
+                        + baseUrl
+                        + ". Start the stack via ./benchmark/run-benchmark.sh or docker compose --profile qdrant -f benchmark/docker-compose.yml up -d.",
+                    e
+                );
             }
         }
+    }
+
+    private static void populateQdrant(HttpClient http, Config cfg, Dataset data, int[] docEsShard) throws Exception {
+        List<String> urls = cfg.qdrantUrls();
+        int numNodes = urls.size();
+        int capPerNode = Math.max(100, (cfg.docs() + numNodes - 1) / numNodes);
+        List<List<Integer>> docsPerNode = new ArrayList<>(numNodes);
+        for (int n = 0; n < numNodes; n++) {
+            docsPerNode.add(new ArrayList<>(capPerNode));
+        }
+        int totalDocs = data.docVectors().length;
+        for (int i = 0; i < totalDocs; i++) {
+            int nodeIdx = (docEsShard != null && numNodes == cfg.shards()) ? docEsShard[i] : (i % numNodes);
+            docsPerNode.get(nodeIdx).add(i);
+        }
+
+        ExecutorService loaderPool = Executors.newFixedThreadPool(numNodes);
+        try {
+            List<Callable<Void>> tasks = new ArrayList<>(numNodes);
+            for (int n = 0; n < numNodes; n++) {
+                final String baseUrl = urls.get(n);
+                final List<Integer> docIds = docsPerNode.get(n);
+                tasks.add(() -> {
+                    populateSingleQdrantNode(http, baseUrl, cfg, docIds, data);
+                    return null;
+                });
+            }
+            for (Future<Void> f : loaderPool.invokeAll(tasks)) {
+                f.get();
+            }
+        } finally {
+            loaderPool.shutdown();
+            if (loaderPool.awaitTermination(10, TimeUnit.SECONDS) == false) {
+                loaderPool.shutdownNow();
+            }
+        }
+    }
+
+    private static void populateSingleQdrantNode(HttpClient http, String baseUrl, Config cfg, List<Integer> docIds, Dataset data)
+        throws Exception {
+        String colUrl = baseUrl + "/collections/" + QDRANT_COLLECTION;
+        httpRequest(http, "DELETE", colUrl, null, true);
+
+        String createBody = String.format(
+            Locale.ROOT,
+            """
+            {
+              "vectors": {
+                "embedding": {
+                  "size": %d,
+                  "distance": "Cosine",
+                  "on_disk": false
+                }
+              },
+              "hnsw_config": {
+                "m": %d,
+                "ef_construct": %d,
+                "full_scan_threshold": 100,
+                "on_disk": false
+              },
+              "optimizers_config": {
+                "default_segment_number": %d,
+                "indexing_threshold": 100
+              },
+              "on_disk_payload": false
+            }
+            """,
+            cfg.dims(),
+            cfg.hnswM(),
+            cfg.efConstruction(),
+            cfg.forceMerge() ? 1 : 0
+        );
+        httpRequest(http, "PUT", colUrl, createBody, false);
+
+        // Create payload indexes on category, in_stock, and price for apples-to-apples multi-predicate filtered HNSW
+        httpRequest(
+            http,
+            "PUT",
+            colUrl + "/index?wait=true",
+            "{\"field_name\":\"category\",\"field_schema\":\"keyword\"}",
+            false
+        );
+        httpRequest(
+            http,
+            "PUT",
+            colUrl + "/index?wait=true",
+            "{\"field_name\":\"in_stock\",\"field_schema\":\"bool\"}",
+            false
+        );
+        httpRequest(
+            http,
+            "PUT",
+            colUrl + "/index?wait=true",
+            "{\"field_name\":\"price\",\"field_schema\":\"float\"}",
+            false
+        );
+
+        StringBuilder sb = new StringBuilder(QDRANT_UPSERT_BATCH * 8192);
+        int count = docIds.size();
+        for (int idx = 0; idx < count; idx++) {
+            int docId = docIds.get(idx);
+            if (idx % QDRANT_UPSERT_BATCH == 0) {
+                sb.setLength(0);
+                sb.append("{\"points\":[");
+            } else {
+                sb.append(',');
+            }
+            sb.append("{\"id\":").append(docId).append(",\"vector\":{\"embedding\":");
+            appendFloatArrayJson(sb, data.docVectors()[docId]);
+            sb.append("},\"payload\":{\"ext_id\":")
+                .append(docId)
+                .append(",\"category\":\"")
+                .append(data.categories()[docId])
+                .append("\",\"in_stock\":")
+                .append(data.inStock()[docId])
+                .append(",\"price\":")
+                .append(data.prices()[docId])
+                .append("}}");
+
+            if ((idx + 1) % QDRANT_UPSERT_BATCH == 0 || idx == count - 1) {
+                sb.append("]}");
+                httpRequest(http, "PUT", colUrl + "/points?wait=true", sb.toString(), false);
+            }
+        }
+
+        waitForQdrantCollectionGreen(http, colUrl, count);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void waitForQdrantCollectionGreen(HttpClient http, String colUrl, int expectedPoints) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(600);
+        String lastBody = "";
+        while (System.nanoTime() < deadline) {
+            lastBody = httpRequest(http, "GET", colUrl, null, false);
+            try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, lastBody)) {
+                Map<String, Object> root = parser.map();
+                Map<String, Object> result = (Map<String, Object>) root.get("result");
+                if (result != null) {
+                    String status = String.valueOf(result.get("status"));
+                    long points = result.get("points_count") instanceof Number n ? n.longValue() : -1L;
+                    long indexed = result.get("indexed_vectors_count") instanceof Number n ? n.longValue() : 0L;
+                    boolean hnswReady = expectedPoints < 1000 || indexed >= expectedPoints;
+                    if ("green".equals(status) && points == expectedPoints && hnswReady) {
+                        return;
+                    }
+                }
+            }
+            Thread.sleep(250L);
+        }
+        throw new IllegalStateException(
+            "Timed out waiting for Qdrant collection [" + colUrl + "] green & indexed (expected=" + expectedPoints + "): " + lastBody
+        );
+    }
+
+    private static long[] fetchQdrantMemoryBytes(HttpClient http, List<String> qdrantUrls) {
+        if (qdrantUrls == null || qdrantUrls.isEmpty()) {
+            return new long[] { 0L, 0L };
+        }
+        long totalUsed = 0L;
+        long totalRss = 0L;
+        for (String baseUrl : qdrantUrls) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/metrics"))
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 200) {
+                    long[] mem = parseQdrantPrometheusMemoryBytes(resp.body());
+                    totalUsed += mem[0];
+                    totalRss += mem[1];
+                }
+            } catch (Exception ignored) {
+                // Best-effort metrics collection
+            }
+        }
+        return new long[] { totalUsed, totalRss };
+    }
+
+    static long[] parseQdrantPrometheusMemoryBytes(String metricsText) {
+        long allocated = 0L;
+        long resident = 0L;
+        if (metricsText == null || metricsText.isEmpty()) {
+            return new long[] { 0L, 0L };
+        }
+        for (String line : metricsText.split("\r?\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            int sp = trimmed.lastIndexOf(' ');
+            if (sp <= 0) {
+                continue;
+            }
+            String metric = trimmed.substring(0, sp).trim();
+            int brace = metric.indexOf('{');
+            if (brace > 0) {
+                metric = metric.substring(0, brace);
+            }
+            String valStr = trimmed.substring(sp + 1).trim();
+            if ("memory_allocated_bytes".equals(metric)) {
+                allocated = (long) Double.parseDouble(valStr);
+            } else if ("memory_resident_bytes".equals(metric)) {
+                resident = (long) Double.parseDouble(valStr);
+            }
+        }
+        return new long[] { allocated, resident };
+    }
+
+    private static void verifyMilvusReady(HttpClient http, List<String> milvusUrls, List<String> milvusMetricsUrls) throws Exception {
+        if (milvusMetricsUrls != null && milvusMetricsUrls.isEmpty() == false) {
+            for (String mUrl : milvusMetricsUrls) {
+                try {
+                    waitForHttp200(http, mUrl + "/healthz", 60);
+                } catch (Exception e) {
+                    throw new IllegalStateException(
+                        "Cannot reach Milvus health endpoint at "
+                            + mUrl
+                            + ". Start the stack via ./benchmark/run-benchmark.sh or docker compose --profile milvus -f benchmark/docker-compose.yml up -d.",
+                        e
+                    );
+                }
+            }
+            return;
+        }
+        for (String baseUrl : milvusUrls) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            Throwable lastErr = null;
+            boolean ok = false;
+            while (System.nanoTime() < deadline) {
+                try {
+                    milvusPostJson(http, baseUrl + "/v2/vectordb/collections/list", "{}");
+                    ok = true;
+                    break;
+                } catch (Exception ex) {
+                    lastErr = ex;
+                }
+                Thread.sleep(500L);
+            }
+            if (ok == false) {
+                throw new IllegalStateException("Cannot reach Milvus REST API at " + baseUrl, lastErr);
+            }
+        }
+    }
+
+    private static void populateMilvus(HttpClient http, Config cfg, Dataset data, int[] docEsShard) throws Exception {
+        List<String> urls = cfg.milvusUrls();
+        int numNodes = urls.size();
+        int capPerNode = Math.max(100, (cfg.docs() + numNodes - 1) / numNodes);
+        List<List<Integer>> docsPerNode = new ArrayList<>(numNodes);
+        for (int n = 0; n < numNodes; n++) {
+            docsPerNode.add(new ArrayList<>(capPerNode));
+        }
+        int totalDocs = data.docVectors().length;
+        for (int i = 0; i < totalDocs; i++) {
+            int nodeIdx = (docEsShard != null && numNodes == cfg.shards()) ? docEsShard[i] : (i % numNodes);
+            docsPerNode.get(nodeIdx).add(i);
+        }
+
+        ExecutorService loaderPool = Executors.newFixedThreadPool(numNodes);
+        try {
+            List<Callable<Void>> tasks = new ArrayList<>(numNodes);
+            for (int n = 0; n < numNodes; n++) {
+                final String baseUrl = urls.get(n);
+                final List<Integer> docIds = docsPerNode.get(n);
+                tasks.add(() -> {
+                    populateSingleMilvusNode(http, baseUrl, cfg, docIds, data);
+                    return null;
+                });
+            }
+            for (Future<Void> f : loaderPool.invokeAll(tasks)) {
+                f.get();
+            }
+        } finally {
+            loaderPool.shutdown();
+            if (loaderPool.awaitTermination(10, TimeUnit.SECONDS) == false) {
+                loaderPool.shutdownNow();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void populateSingleMilvusNode(HttpClient http, String baseUrl, Config cfg, List<Integer> docIds, Dataset data)
+        throws Exception {
+        // 1. Drop any previous collection cleanly
+        milvusPostJson(http, baseUrl + "/v2/vectordb/collections/drop", "{\"collectionName\":\"" + MILVUS_COLLECTION + "\"}");
+
+        // 2. Create collection without auto-load so we insert -> flush -> build sealed HNSW + scalar indexes -> load
+        String createBody = String.format(
+            Locale.ROOT,
+            """
+            {
+              "collectionName": "%s",
+              "schema": {
+                "autoId": false,
+                "enableDynamicField": false,
+                "fields": [
+                  { "fieldName": "ext_id", "dataType": "Int64", "isPrimary": true },
+                  { "fieldName": "category", "dataType": "VarChar", "elementTypeParams": { "max_length": "32" } },
+                  { "fieldName": "in_stock", "dataType": "Bool" },
+                  { "fieldName": "price", "dataType": "Float" },
+                  { "fieldName": "embedding", "dataType": "FloatVector", "elementTypeParams": { "dim": "%d" } }
+                ]
+              },
+              "params": {
+                "shardsNum": 1,
+                "consistencyLevel": "Eventually"
+              }
+            }
+            """,
+            MILVUS_COLLECTION,
+            cfg.dims()
+        );
+        milvusPostJson(http, baseUrl + "/v2/vectordb/collections/create", createBody);
+
+        // 3. Batch-insert Murmur3-aligned entities
+        StringBuilder sb = new StringBuilder(MILVUS_INSERT_BATCH * 8192);
+        int count = docIds.size();
+        for (int idx = 0; idx < count; idx++) {
+            int docId = docIds.get(idx);
+            if (idx % MILVUS_INSERT_BATCH == 0) {
+                sb.setLength(0);
+                sb.append("{\"collectionName\":\"").append(MILVUS_COLLECTION).append("\",\"data\":[");
+            } else {
+                sb.append(',');
+            }
+            sb.append("{\"ext_id\":")
+                .append(docId)
+                .append(",\"category\":\"")
+                .append(data.categories()[docId])
+                .append("\",\"in_stock\":")
+                .append(data.inStock()[docId])
+                .append(",\"price\":")
+                .append(data.prices()[docId])
+                .append(",\"embedding\":");
+            appendFloatArrayJson(sb, data.docVectors()[docId]);
+            sb.append('}');
+
+            if ((idx + 1) % MILVUS_INSERT_BATCH == 0 || idx == count - 1) {
+                sb.append("]}");
+                milvusPostJson(http, baseUrl + "/v2/vectordb/entities/insert", sb.toString());
+            }
+        }
+
+        // 4. Flush segments so all inserted entities are sealed before building HNSW index
+        milvusPostJson(http, baseUrl + "/v2/vectordb/collections/flush", "{\"collectionName\":\"" + MILVUS_COLLECTION + "\"}");
+        long flushDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
+        while (System.nanoTime() < flushDeadline) {
+            Map<String, Object> stats = milvusPostJson(
+                http,
+                baseUrl + "/v2/vectordb/collections/get_stats",
+                "{\"collectionName\":\"" + MILVUS_COLLECTION + "\"}"
+            );
+            Map<String, Object> stData = (Map<String, Object>) stats.get("data");
+            long rows = stData != null && stData.get("rowCount") instanceof Number n ? n.longValue() : 0L;
+            if (rows >= count) {
+                break;
+            }
+            Thread.sleep(250L);
+        }
+
+        // 5. Build HNSW vector index (M, efConstruction, COSINE) + scalar indexes (INVERTED category/in_stock, STL_SORT price)
+        String idxBody = String.format(
+            Locale.ROOT,
+            """
+            {
+              "collectionName": "%s",
+              "indexParams": [
+                {
+                  "fieldName": "embedding",
+                  "indexName": "idx_vec",
+                  "metricType": "COSINE",
+                  "indexType": "HNSW",
+                  "params": { "M": %d, "efConstruction": %d }
+                },
+                {
+                  "fieldName": "category",
+                  "indexName": "idx_cat",
+                  "indexType": "INVERTED"
+                },
+                {
+                  "fieldName": "in_stock",
+                  "indexName": "idx_stock",
+                  "indexType": "INVERTED"
+                },
+                {
+                  "fieldName": "price",
+                  "indexName": "idx_price",
+                  "indexType": "STL_SORT"
+                }
+              ]
+            }
+            """,
+            MILVUS_COLLECTION,
+            cfg.hnswM(),
+            cfg.efConstruction()
+        );
+        milvusPostJson(http, baseUrl + "/v2/vectordb/indexes/create", idxBody);
+
+        // 6. Wait for HNSW index build to reach Finished with all rows indexed
+        long idxDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(600);
+        Map<String, Object> lastDesc = null;
+        boolean idxReady = false;
+        while (System.nanoTime() < idxDeadline) {
+            lastDesc = milvusPostJson(
+                http,
+                baseUrl + "/v2/vectordb/indexes/describe",
+                "{\"collectionName\":\"" + MILVUS_COLLECTION + "\",\"indexName\":\"idx_vec\"}"
+            );
+            List<Map<String, Object>> descList = (List<Map<String, Object>>) lastDesc.get("data");
+            if (descList != null && descList.isEmpty() == false) {
+                Map<String, Object> info = descList.get(0);
+                String state = String.valueOf(info.get("indexState"));
+                long indexedRows = info.get("indexedRows") instanceof Number n ? n.longValue() : 0L;
+                long pendingRows = info.get("pendingRows") instanceof Number n ? n.longValue() : 0L;
+                boolean rowsOk = count < 1024 || indexedRows >= count;
+                if ("Finished".equals(state) && pendingRows == 0L && rowsOk) {
+                    idxReady = true;
+                    break;
+                }
+            }
+            Thread.sleep(300L);
+        }
+        if (idxReady == false) {
+            throw new IllegalStateException("Timed out waiting for Milvus HNSW index on [" + baseUrl + "]: " + lastDesc);
+        }
+
+        // 7. Load collection into memory and wait until LoadStateLoaded
+        milvusPostJson(http, baseUrl + "/v2/vectordb/collections/load", "{\"collectionName\":\"" + MILVUS_COLLECTION + "\"}");
+        long loadDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
+        Map<String, Object> lastLoad = null;
+        while (System.nanoTime() < loadDeadline) {
+            lastLoad = milvusPostJson(
+                http,
+                baseUrl + "/v2/vectordb/collections/get_load_state",
+                "{\"collectionName\":\"" + MILVUS_COLLECTION + "\"}"
+            );
+            Map<String, Object> ld = (Map<String, Object>) lastLoad.get("data");
+            if (ld != null && "LoadStateLoaded".equals(String.valueOf(ld.get("loadState")))) {
+                return;
+            }
+            Thread.sleep(250L);
+        }
+        throw new IllegalStateException("Timed out waiting for Milvus collection load on [" + baseUrl + "]: " + lastLoad);
+    }
+
+    private static Map<String, Object> milvusPostJson(HttpClient http, String url, String body) throws Exception {
+        String resp = httpRequest(http, "POST", url, body, false);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, resp)) {
+            Map<String, Object> root = parser.map();
+            Object codeObj = root.get("code");
+            if (codeObj instanceof Number n && n.intValue() != 0) {
+                throw new IllegalStateException("Milvus REST call [" + url + "] returned error: " + resp);
+            }
+            return root;
+        }
+    }
+
+    private static long[] fetchMilvusMemoryBytes(HttpClient http, List<String> metricsUrls) {
+        if (metricsUrls == null || metricsUrls.isEmpty()) {
+            return new long[] { 0L, 0L };
+        }
+        long totalAlloc = 0L;
+        long totalRss = 0L;
+        for (String baseUrl : metricsUrls) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/metrics"))
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 200) {
+                    long[] mem = parseMilvusPrometheusMemoryBytes(resp.body());
+                    totalAlloc += mem[0];
+                    totalRss += mem[1];
+                }
+            } catch (Exception ignored) {
+                // Best-effort metrics collection
+            }
+        }
+        return new long[] { totalAlloc, totalRss };
+    }
+
+    static long[] parseMilvusPrometheusMemoryBytes(String metricsText) {
+        long alloc = 0L;
+        long rss = 0L;
+        if (metricsText == null || metricsText.isEmpty()) {
+            return new long[] { 0L, 0L };
+        }
+        for (String line : metricsText.split("\r?\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            int sp = trimmed.lastIndexOf(' ');
+            if (sp <= 0) {
+                continue;
+            }
+            String metric = trimmed.substring(0, sp).trim();
+            int brace = metric.indexOf('{');
+            if (brace > 0) {
+                metric = metric.substring(0, brace);
+            }
+            String valStr = trimmed.substring(sp + 1).trim();
+            if ("go_memstats_alloc_bytes".equals(metric)) {
+                alloc = (long) Double.parseDouble(valStr);
+            } else if ("process_resident_memory_bytes".equals(metric)) {
+                rss = (long) Double.parseDouble(valStr);
+            }
+        }
+        return new long[] { alloc, rss };
+    }
+
+    private static void bulkIndexEs(HttpClient http, List<String> esUrls, String indexName, Dataset data, boolean includeVectors)
+        throws Exception {
+        int n = data.docVectors().length;
+        int workers = Math.max(1, Math.min(3, esUrls.size()));
+        int totalBatches = (n + BULK_BATCH_SIZE - 1) / BULK_BATCH_SIZE;
+        AtomicInteger nextBatch = new AtomicInteger(0);
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            List<Callable<Void>> tasks = new ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) {
+                final String targetUrl = esUrls.get(w % esUrls.size()) + "/_bulk";
+                tasks.add(() -> {
+                    StringBuilder sb = new StringBuilder(BULK_BATCH_SIZE * (includeVectors ? 8192 : 256));
+                    while (true) {
+                        int batchIdx = nextBatch.getAndIncrement();
+                        if (batchIdx >= totalBatches) {
+                            return null;
+                        }
+                        int start = batchIdx * BULK_BATCH_SIZE;
+                        int end = Math.min(n, start + BULK_BATCH_SIZE);
+                        sb.setLength(0);
+                        for (int i = start; i < end; i++) {
+                            appendEsBulkDoc(sb, indexName, i, data.titles()[i], data.categories()[i], data.inStock()[i], data.prices()[i],
+                                includeVectors ? data.docVectors()[i] : null);
+                        }
+                        String resp = httpRequest(http, "POST", targetUrl, sb.toString(), false);
+                        if (resp.contains("\"errors\":true")) {
+                            throw new IllegalStateException(
+                                "Bulk indexing had errors into " + indexName + ": " + resp.substring(0, Math.min(500, resp.length()))
+                            );
+                        }
+                    }
+                });
+            }
+            for (Future<Void> f : pool.invokeAll(tasks)) {
+                f.get();
+            }
+        } finally {
+            pool.shutdown();
+            if (pool.awaitTermination(10, TimeUnit.SECONDS) == false) {
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    private static void appendEsBulkDoc(
+        StringBuilder sb,
+        String indexName,
+        int docId,
+        String title,
+        String category,
+        boolean inStock,
+        double price,
+        float[] vectorOrNull
+    ) {
+        sb.append("{\"index\":{\"_index\":\"").append(indexName).append("\",\"_id\":\"").append(docId).append("\"}}\n");
+        sb.append("{\"ext_id\":")
+            .append(docId)
+            .append(",\"title\":\"")
+            .append(title)
+            .append("\",\"category\":\"")
+            .append(category)
+            .append("\",\"in_stock\":")
+            .append(inStock)
+            .append(",\"price\":")
+            .append(price);
+        if (vectorOrNull != null) {
+            sb.append(",\"embedding\":");
+            appendFloatArrayJson(sb, vectorOrNull);
+        }
+        sb.append("}\n");
     }
 
     private record RespError(String message) {}
@@ -2037,6 +3128,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 ascii("NUMERIC"),
                 ascii("category"),
                 ascii("TAG"),
+                ascii("in_stock"),
+                ascii("TAG"),
+                ascii("price"),
+                ascii("NUMERIC"),
                 ascii("embedding"),
                 ascii("VECTOR"),
                 ascii("HNSW"),
@@ -2239,7 +3334,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
             byte[] hsetCmd = ascii("HSET");
             byte[] extIdKey = ascii("ext_id");
             byte[] catKey = ascii("category");
+            byte[] stockKey = ascii("in_stock");
+            byte[] priceKey = ascii("price");
             byte[] embKey = ascii("embedding");
+            byte[] trueBytes = ascii("true");
+            byte[] falseBytes = ascii("false");
 
             int inFlight = 0;
             int count = docIds.size();
@@ -2254,6 +3353,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     ascii(idStr),
                     catKey,
                     ascii(data.categories()[docId]),
+                    stockKey,
+                    data.inStock()[docId] ? trueBytes : falseBytes,
+                    priceKey,
+                    ascii(Double.toString(data.prices()[docId])),
                     embKey,
                     encodeFloatVectorLittleEndian(data.docVectors()[docId])
                 );
@@ -2392,14 +3495,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
         List<RecallTarget> targets = new ArrayList<>(6);
         if (cfg.enableCoordinator()) {
             if (cfg.enableEs()) {
-                targets.add(new RecallTarget(cfg.label("es", false), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), null), true));
+                targets.add(new RecallTarget(cfg.label("es", false), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false), true));
             }
             if (cfg.enableRedis()) {
                 targets.add(
                     new RecallTarget(
                         cfg.label("redis", false),
                         EXT_KNN_INDEX,
-                        buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null, false),
+                        buildRedisKnnPayloads(data, k, cfg.efSearch(), false, null, null, false),
                         false
                     )
                 );
@@ -2409,7 +3512,27 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     new RecallTarget(
                         cfg.label("vespa", false),
                         EXT_KNN_INDEX,
-                        buildVespaKnnPayloads(data, k, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false),
+                        buildVespaKnnPayloads(data, k, cfg.efSearch(), false, null, cfg.vespaVectorEncoding(), vespaCoordIndex, false),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableQdrant()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("qdrant", false),
+                        EXT_KNN_INDEX,
+                        buildQdrantKnnPayloads(data, k, cfg.efSearch(), false, null, false),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableMilvus()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("milvus", false),
+                        EXT_KNN_INDEX,
+                        buildMilvusKnnPayloads(data, k, cfg.efSearch(), false, null, false),
                         false
                     )
                 );
@@ -2417,14 +3540,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
         }
         if (cfg.enableShard()) {
             if (cfg.enableEs()) {
-                targets.add(new RecallTarget(cfg.label("es", true), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), null), true));
+                targets.add(new RecallTarget(cfg.label("es", true), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false), true));
             }
             if (cfg.enableRedis()) {
                 targets.add(
                     new RecallTarget(
                         cfg.label("redis", true),
                         EXT_KNN_INDEX,
-                        buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null, true),
+                        buildRedisKnnPayloads(data, k, cfg.efSearch(), false, null, null, true),
                         false
                     )
                 );
@@ -2434,19 +3557,42 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     new RecallTarget(
                         cfg.label("vespa", true),
                         EXT_KNN_INDEX,
-                        buildVespaKnnPayloads(data, k, cfg.efSearch(), null, null, cfg.vespaVectorEncoding(), vespaShardIndex, true),
+                        buildVespaKnnPayloads(data, k, cfg.efSearch(), false, null, cfg.vespaVectorEncoding(), vespaShardIndex, true),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableQdrant()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("qdrant", true),
+                        EXT_KNN_INDEX,
+                        buildQdrantKnnPayloads(data, k, cfg.efSearch(), false, null, true),
+                        false
+                    )
+                );
+            }
+            if (cfg.enableMilvus()) {
+                targets.add(
+                    new RecallTarget(
+                        cfg.label("milvus", true),
+                        EXT_KNN_INDEX,
+                        buildMilvusKnnPayloads(data, k, cfg.efSearch(), false, null, true),
                         false
                     )
                 );
             }
         }
 
+        // Pre-compute brute-force exact top-k ground truth in parallel across available driver CPUs
+        List<Map<Integer, Double>> truthByQuery = computeBruteForceGroundTruthParallel(data.docVectors(), data.queryVectors(), sample, k);
+
         double[] recallSums = new double[targets.size()];
         double[] maxDeltas = new double[targets.size()];
         int[] overlaps = new int[targets.size()];
 
         for (int q = 0; q < sample; q++) {
-            Map<Integer, Double> truthScores = bruteForceTopKScores(data.docVectors(), data.queryVectors()[q], k);
+            Map<Integer, Double> truthScores = truthByQuery.get(q);
             Set<Integer> truth = truthScores.keySet();
             String esUrl = esUrls.get(q % esUrls.size());
 
@@ -2489,6 +3635,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         double vespaRecall = 0.0;
         double vespaMaxDelta = 0.0;
         int vespaOverlap = 0;
+        double qdrantRecall = 0.0;
+        double qdrantMaxDelta = 0.0;
+        int qdrantOverlap = 0;
+        double milvusRecall = 0.0;
+        double milvusMaxDelta = 0.0;
+        int milvusOverlap = 0;
 
         for (int t = 0; t < targets.size(); t++) {
             String label = targets.get(t).label();
@@ -2504,10 +3656,33 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 vespaRecall = er.recallAt10();
                 vespaMaxDelta = er.maxScoreDelta();
                 vespaOverlap = er.overlappingPairs();
+            } else if (label.startsWith("qdrant_") && qdrantOverlap == 0) {
+                qdrantRecall = er.recallAt10();
+                qdrantMaxDelta = er.maxScoreDelta();
+                qdrantOverlap = er.overlappingPairs();
+            } else if (label.startsWith("milvus_") && milvusOverlap == 0) {
+                milvusRecall = er.recallAt10();
+                milvusMaxDelta = er.maxScoreDelta();
+                milvusOverlap = er.overlappingPairs();
             }
         }
 
-        return new RecallReport(esRecall, redisRecall, redisMaxDelta, redisOverlap, vespaRecall, vespaMaxDelta, vespaOverlap, byEngine);
+        return new RecallReport(
+            esRecall,
+            redisRecall,
+            redisMaxDelta,
+            redisOverlap,
+            vespaRecall,
+            vespaMaxDelta,
+            vespaOverlap,
+            qdrantRecall,
+            qdrantMaxDelta,
+            qdrantOverlap,
+            milvusRecall,
+            milvusMaxDelta,
+            milvusOverlap,
+            byEngine
+        );
     }
 
     private static int countOverlap(Set<Integer> foundIds, Set<Integer> truth) {
@@ -2567,6 +3742,44 @@ public final class ExternalVsEsKnnLocalBenchmark {
         }
     }
 
+    private static List<Map<Integer, Double>> computeBruteForceGroundTruthParallel(
+        float[][] docVectors,
+        float[][] queryVectors,
+        int sample,
+        int k
+    ) throws Exception {
+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        List<Map<Integer, Double>> out = new ArrayList<>(sample);
+        for (int i = 0; i < sample; i++) {
+            out.add(null);
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        AtomicInteger cursor = new AtomicInteger(0);
+        try {
+            List<Callable<Void>> tasks = new ArrayList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                tasks.add(() -> {
+                    while (true) {
+                        int q = cursor.getAndIncrement();
+                        if (q >= sample) {
+                            return null;
+                        }
+                        out.set(q, bruteForceTopKScores(docVectors, queryVectors[q], k));
+                    }
+                });
+            }
+            for (Future<Void> f : pool.invokeAll(tasks)) {
+                f.get();
+            }
+        } finally {
+            pool.shutdown();
+            if (pool.awaitTermination(5, TimeUnit.SECONDS) == false) {
+                pool.shutdownNow();
+            }
+        }
+        return out;
+    }
+
     /**
      * Computes exact brute-force top-k document IDs and their exact Elasticsearch cosine similarity
      * scores {@code (1 + cos(q, v)) / 2} over unit-normalized vectors.
@@ -2618,18 +3831,28 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return Math.max(0, efSearch - k);
     }
 
-    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, String categoryFilter) {
+    private static void appendEsOnePctFilterClauses(StringBuilder sb) {
+        sb.append("[{\"term\":{\"category\":\"cat_0\"}},{\"term\":{\"in_stock\":true}},")
+            .append("{\"range\":{\"price\":{\"gte\":")
+            .append(FILTER_PRICE_MIN)
+            .append(",\"lte\":")
+            .append(FILTER_PRICE_MAX)
+            .append("}}}]");
+    }
+
+    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, boolean applyOnePctFilter) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
-            StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"knn\":{");
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":{\"knn\":{");
             sb.append("\"field\":\"embedding\",\"query_vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"k\":").append(k);
             sb.append(",\"num_candidates\":").append(numCandidates);
-            if (categoryFilter != null) {
-                sb.append(",\"filter\":[{\"term\":{\"category\":\"").append(categoryFilter).append("\"}}]");
+            if (applyOnePctFilter) {
+                sb.append(",\"filter\":");
+                appendEsOnePctFilterClauses(sb);
             }
             sb.append("}}}");
             payloads[q] = sb.toString();
@@ -2641,7 +3864,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         Dataset data,
         int k,
         int efRuntime,
-        String esCategoryFilter,
+        boolean applyEsOnePctFilter,
         String redisFilter,
         String hybridPolicy,
         boolean shardMode
@@ -2649,10 +3872,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
-            StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":");
-            if (esCategoryFilter != null) {
-                sb.append("{\"bool\":{\"filter\":[{\"term\":{\"category\":\"").append(esCategoryFilter).append("\"}}],\"must\":[");
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            if (applyEsOnePctFilter) {
+                sb.append("{\"bool\":{\"filter\":");
+                appendEsOnePctFilterClauses(sb);
+                sb.append(",\"must\":[");
             }
             sb.append("{\"external_knn\":{");
             sb.append("\"provider\":\"redis\",");
@@ -2675,7 +3900,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 sb.append(",\"hybrid_policy\":\"").append(hybridPolicy).append("\"");
             }
             sb.append("}}}");
-            if (esCategoryFilter != null) {
+            if (applyEsOnePctFilter) {
                 sb.append("]}}");
             }
             sb.append("}");
@@ -2688,7 +3913,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         Dataset data,
         int k,
         int efSearch,
-        String esCategoryFilter,
+        boolean applyEsOnePctFilter,
         String vespaYqlFilter,
         VespaVectorEncoding encoding,
         String vespaIndex,
@@ -2698,10 +3923,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
         int exploreAdditional = vespaExploreAdditionalHits(k, efSearch);
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
-            StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":");
-            if (esCategoryFilter != null) {
-                sb.append("{\"bool\":{\"filter\":[{\"term\":{\"category\":\"").append(esCategoryFilter).append("\"}}],\"must\":[");
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            if (applyEsOnePctFilter) {
+                sb.append("{\"bool\":{\"filter\":");
+                appendEsOnePctFilterClauses(sb);
+                sb.append(",\"must\":[");
             }
             sb.append("{\"external_knn\":{");
             sb.append("\"provider\":\"vespa\",");
@@ -2729,7 +3956,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append("\"score_mode\":\"clamp_zero\",");
             sb.append("\"soft_timeout\":false");
             sb.append("}}}");
-            if (esCategoryFilter != null) {
+            if (applyEsOnePctFilter) {
                 sb.append("]}}");
             }
             sb.append("}");
@@ -2876,11 +4103,545 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
+    private static String[] buildQdrantKnnPayloads(
+        Dataset data,
+        int k,
+        int hnswEf,
+        boolean applyEsOnePctFilter,
+        String qdrantFilterJson,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            if (applyEsOnePctFilter) {
+                sb.append("{\"bool\":{\"filter\":");
+                appendEsOnePctFilterClauses(sb);
+                sb.append(",\"must\":[");
+            }
+            sb.append("{\"external_knn\":{");
+            sb.append("\"provider\":\"qdrant\",");
+            sb.append("\"execution_mode\":\"").append(shardMode ? "shard" : "coordinator").append("\",");
+            sb.append("\"index\":\"").append(QDRANT_COLLECTION).append("\",");
+            sb.append("\"field\":\"embedding\",");
+            sb.append("\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            if (qdrantFilterJson != null) {
+                sb.append(",\"filter\":\"").append(escapeJsonString(qdrantFilterJson)).append("\"");
+            }
+            sb.append(",\"metric\":\"cosine\",\"fallback_on_error\":false");
+            sb.append(",\"qdrant\":{\"hnsw_ef\":").append(hnswEf).append(",\"exact\":false,\"id_from_point_id\":true}}}");
+            if (applyEsOnePctFilter) {
+                sb.append("]}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildQdrantHybridPayloads(
+        Dataset data,
+        int k,
+        int hnswEf,
+        boolean withAggsAndRescore,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"qdrant\",\"execution_mode\":\"")
+                .append(shardMode ? "shard" : "coordinator")
+                .append("\",\"index\":\"")
+                .append(QDRANT_COLLECTION)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"qdrant\":{\"hnsw_ef\":").append(hnswEf).append(",\"exact\":false,\"id_from_point_id\":true}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            if (withAggsAndRescore) {
+                sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+                sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                    .append(data.queryRescore()[q])
+                    .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildMilvusKnnPayloads(
+        Dataset data,
+        int k,
+        int ef,
+        boolean applyEsOnePctFilter,
+        String milvusFilterExpr,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            if (applyEsOnePctFilter) {
+                sb.append("{\"bool\":{\"filter\":");
+                appendEsOnePctFilterClauses(sb);
+                sb.append(",\"must\":[");
+            }
+            sb.append("{\"external_knn\":{");
+            sb.append("\"provider\":\"milvus\",");
+            sb.append("\"execution_mode\":\"").append(shardMode ? "shard" : "coordinator").append("\",");
+            sb.append("\"index\":\"").append(MILVUS_COLLECTION).append("\",");
+            sb.append("\"field\":\"embedding\",");
+            sb.append("\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            if (milvusFilterExpr != null) {
+                sb.append(",\"filter\":\"").append(escapeJsonString(milvusFilterExpr)).append("\"");
+            }
+            sb.append(",\"metric\":\"cosine\",\"fallback_on_error\":false");
+            sb.append(",\"milvus\":{\"ef\":")
+                .append(ef)
+                .append(",\"consistency_level\":\"Eventually\",\"id_from_primary_key\":true}}}");
+            if (applyEsOnePctFilter) {
+                sb.append("]}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildMilvusHybridPayloads(
+        Dataset data,
+        int k,
+        int ef,
+        boolean withAggsAndRescore,
+        boolean shardMode
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"milvus\",\"execution_mode\":\"")
+                .append(shardMode ? "shard" : "coordinator")
+                .append("\",\"index\":\"")
+                .append(MILVUS_COLLECTION)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            if (shardMode == false) {
+                sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
+            }
+            sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"milvus\":{\"ef\":")
+                .append(ef)
+                .append(",\"consistency_level\":\"Eventually\",\"id_from_primary_key\":true}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            if (withAggsAndRescore) {
+                sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+                sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                    .append(data.queryRescore()[q])
+                    .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
     private static String escapeJsonString(String raw) {
         return raw.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
+    private record EngineRunSpec(String label, String searchPath, Map<String, String[]> payloads) {}
+
     private record WorkloadRun(long[] latenciesNs, long elapsedNs) {}
+
+    private static void verifyFilteredSanity(
+        HttpClient http,
+        List<String> esUrls,
+        List<EngineRunSpec> engineSpecs,
+        String filteredScenario,
+        Dataset data
+    ) throws Exception {
+        if (data.docVectors().length < 500) {
+            return;
+        }
+        int checked = 0;
+        for (EngineRunSpec spec : engineSpecs) {
+            String[] payloads = spec.payloads().get(filteredScenario);
+            if (payloads == null || payloads.length == 0) {
+                continue;
+            }
+            Map<Integer, Double> hits = parseHitsScores(
+                httpSearchAndVerifyNoDegradation(http, esUrls.get(0) + spec.searchPath(), payloads[0])
+            );
+            if (hits.isEmpty()) {
+                throw new IllegalStateException("1% multi-predicate filter returned 0 hits for [" + spec.label() + "]");
+            }
+            for (Integer id : hits.keySet()) {
+                boolean valid = "cat_0".equals(data.categories()[id])
+                    && data.inStock()[id]
+                    && data.prices()[id] >= FILTER_PRICE_MIN
+                    && data.prices()[id] <= FILTER_PRICE_MAX;
+                if (valid == false) {
+                    throw new IllegalStateException(
+                        "1% multi-predicate filter leaked non-matching doc id="
+                            + id
+                            + " for ["
+                            + spec.label()
+                            + "] (cat="
+                            + data.categories()[id]
+                            + ", in_stock="
+                            + data.inStock()[id]
+                            + ", price="
+                            + data.prices()[id]
+                            + ")"
+                    );
+                }
+            }
+            checked++;
+        }
+        System.out.printf(Locale.ROOT, "Verified 1%% multi-predicate range filter correctness across %d engine-mode(s).%n", checked);
+    }
+
+    private static SSLContext buildSslContextFromPem(Path caCertPath) throws Exception {
+        byte[] pemBytes = Files.readAllBytes(caCertPath);
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
+        if (certs.isEmpty()) {
+            throw new IllegalArgumentException("No X.509 certificates found in --tls-ca-cert=" + caCertPath);
+        }
+        KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+        ks.load(null, null);
+        int idx = 0;
+        for (Certificate cert : certs) {
+            ks.setCertificateEntry("bench-ca-" + idx++, cert);
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(ks);
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, tmf.getTrustManagers(), null);
+        return ctx;
+    }
+
+    private static final class LiveWriteDriver implements AutoCloseable {
+        private final AtomicBoolean running;
+        private final AtomicLong totalWritten;
+        private final AtomicReference<Throwable> failure;
+        private final Thread workerThread;
+
+        private LiveWriteDriver(AtomicBoolean running, AtomicLong totalWritten, AtomicReference<Throwable> failure, Thread workerThread) {
+            this.running = running;
+            this.totalWritten = totalWritten;
+            this.failure = failure;
+            this.workerThread = workerThread;
+        }
+
+        long totalDocsWritten() {
+            return totalWritten.get();
+        }
+
+        void checkHealthy() throws Exception {
+            Throwable err = failure.get();
+            if (err != null) {
+                if (err instanceof Exception ex) {
+                    throw ex;
+                }
+                throw new IllegalStateException("Live background writer failed", err);
+            }
+        }
+
+        @Override
+        public void close() {
+            running.set(false);
+            workerThread.interrupt();
+            try {
+                workerThread.join(10_000L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        static LiveWriteDriver start(
+            HttpClient http,
+            HttpClient vespaHttp,
+            List<String> esUrls,
+            Config cfg,
+            Dataset data,
+            int[] docEsShard
+        ) {
+            AtomicBoolean running = new AtomicBoolean(true);
+            AtomicLong totalWritten = new AtomicLong(0);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            int rate = Math.max(1, cfg.liveWriteRate());
+            int batchSize = Math.max(1, Math.min(6, Math.max(1, rate / 10)));
+            long intervalNs = Math.max(10_000_000L, (1_000_000_000L * batchSize) / rate);
+            int writePoolSize = Math.min(10_000, data.docVectors().length);
+
+            Thread t = new Thread(() -> {
+                Socket[] redisSockets = null;
+                BufferedOutputStream[] redisOuts = null;
+                BufferedInputStream[] redisIns = null;
+                try {
+                    if (cfg.enableRedis()) {
+                        int rn = cfg.redisNodes().size();
+                        redisSockets = new Socket[rn];
+                        redisOuts = new BufferedOutputStream[rn];
+                        redisIns = new BufferedInputStream[rn];
+                        for (int i = 0; i < rn; i++) {
+                            redisSockets[i] = openRedisSocket(cfg.redisNodes().get(i), 15_000);
+                            redisOuts[i] = new BufferedOutputStream(redisSockets[i].getOutputStream(), 1 << 16);
+                            redisIns[i] = new BufferedInputStream(redisSockets[i].getInputStream(), 1 << 16);
+                        }
+                    }
+
+                    long seq = 0;
+                    long batchCount = 0;
+                    StringBuilder esSb = new StringBuilder(batchSize * (cfg.enableEs() ? 8192 : 256));
+                    float[] perturbed = new float[cfg.dims()];
+
+                    while (running.get()) {
+                        long tickStart = System.nanoTime();
+                        esSb.setLength(0);
+                        int[] batchIds = new int[batchSize];
+                        double[] batchPrices = new double[batchSize];
+                        String[] batchTitles = new String[batchSize];
+                        float[][] batchVecs = new float[batchSize][];
+
+                        for (int b = 0; b < batchSize; b++) {
+                            int docId = (int) (seq % writePoolSize);
+                            int rev = (int) ((seq / writePoolSize) + 1);
+                            seq++;
+                            batchIds[b] = docId;
+                            // Keep price within same 100..300 bucket boundary (+/- 0.05) while mutating field value
+                            batchPrices[b] = Math.round((data.prices()[docId] + 0.01 * (rev % 5)) * 100.0) / 100.0;
+                            batchTitles[b] = data.titles()[docId] + " r" + rev;
+                            float[] orig = data.docVectors()[docId];
+                            System.arraycopy(orig, 0, perturbed, 0, orig.length);
+                            // Tiny deterministic perturbation so HNSW performs real graph update while preserving semantics
+                            perturbed[rev % orig.length] += 0.002f;
+                            normalizeInPlace(perturbed);
+                            batchVecs[b] = Arrays.copyOf(perturbed, perturbed.length);
+
+                            String esIdx = cfg.enableEs() ? ES_KNN_INDEX : EXT_KNN_INDEX;
+                            appendEsBulkDoc(
+                                esSb,
+                                esIdx,
+                                docId,
+                                batchTitles[b],
+                                data.categories()[docId],
+                                data.inStock()[docId],
+                                batchPrices[b],
+                                cfg.enableEs() ? batchVecs[b] : null
+                            );
+                        }
+
+                        // 1. Write batch to Elasticsearch (full vector doc for ES Native; vector-less doc for external_knn)
+                        String esUrl = esUrls.get((int) (batchCount % esUrls.size())) + "/_bulk";
+                        String esResp = httpRequest(http, "POST", esUrl, esSb.toString(), false);
+                        if (esResp.contains("\"errors\":true")) {
+                            throw new IllegalStateException("Live ES bulk upsert failed: " + esResp.substring(0, Math.min(300, esResp.length())));
+                        }
+
+                        // 2. Write batch to active external vector backend
+                        if (cfg.enableRedis()) {
+                            int rn = cfg.redisNodes().size();
+                            int[] perNodeCount = new int[rn];
+                            byte[] hsetCmd = ascii("HSET");
+                            byte[] extIdKey = ascii("ext_id");
+                            byte[] catKey = ascii("category");
+                            byte[] stockKey = ascii("in_stock");
+                            byte[] priceKey = ascii("price");
+                            byte[] embKey = ascii("embedding");
+                            byte[] trueBytes = ascii("true");
+                            byte[] falseBytes = ascii("false");
+                            for (int b = 0; b < batchSize; b++) {
+                                int docId = batchIds[b];
+                                int shard = (docEsShard != null && rn == cfg.shards()) ? docEsShard[docId] : (docId % rn);
+                                String idStr = Integer.toString(docId);
+                                writeRespCommand(
+                                    redisOuts[shard],
+                                    hsetCmd,
+                                    ascii("doc:" + idStr),
+                                    extIdKey,
+                                    ascii(idStr),
+                                    catKey,
+                                    ascii(data.categories()[docId]),
+                                    stockKey,
+                                    data.inStock()[docId] ? trueBytes : falseBytes,
+                                    priceKey,
+                                    ascii(Double.toString(batchPrices[b])),
+                                    embKey,
+                                    encodeFloatVectorLittleEndian(batchVecs[b])
+                                );
+                                perNodeCount[shard]++;
+                            }
+                            for (int n = 0; n < rn; n++) {
+                                if (perNodeCount[n] > 0) {
+                                    redisOuts[n].flush();
+                                    for (int r = 0; r < perNodeCount[n]; r++) {
+                                        Object reply = readRespValue(redisIns[n]);
+                                        if (reply instanceof RespError err) {
+                                            throw new IllegalStateException("Live Redis HSET failed: " + err.message());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (cfg.enableQdrant()) {
+                            int qn = cfg.qdrantUrls().size();
+                            StringBuilder[] perNode = new StringBuilder[qn];
+                            for (int b = 0; b < batchSize; b++) {
+                                int docId = batchIds[b];
+                                int shard = (docEsShard != null && qn == cfg.shards()) ? docEsShard[docId] : (docId % qn);
+                                if (perNode[shard] == null) {
+                                    perNode[shard] = new StringBuilder(8192).append("{\"points\":[");
+                                } else {
+                                    perNode[shard].append(',');
+                                }
+                                perNode[shard].append("{\"id\":").append(docId).append(",\"vector\":{\"embedding\":");
+                                appendFloatArrayJson(perNode[shard], batchVecs[b]);
+                                perNode[shard].append("},\"payload\":{\"ext_id\":")
+                                    .append(docId)
+                                    .append(",\"category\":\"")
+                                    .append(data.categories()[docId])
+                                    .append("\",\"in_stock\":")
+                                    .append(data.inStock()[docId])
+                                    .append(",\"price\":")
+                                    .append(batchPrices[b])
+                                    .append("}}");
+                            }
+                            for (int n = 0; n < qn; n++) {
+                                if (perNode[n] != null) {
+                                    perNode[n].append("]}");
+                                    httpRequest(
+                                        http,
+                                        "PUT",
+                                        cfg.qdrantUrls().get(n) + "/collections/" + QDRANT_COLLECTION + "/points?wait=false",
+                                        perNode[n].toString(),
+                                        false
+                                    );
+                                }
+                            }
+                        }
+                        if (cfg.enableMilvus()) {
+                            int mn = cfg.milvusUrls().size();
+                            StringBuilder[] perNode = new StringBuilder[mn];
+                            for (int b = 0; b < batchSize; b++) {
+                                int docId = batchIds[b];
+                                int shard = (docEsShard != null && mn == cfg.shards()) ? docEsShard[docId] : (docId % mn);
+                                if (perNode[shard] == null) {
+                                    perNode[shard] = new StringBuilder(8192)
+                                        .append("{\"collectionName\":\"")
+                                        .append(MILVUS_COLLECTION)
+                                        .append("\",\"data\":[");
+                                } else {
+                                    perNode[shard].append(',');
+                                }
+                                perNode[shard].append("{\"ext_id\":")
+                                    .append(docId)
+                                    .append(",\"category\":\"")
+                                    .append(data.categories()[docId])
+                                    .append("\",\"in_stock\":")
+                                    .append(data.inStock()[docId])
+                                    .append(",\"price\":")
+                                    .append(batchPrices[b])
+                                    .append(",\"embedding\":");
+                                appendFloatArrayJson(perNode[shard], batchVecs[b]);
+                                perNode[shard].append('}');
+                            }
+                            for (int n = 0; n < mn; n++) {
+                                if (perNode[n] != null) {
+                                    perNode[n].append("]}");
+                                    milvusPostJson(http, cfg.milvusUrls().get(n) + "/v2/vectordb/entities/upsert", perNode[n].toString());
+                                }
+                            }
+                        }
+                        if (cfg.enableVespa()) {
+                            boolean shardAligned = cfg.vespaShardAligned() && docEsShard != null;
+                            List<CompletableFuture<Void>> futs = new ArrayList<>(batchSize);
+                            for (int b = 0; b < batchSize; b++) {
+                                int docId = batchIds[b];
+                                String baseUrl;
+                                String schemaName;
+                                if (shardAligned) {
+                                    int shard = docEsShard[docId];
+                                    baseUrl = cfg.vespaUrls().get(shard % cfg.vespaUrls().size());
+                                    schemaName = VESPA_SCHEMA + "_" + shard;
+                                } else {
+                                    baseUrl = cfg.vespaUrls().get(docId % cfg.vespaUrls().size());
+                                    schemaName = VESPA_SCHEMA;
+                                }
+                                String docUrl = baseUrl + "/document/v1/" + VESPA_NAMESPACE + "/" + schemaName + "/docid/" + docId;
+                                String payload = buildVespaFeedDocJson(
+                                    docId,
+                                    data.categories()[docId],
+                                    data.inStock()[docId],
+                                    batchPrices[b],
+                                    batchVecs[b]
+                                );
+                                futs.add(sendVespaFeedWithRetry(vespaHttp, docUrl, payload, 0));
+                            }
+                            CompletableFuture.allOf(futs.toArray(new CompletableFuture<?>[0])).join();
+                        }
+
+                        totalWritten.addAndGet(batchSize);
+                        batchCount++;
+
+                        long elapsedNs = System.nanoTime() - tickStart;
+                        long sleepMs = (intervalNs - elapsedNs) / 1_000_000L;
+                        if (sleepMs > 0 && running.get()) {
+                            Thread.sleep(sleepMs);
+                        }
+                    }
+                } catch (InterruptedException ie) {
+                    if (running.get()) {
+                        failure.compareAndSet(null, ie);
+                    }
+                } catch (Throwable ex) {
+                    if (running.get()) {
+                        failure.compareAndSet(null, ex);
+                    }
+                } finally {
+                    if (redisSockets != null) {
+                        for (Socket s : redisSockets) {
+                            if (s != null) {
+                                try {
+                                    s.close();
+                                } catch (IOException ignored) {}
+                            }
+                        }
+                    }
+                }
+            }, "bench-live-writer");
+            t.setDaemon(true);
+            t.start();
+            return new LiveWriteDriver(running, totalWritten, failure, t);
+        }
+    }
 
     private static LatencyStats measureWorkload(
         String scenario,
@@ -2890,9 +4651,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String searchPath,
         String[] bodies,
         int concurrency,
-        int totalRequests
+        int minRequests,
+        double minDurationSec
     ) throws Exception {
-        WorkloadRun run = runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, engine);
+        WorkloadRun run = runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, minRequests, minDurationSec, engine);
         long[] latenciesNs = run.latenciesNs();
         long elapsedNs = run.elapsedNs();
 
@@ -2902,14 +4664,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sumNs += l;
         }
         double elapsedSec = nanosToSec(elapsedNs);
-        double qps = totalRequests / elapsedSec;
+        double qps = latenciesNs.length / elapsedSec;
         double avgMs = (sumNs / latenciesNs.length) / 1_000_000.0;
         double p50Ms = percentileMs(latenciesNs, 0.50);
         double p95Ms = percentileMs(latenciesNs, 0.95);
         double p99Ms = percentileMs(latenciesNs, 0.99);
         double maxMs = latenciesNs[latenciesNs.length - 1] / 1_000_000.0;
 
-        return new LatencyStats(scenario, engine, concurrency, totalRequests, elapsedSec, qps, avgMs, p50Ms, p95Ms, p99Ms, maxMs);
+        return new LatencyStats(scenario, engine, concurrency, latenciesNs.length, elapsedSec, qps, avgMs, p50Ms, p95Ms, p99Ms, maxMs);
     }
 
     private static long[] runWorkload(
@@ -2924,7 +4686,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         if (totalRequests <= 0) {
             return new long[0];
         }
-        return runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, engine).latenciesNs();
+        return runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, 0.0, engine).latenciesNs();
     }
 
     private static WorkloadRun runWorkloadTimed(
@@ -2933,10 +4695,11 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String searchPath,
         String[] bodies,
         int concurrency,
-        int totalRequests,
+        int minRequests,
+        double minDurationSec,
         String engine
     ) throws Exception {
-        long[] latencies = new long[totalRequests];
+        long minDurationNs = (long) (minDurationSec * 1_000_000_000.0);
         AtomicInteger cursor = new AtomicInteger(0);
         URI[] uris = new URI[esUrls.size()];
         for (int i = 0; i < esUrls.size(); i++) {
@@ -2947,14 +4710,21 @@ public final class ExternalVsEsKnnLocalBenchmark {
         AtomicLong startNs = new AtomicLong();
         AtomicLong endNs = new AtomicLong();
         CyclicBarrier startBarrier = new CyclicBarrier(concurrency, () -> startNs.set(System.nanoTime()));
+        long[][] perWorker = new long[concurrency][];
+        int[] perWorkerLen = new int[concurrency];
         try {
             List<Callable<Void>> workers = new ArrayList<>(concurrency);
             for (int w = 0; w < concurrency; w++) {
+                final int workerIdx = w;
                 workers.add(() -> {
+                    long[] local = new long[Math.max(64, (minRequests / Math.max(1, concurrency)) * 2 + 64)];
+                    int localLen = 0;
                     startBarrier.await(30, TimeUnit.SECONDS);
                     while (true) {
                         int idx = cursor.getAndIncrement();
-                        if (idx >= totalRequests) {
+                        if (idx >= minRequests && (minDurationNs <= 0L || (System.nanoTime() - startNs.get()) >= minDurationNs)) {
+                            perWorker[workerIdx] = local;
+                            perWorkerLen[workerIdx] = localLen;
                             return null;
                         }
                         String body = bodies[idx % bodies.length];
@@ -2987,7 +4757,10 @@ public final class ExternalVsEsKnnLocalBenchmark {
                                 "Degraded, failed-shard, or timed-out search response (" + engine + "): " + respBody
                             );
                         }
-                        latencies[idx] = dt;
+                        if (localLen == local.length) {
+                            local = Arrays.copyOf(local, local.length * 2);
+                        }
+                        local[localLen++] = dt;
                     }
                 });
             }
@@ -3000,6 +4773,18 @@ public final class ExternalVsEsKnnLocalBenchmark {
             pool.shutdown();
             if (pool.awaitTermination(5, TimeUnit.SECONDS) == false) {
                 pool.shutdownNow();
+            }
+        }
+        int totalLen = 0;
+        for (int len : perWorkerLen) {
+            totalLen += len;
+        }
+        long[] latencies = new long[totalLen];
+        int pos = 0;
+        for (int w = 0; w < concurrency; w++) {
+            if (perWorkerLen[w] > 0) {
+                System.arraycopy(perWorker[w], 0, latencies, pos, perWorkerLen[w]);
+                pos += perWorkerLen[w];
             }
         }
         return new WorkloadRun(latencies, Math.max(1L, endNs.get() - startNs.get()));
@@ -3116,14 +4901,21 @@ public final class ExternalVsEsKnnLocalBenchmark {
         );
         System.out.printf(
             Locale.ROOT,
-            "  HNSW Parity     : M=%d | ef_construction=%d | ef_search=%d (ES num_candidates == Redis EF_RUNTIME == Vespa targetHits+exploreAdditionalHits)%n",
+            "  HNSW Parity     : M=%d | ef_construction=%d | ef_search=%d (ES num_candidates == Redis EF_RUNTIME == Vespa == Qdrant hnsw_ef == Milvus ef)%n",
             cfg.hnswM(),
             cfg.efConstruction(),
             cfg.efSearch()
         );
         int esNodeCount = Math.max(1, cfg.externalEsUrls().size());
         StringBuilder topo = new StringBuilder();
-        topo.append(esNodeCount).append(" ES node(s) x ").append(cfg.shards()).append(" shard(s) (1 seg/shard)");
+        topo.append(esNodeCount)
+            .append(" ES node(s) x ")
+            .append(cfg.shards())
+            .append(" shard(s) (")
+            .append(cfg.forceMerge() ? "1 seg/shard" : "multi-seg")
+            .append(", ")
+            .append(cfg.esProcessors())
+            .append(" CPU/node)");
         if (cfg.enableRedis()) {
             topo.append(" | ").append(cfg.redisNodes().size()).append(" Redis shard(s)");
         }
@@ -3134,16 +4926,24 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .append(cfg.vespaVectorEncoding().getValue())
                 .append(')');
         }
+        if (cfg.enableQdrant()) {
+            topo.append(" | ").append(cfg.qdrantUrls().size()).append(" Qdrant shard(s)");
+        }
+        if (cfg.enableMilvus()) {
+            topo.append(" | ").append(cfg.milvusUrls().size()).append(" Milvus shard(s)");
+        }
         System.out.printf(Locale.ROOT, "  Topology        : %s%n", topo);
         if (cfg.cpuPinInfo() != null && cfg.cpuPinInfo().isBlank() == false) {
             System.out.printf(Locale.ROOT, "  CPU Pinning     : %s%n", cfg.cpuPinInfo());
         }
         System.out.printf(
             Locale.ROOT,
-            "  Load Config     : warmup=%d | measure=%d reqs/cell | concurrency=%s%n",
+            "  Load Config     : warmup=%d | measure=%d reqs/cell | concurrency=%s | live_writes=%d/s | tls=%s%n",
             cfg.warmupIters(),
             cfg.measureIters(),
-            Arrays.toString(cfg.concurrencies())
+            Arrays.toString(cfg.concurrencies()),
+            cfg.liveWriteRate(),
+            cfg.tlsCaCert() != null
         );
         System.out.println("========================================================================================================");
     }
@@ -3162,7 +4962,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 humanBytes(s.esKnnStoreBytes())
             );
         }
-        if (cfg.enableRedis() || cfg.enableVespa()) {
+        if (cfg.anyExternal()) {
             System.out.printf(
                 Locale.ROOT,
                 "  %-32s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
@@ -3191,6 +4991,26 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 s.vespaIndexSec(),
                 s.vespaUsedMemoryBytes() > 0 ? humanBytes(s.vespaUsedMemoryBytes()) : "n/a",
                 s.vespaAllocatedMemoryBytes() > 0 ? humanBytes(s.vespaAllocatedMemoryBytes()) : "n/a"
+            );
+        }
+        if (cfg.enableQdrant()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : index=%.2fs | Qdrant allocated=%s | Qdrant RSS=%s%n",
+                "Qdrant HNSW (" + QDRANT_COLLECTION + ")",
+                s.qdrantIndexSec(),
+                s.qdrantUsedMemoryBytes() > 0 ? humanBytes(s.qdrantUsedMemoryBytes()) : "n/a",
+                s.qdrantRssMemoryBytes() > 0 ? humanBytes(s.qdrantRssMemoryBytes()) : "n/a"
+            );
+        }
+        if (cfg.enableMilvus()) {
+            System.out.printf(
+                Locale.ROOT,
+                "  %-32s : index=%.2fs | Milvus Go alloc=%s | Milvus RSS=%s%n",
+                "Milvus HNSW (" + MILVUS_COLLECTION + ")",
+                s.milvusIndexSec(),
+                s.milvusUsedMemoryBytes() > 0 ? humanBytes(s.milvusUsedMemoryBytes()) : "n/a",
+                s.milvusRssMemoryBytes() > 0 ? humanBytes(s.milvusRssMemoryBytes()) : "n/a"
             );
         }
     }
@@ -3300,8 +5120,14 @@ public final class ExternalVsEsKnnLocalBenchmark {
             b.field("vespa_nodes", cfg.enableVespa() ? cfg.vespaUrls().size() : 0);
             b.field("vespa_shard_aligned", cfg.vespaShardAligned());
             b.field("vespa_vector_encoding", cfg.vespaVectorEncoding().getValue());
+            b.field("qdrant_nodes", cfg.enableQdrant() ? cfg.qdrantUrls().size() : 0);
+            b.field("milvus_nodes", cfg.enableMilvus() ? cfg.milvusUrls().size() : 0);
             b.field("channels_per_node", cfg.channelsPerNode());
+            b.field("es_label", cfg.esLabel());
             b.field("es_processors", cfg.esProcessors());
+            b.field("force_merge", cfg.forceMerge());
+            b.field("live_write_rate", cfg.liveWriteRate());
+            b.field("tls_enabled", cfg.tlsCaCert() != null);
             b.field("cpu_pin_info", cfg.cpuPinInfo());
             b.endObject();
 
@@ -3319,6 +5145,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
             b.field("vespa_index_sec", round(idx.vespaIndexSec(), 3));
             b.field("vespa_used_memory_bytes", idx.vespaUsedMemoryBytes());
             b.field("vespa_allocated_memory_bytes", idx.vespaAllocatedMemoryBytes());
+            b.field("qdrant_index_sec", round(idx.qdrantIndexSec(), 3));
+            b.field("qdrant_used_memory_bytes", idx.qdrantUsedMemoryBytes());
+            b.field("qdrant_rss_memory_bytes", idx.qdrantRssMemoryBytes());
+            b.field("milvus_index_sec", round(idx.milvusIndexSec(), 3));
+            b.field("milvus_used_memory_bytes", idx.milvusUsedMemoryBytes());
+            b.field("milvus_rss_memory_bytes", idx.milvusRssMemoryBytes());
             b.endObject();
 
             b.startObject("recall");
@@ -3329,6 +5161,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
             b.field("vespa_recall_at_10", round(recall.vespaRecallAt10(), 6));
             b.field("vespa_max_score_delta", round(recall.vespaMaxScoreDelta(), 9));
             b.field("vespa_overlapping_pairs", recall.vespaOverlappingPairs());
+            b.field("qdrant_recall_at_10", round(recall.qdrantRecallAt10(), 6));
+            b.field("qdrant_max_score_delta", round(recall.qdrantMaxScoreDelta(), 9));
+            b.field("qdrant_overlapping_pairs", recall.qdrantOverlappingPairs());
+            b.field("milvus_recall_at_10", round(recall.milvusRecallAt10(), 6));
+            b.field("milvus_max_score_delta", round(recall.milvusMaxScoreDelta(), 9));
+            b.field("milvus_overlapping_pairs", recall.milvusOverlappingPairs());
             if (recall.byEngine().isEmpty() == false) {
                 b.startObject("by_engine");
                 for (Map.Entry<String, EngineRecall> entry : recall.byEngine().entrySet()) {

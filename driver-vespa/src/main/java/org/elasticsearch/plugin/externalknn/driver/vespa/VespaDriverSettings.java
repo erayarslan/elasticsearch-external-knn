@@ -16,87 +16,38 @@
 
 package org.elasticsearch.plugin.externalknn.driver.vespa;
 
-import org.elasticsearch.common.settings.SecureSetting;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Setting.Property;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
 
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 
 /**
  * Affix-scoped provider settings ({@code external_knn.providers.<name>.*}) for the self-hosted Vespa driver.
+ * Shared HTTP transport settings ({@code endpoints}, {@code http_version}, {@code connect_timeout},
+ * {@code max_concurrent_requests}, {@code auth_header}, {@code auth_scheme}, {@code api_key},
+ * {@code tls.ca_cert}) are registered once by {@link ExternalKnnSettings}.
  */
 public final class VespaDriverSettings {
 
-    public static final int MAX_CONFIGURED_ENDPOINTS = 256;
+    public static final int MAX_CONFIGURED_ENDPOINTS = ExternalKnnSettings.MAX_HTTP_ENDPOINTS;
     private static final String PREFIX = ExternalKnnSettings.PROVIDERS_PREFIX;
-    private static final Set<String> RESTRICTED_HTTP_HEADERS = Set.of(
-        "connection",
-        "content-length",
-        "expect",
-        "host",
-        "upgrade",
-        "content-type",
-        "accept",
-        "transfer-encoding",
-        "date"
-    );
+    private static final List<String> DEFAULT_ENDPOINTS = List.of("http://127.0.0.1:8080");
 
-    /**
-     * List of Vespa stateless container HTTP/HTTPS base URLs (e.g. {@code ["http://vespa-01:8080"]}).
-     */
-    public static final AffixSetting<List<String>> ENDPOINTS = Setting.affixKeySetting(
-        PREFIX,
-        "endpoints",
-        key -> Setting.listSetting(key, List.of("http://127.0.0.1:8080"), spec -> {
-            VespaEndpoint.parse(spec);
-            return spec.trim();
-        }, list -> {
-            if (list.isEmpty()) {
-                throw new IllegalArgumentException(key + " must contain at least one Vespa endpoint URL");
-            }
-            if (list.size() > MAX_CONFIGURED_ENDPOINTS) {
-                throw new IllegalArgumentException(key + " exceeds maximum size [" + MAX_CONFIGURED_ENDPOINTS + "]");
-            }
-        }, Property.NodeScope, Property.Dynamic)
-    );
-
-    public static final AffixSetting<VespaHttpVersion> HTTP_VERSION = Setting.affixKeySetting(
-        PREFIX,
-        "http_version",
-        key -> new Setting<>(
-            key,
-            VespaHttpVersion.HTTP_2.getValue(),
-            VespaHttpVersion::fromString,
-            Property.NodeScope,
-            Property.Dynamic
-        )
-    );
-
-    public static final AffixSetting<TimeValue> CONNECT_TIMEOUT = Setting.affixKeySetting(
-        PREFIX,
-        "connect_timeout",
-        key -> Setting.timeSetting(
-            key,
-            TimeValue.timeValueSeconds(2),
-            TimeValue.timeValueMillis(100),
-            TimeValue.timeValueSeconds(60),
-            Property.NodeScope,
-            Property.Dynamic
-        )
-    );
-
-    public static final AffixSetting<Integer> MAX_CONCURRENT_REQUESTS = Setting.affixKeySetting(
-        PREFIX,
-        "max_concurrent_requests",
-        key -> Setting.intSetting(key, 256, 1, 4096, Property.NodeScope, Property.Dynamic)
-    );
+    // Shared HTTP transport setting aliases (registered centrally in ExternalKnnSettings)
+    public static final AffixSetting<List<String>> ENDPOINTS = ExternalKnnSettings.PROVIDER_ENDPOINTS;
+    public static final AffixSetting<String> HTTP_VERSION = ExternalKnnSettings.PROVIDER_HTTP_VERSION;
+    public static final AffixSetting<TimeValue> CONNECT_TIMEOUT = ExternalKnnSettings.PROVIDER_CONNECT_TIMEOUT;
+    public static final AffixSetting<Integer> MAX_CONCURRENT_REQUESTS = ExternalKnnSettings.PROVIDER_MAX_CONCURRENT_REQUESTS;
+    public static final AffixSetting<String> AUTH_HEADER = ExternalKnnSettings.PROVIDER_AUTH_HEADER;
+    public static final AffixSetting<String> AUTH_SCHEME = ExternalKnnSettings.PROVIDER_AUTH_SCHEME;
+    public static final AffixSetting<SecureString> API_KEY = ExternalKnnSettings.PROVIDER_API_KEY;
+    public static final AffixSetting<SecureString> TLS_CA_CERT = ExternalKnnSettings.PROVIDER_TLS_CA_CERT;
 
     public static final AffixSetting<String> RANKING_PROFILE = Setting.affixKeySetting(
         PREFIX,
@@ -179,121 +130,58 @@ public final class VespaDriverSettings {
         )
     );
 
-    /**
-     * HTTP request header used when {@link #API_KEY} is set in the Elasticsearch keystore
-     * (defaults to {@code Authorization}).
-     */
-    public static final AffixSetting<String> AUTH_HEADER = Setting.affixKeySetting(
-        PREFIX,
-        "auth_header",
-        key -> new Setting<>(key, "Authorization", value -> {
-            if (value == null || value.isBlank()) {
-                throw new IllegalArgumentException(key + " must not be blank");
-            }
-            String trimmed = value.trim();
-            validateHttpHeaderName(key, trimmed);
-            return trimmed;
-        }, Property.NodeScope, Property.Dynamic)
-    );
-
-    /**
-     * Optional scheme prefix prepended before {@link #API_KEY} (default {@code "Bearer"};
-     * set to empty string {@code ""} for raw API-key headers such as {@code X-Api-Key}).
-     */
-    public static final AffixSetting<String> AUTH_SCHEME = Setting.affixKeySetting(
-        PREFIX,
-        "auth_scheme",
-        key -> new Setting<>(key, "Bearer", value -> {
-            if (value == null || value.isBlank()) {
-                return "";
-            }
-            String trimmed = value.trim();
-            for (int i = 0; i < trimmed.length(); i++) {
-                char c = trimmed.charAt(i);
-                if (c <= 0x20 || c >= 0x7f) {
-                    throw new IllegalArgumentException(key + " must not contain whitespace or non-ASCII/control characters");
-                }
-            }
-            return trimmed;
-        }, Property.NodeScope, Property.Dynamic)
-    );
-
-    /**
-     * Optional Bearer token or API key stored securely in the Elasticsearch keystore.
-     */
-    public static final AffixSetting<SecureString> API_KEY = Setting.affixKeySetting(
-        PREFIX,
-        "api_key",
-        key -> SecureSetting.secureString(key, null)
-    );
-
-    /**
-     * Optional PEM-encoded X.509 CA certificate (or bundle) stored in the Elasticsearch keystore
-     * for verifying self-hosted HTTPS Vespa containers without requiring filesystem entitlements.
-     */
-    public static final AffixSetting<SecureString> TLS_CA_CERT = Setting.affixKeySetting(
-        PREFIX,
-        "tls.ca_cert",
-        key -> SecureSetting.secureString(key, null)
-    );
-
-    private static void validateHttpHeaderName(String settingName, String headerName) {
-        if (headerName.length() > 128) {
-            throw new IllegalArgumentException(settingName + " exceeds max length [128]");
-        }
-        for (int i = 0; i < headerName.length(); i++) {
-            char c = headerName.charAt(i);
-            boolean allowed = (c >= 'a' && c <= 'z')
-                || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9')
-                || c == '-'
-                || c == '_';
-            if (allowed == false) {
-                throw new IllegalArgumentException(settingName + " contains invalid HTTP header character [" + c + "]");
-            }
-        }
-        if (RESTRICTED_HTTP_HEADERS.contains(headerName.toLowerCase(Locale.ROOT))) {
-            throw new IllegalArgumentException(settingName + " must not use restricted HTTP header [" + headerName + "]");
-        }
-    }
-
     private VespaDriverSettings() {}
 
+    public static List<String> resolveEndpoints(String providerName, Settings settings) {
+        Setting<List<String>> concrete = ENDPOINTS.getConcreteSettingForNamespace(providerName);
+        if (concrete.exists(settings) == false) {
+            return DEFAULT_ENDPOINTS;
+        }
+        List<String> configured = concrete.get(settings);
+        if (configured.isEmpty()) {
+            throw new IllegalArgumentException("Provider [" + providerName + "]: vespa endpoints must not be empty");
+        }
+        return configured;
+    }
+
+    public static VespaHttpVersion resolveHttpVersion(String providerName, Settings settings) {
+        return VespaHttpVersion.fromString(HTTP_VERSION.getConcreteSettingForNamespace(providerName).get(settings));
+    }
+
+    public static String resolveAuthHeader(String providerName, Settings settings) {
+        String configured = AUTH_HEADER.getConcreteSettingForNamespace(providerName).get(settings);
+        return configured.isEmpty() ? "Authorization" : configured;
+    }
+
+    public static String resolveAuthScheme(String providerName, Settings settings) {
+        Setting<String> concrete = AUTH_SCHEME.getConcreteSettingForNamespace(providerName);
+        return concrete.exists(settings) ? concrete.get(settings) : "Bearer";
+    }
+
+    /**
+     * Returns Vespa-specific settings only (shared HTTP transport settings are registered once in {@link ExternalKnnSettings}).
+     */
     public static List<Setting<?>> allSettings() {
         return List.of(
-            ENDPOINTS,
-            HTTP_VERSION,
-            CONNECT_TIMEOUT,
-            MAX_CONCURRENT_REQUESTS,
             RANKING_PROFILE,
             QUERY_TENSOR,
             SUMMARY,
             ALLOW_PARTIAL_COVERAGE,
             SCORE_MODE,
             VECTOR_ENCODING,
-            TARGET_HITS_MODE,
-            AUTH_HEADER,
-            AUTH_SCHEME,
-            API_KEY,
-            TLS_CA_CERT
+            TARGET_HITS_MODE
         );
     }
 
     public static List<AffixSetting<?>> dynamicAffixSettings() {
         return List.of(
-            ENDPOINTS,
-            HTTP_VERSION,
-            CONNECT_TIMEOUT,
-            MAX_CONCURRENT_REQUESTS,
             RANKING_PROFILE,
             QUERY_TENSOR,
             SUMMARY,
             ALLOW_PARTIAL_COVERAGE,
             SCORE_MODE,
             VECTOR_ENCODING,
-            TARGET_HITS_MODE,
-            AUTH_HEADER,
-            AUTH_SCHEME
+            TARGET_HITS_MODE
         );
     }
 }

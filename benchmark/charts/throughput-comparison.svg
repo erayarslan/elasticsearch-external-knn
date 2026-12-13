@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 495" width="1120" height="495" role="img" aria-label="Search Throughput Comparison: Coordinator vs Shard Mode (Concurrency 8)">
-  <title>Search Throughput Comparison: Coordinator vs Shard Mode (Concurrency 8)</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 520" width="1480" height="520" role="img" aria-label="Production Search Throughput (QPS) at Concurrency 32: 5 Engines + Compute-Matched ES">
+  <title>Production Search Throughput (QPS) at Concurrency 32: 5 Engines + Compute-Matched ES</title>
   <defs>
     <style>
       .title { font: 700 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
@@ -8,131 +8,225 @@
       .panel-sub { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
       .axis-label { font: 600 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
       .tick { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
-      .cat { font: 600 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
-      .cat-sub { font: 400 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
-      .val { font: 700 9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .cat { font: 600 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .cat-sub { font: 400 9.2px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+      .val { font: 700 7.6px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
       .val-muted { font: 600 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
-      .legend { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .legend { font: 600 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
       .badge { font: 700 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #ffffff; }
       .footnote { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
     </style>
   </defs>
-  <rect x="0.5" y="0.5" width="1119" height="494" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="560.0" y="34" text-anchor="middle" class="title">Search Throughput (QPS) — Coordinator vs. Shard Mode (Concurrency 8)</text>
-  <text x="560.0" y="54" text-anchor="middle" class="subtitle">50,000 docs × 384d FLOAT32 · M=16, ef_construction=200, ef_search=100 · 3 ES shards (2 CPU/node) · Recall@10=100% across all 6 modes</text>
-  <rect x="262.5" y="69.0" width="12" height="12" rx="3" fill="#2563eb"/>
-  <text x="279.5" y="79.0" class="legend">Elasticsearch Native</text>
-  <rect x="444.5" y="69.0" width="12" height="12" rx="3" fill="#dc2626"/>
-  <text x="461.5" y="79.0" class="legend">ES + Redis (external_knn)</text>
-  <rect x="662.0" y="69.0" width="12" height="12" rx="3" fill="#059669"/>
-  <text x="679.0" y="79.0" class="legend">ES + Vespa (external_knn)</text>
-  <rect x="20" y="96" width="530" height="360" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="38" y="122" class="panel-title">Coordinator Mode (2-Hop Global Top-k)</text>
-  <text x="38" y="139" class="panel-sub">Async non-blocking rewrite on ES coordinator; Murmur3 VLong slices to shards</text>
-  <line x1="74.0" y1="404.0" x2="532.0" y2="404.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="66.0" y="408.0" text-anchor="end" class="tick">0</text>
-  <line x1="74.0" y1="342.5" x2="532.0" y2="342.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="66.0" y="346.5" text-anchor="end" class="tick">400</text>
-  <line x1="74.0" y1="281.0" x2="532.0" y2="281.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="66.0" y="285.0" text-anchor="end" class="tick">800</text>
-  <line x1="74.0" y1="219.5" x2="532.0" y2="219.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="66.0" y="223.5" text-anchor="end" class="tick">1200</text>
-  <line x1="74.0" y1="158.0" x2="532.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="66.0" y="162.0" text-anchor="end" class="tick">1600</text>
-  <text x="36.0" y="281.0" text-anchor="middle" transform="rotate(-90 36.0 281.0)" class="axis-label">Throughput (QPS) — Higher is Better</text>
-  <text x="119.8" y="422.0" text-anchor="middle" class="cat">Pure KNN</text>
-  <text x="119.8" y="436.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="82.2" y="258.8" width="21.0" height="145.2" rx="3" fill="#2563eb"/>
-  <text x="92.8" y="253.8" text-anchor="middle" class="val">945</text>
-  <rect x="109.3" y="247.8" width="21.0" height="156.2" rx="3" fill="#dc2626"/>
-  <text x="119.8" y="242.8" text-anchor="middle" class="val">1016</text>
-  <rect x="136.3" y="321.9" width="21.0" height="82.1" rx="3" fill="#059669"/>
-  <text x="146.8" y="316.9" text-anchor="middle" class="val">534</text>
-  <text x="211.4" y="422.0" text-anchor="middle" class="cat">High-K KNN</text>
-  <text x="211.4" y="436.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="173.8" y="264.1" width="21.0" height="139.9" rx="3" fill="#2563eb"/>
-  <text x="184.4" y="259.1" text-anchor="middle" class="val">910</text>
-  <rect x="200.9" y="241.0" width="21.0" height="163.0" rx="3" fill="#dc2626"/>
-  <text x="211.4" y="236.0" text-anchor="middle" class="val">1060</text>
-  <rect x="227.9" y="320.4" width="21.0" height="83.6" rx="3" fill="#059669"/>
-  <text x="238.4" y="315.4" text-anchor="middle" class="val">544</text>
-  <text x="303.0" y="422.0" text-anchor="middle" class="cat">Filtered 10%</text>
-  <text x="303.0" y="436.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
-  <rect x="265.4" y="258.0" width="21.0" height="146.0" rx="3" fill="#2563eb"/>
-  <text x="276.0" y="253.0" text-anchor="middle" class="val">949</text>
-  <rect x="292.5" y="279.1" width="21.0" height="124.9" rx="3" fill="#dc2626"/>
-  <text x="303.0" y="274.1" text-anchor="middle" class="val">812</text>
-  <rect x="319.5" y="332.0" width="21.0" height="72.0" rx="3" fill="#059669"/>
-  <text x="330.0" y="327.0" text-anchor="middle" class="val">468</text>
-  <text x="394.6" y="422.0" text-anchor="middle" class="cat">Hybrid</text>
-  <text x="394.6" y="436.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="357.0" y="310.0" width="21.0" height="94.0" rx="3" fill="#2563eb"/>
-  <text x="367.6" y="305.0" text-anchor="middle" class="val">612</text>
-  <rect x="384.1" y="274.8" width="21.0" height="129.2" rx="3" fill="#dc2626"/>
-  <text x="394.6" y="269.8" text-anchor="middle" class="val">840</text>
-  <rect x="411.1" y="326.2" width="21.0" height="77.8" rx="3" fill="#059669"/>
-  <text x="421.6" y="321.2" text-anchor="middle" class="val">506</text>
-  <text x="486.2" y="422.0" text-anchor="middle" class="cat">Hybrid Full</text>
-  <text x="486.2" y="436.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="448.6" y="318.4" width="21.0" height="85.6" rx="3" fill="#2563eb"/>
-  <text x="459.2" y="313.4" text-anchor="middle" class="val">557</text>
-  <rect x="475.7" y="299.5" width="21.0" height="104.5" rx="3" fill="#dc2626"/>
-  <text x="486.2" y="294.5" text-anchor="middle" class="val">679</text>
-  <rect x="502.7" y="326.7" width="21.0" height="77.3" rx="3" fill="#059669"/>
-  <text x="513.2" y="321.7" text-anchor="middle" class="val">503</text>
-  <rect x="570" y="96" width="530" height="360" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="588" y="122" class="panel-title">Shard Mode (1-Hop Shard-Local)</text>
-  <text x="588" y="139" class="panel-sub">Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned Redis/Vespa RPC per ES shard</text>
-  <line x1="624.0" y1="404.0" x2="1082.0" y2="404.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="616.0" y="408.0" text-anchor="end" class="tick">0</text>
-  <line x1="624.0" y1="342.5" x2="1082.0" y2="342.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="616.0" y="346.5" text-anchor="end" class="tick">400</text>
-  <line x1="624.0" y1="281.0" x2="1082.0" y2="281.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="616.0" y="285.0" text-anchor="end" class="tick">800</text>
-  <line x1="624.0" y1="219.5" x2="1082.0" y2="219.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="616.0" y="223.5" text-anchor="end" class="tick">1200</text>
-  <line x1="624.0" y1="158.0" x2="1082.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="616.0" y="162.0" text-anchor="end" class="tick">1600</text>
-  <text x="586.0" y="281.0" text-anchor="middle" transform="rotate(-90 586.0 281.0)" class="axis-label">Throughput (QPS) — Higher is Better</text>
-  <text x="669.8" y="422.0" text-anchor="middle" class="cat">Pure KNN</text>
-  <text x="669.8" y="436.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="632.2" y="240.5" width="21.0" height="163.5" rx="3" fill="#2563eb"/>
-  <text x="642.8" y="235.5" text-anchor="middle" class="val">1063</text>
-  <rect x="659.3" y="262.3" width="21.0" height="141.7" rx="3" fill="#dc2626"/>
-  <text x="669.8" y="257.3" text-anchor="middle" class="val">922</text>
-  <rect x="686.3" y="344.7" width="21.0" height="59.3" rx="3" fill="#059669"/>
-  <text x="696.8" y="339.7" text-anchor="middle" class="val">386</text>
-  <text x="761.4" y="422.0" text-anchor="middle" class="cat">High-K KNN</text>
-  <text x="761.4" y="436.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="723.8" y="228.4" width="21.0" height="175.6" rx="3" fill="#2563eb"/>
-  <text x="734.4" y="223.4" text-anchor="middle" class="val">1142</text>
-  <rect x="750.9" y="291.5" width="21.0" height="112.5" rx="3" fill="#dc2626"/>
-  <text x="761.4" y="286.5" text-anchor="middle" class="val">732</text>
-  <rect x="777.9" y="348.8" width="21.0" height="55.2" rx="3" fill="#059669"/>
-  <text x="788.4" y="343.8" text-anchor="middle" class="val">359</text>
-  <text x="853.0" y="422.0" text-anchor="middle" class="cat">Filtered 10%</text>
-  <text x="853.0" y="436.0" text-anchor="middle" class="cat-sub">cat_0, k=10</text>
-  <rect x="815.4" y="267.1" width="21.0" height="136.9" rx="3" fill="#2563eb"/>
-  <text x="826.0" y="262.1" text-anchor="middle" class="val">890</text>
-  <rect x="842.5" y="270.8" width="21.0" height="133.2" rx="3" fill="#dc2626"/>
-  <text x="853.0" y="265.8" text-anchor="middle" class="val">866</text>
-  <rect x="869.5" y="351.9" width="21.0" height="52.1" rx="3" fill="#059669"/>
-  <text x="880.0" y="346.9" text-anchor="middle" class="val">339</text>
-  <text x="944.6" y="422.0" text-anchor="middle" class="cat">Hybrid</text>
-  <text x="944.6" y="436.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="907.0" y="282.2" width="21.0" height="121.8" rx="3" fill="#2563eb"/>
-  <text x="917.6" y="277.2" text-anchor="middle" class="val">792</text>
-  <rect x="934.1" y="295.7" width="21.0" height="108.3" rx="3" fill="#dc2626"/>
-  <text x="944.6" y="290.7" text-anchor="middle" class="val">704</text>
-  <rect x="961.1" y="345.7" width="21.0" height="58.3" rx="3" fill="#059669"/>
-  <text x="971.6" y="340.7" text-anchor="middle" class="val">379</text>
-  <text x="1036.2" y="422.0" text-anchor="middle" class="cat">Hybrid Full</text>
-  <text x="1036.2" y="436.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="998.6" y="288.5" width="21.0" height="115.5" rx="3" fill="#2563eb"/>
-  <text x="1009.2" y="283.5" text-anchor="middle" class="val">751</text>
-  <rect x="1025.7" y="318.3" width="21.0" height="85.7" rx="3" fill="#dc2626"/>
-  <text x="1036.2" y="313.3" text-anchor="middle" class="val">558</text>
-  <rect x="1052.7" y="348.0" width="21.0" height="56.0" rx="3" fill="#059669"/>
-  <text x="1063.2" y="343.0" text-anchor="middle" class="val">364</text>
-  <text x="560.0" y="481" text-anchor="middle" class="footnote">Identical ES cosine score parity verified on all 50 unseen queries: max |Δscore| = 1.0e-07 (Redis), 1.0e-07 (Vespa), zero X-External-Knn-Degraded headers.</text>
+  <rect x="0.5" y="0.5" width="1479" height="519" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="740.0" y="34" text-anchor="middle" class="title">Production Search Throughput (QPS) — Coordinator vs. Shard Mode (Concurrency 32)</text>
+  <text x="740.0" y="54" text-anchor="middle" class="subtitle">250,000 docs × 768d FLOAT32 · M=16, ef_construction=100, ef_search=100 · Multi-segment ES · HTTPS/HTTP2 TLS · Redis AOF everysec · 60 live writes/s · Recall@10=100%</text>
+  <rect x="399.8" y="69.0" width="12" height="12" rx="3" fill="#1e293b"/>
+  <text x="416.8" y="79.0" class="legend">ES Native (6c)</text>
+  <rect x="529.6" y="69.0" width="12" height="12" rx="3" fill="#64748b"/>
+  <text x="546.6" y="79.0" class="legend">ES Matched (12c)</text>
+  <rect x="672.8" y="69.0" width="12" height="12" rx="3" fill="#dc2626"/>
+  <text x="689.8" y="79.0" class="legend">ES + Redis</text>
+  <rect x="775.8" y="69.0" width="12" height="12" rx="3" fill="#2563eb"/>
+  <text x="792.8" y="79.0" class="legend">ES + Qdrant</text>
+  <rect x="885.5" y="69.0" width="12" height="12" rx="3" fill="#f59e0b"/>
+  <text x="902.5" y="79.0" class="legend">ES + Milvus</text>
+  <rect x="995.2" y="69.0" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="1012.2" y="79.0" class="legend">ES + Vespa</text>
+  <rect x="20" y="96" width="710" height="382" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="122" class="panel-title">Coordinator Mode (2-Hop Global Top-k; Vespa 3-Hop)</text>
+  <text x="38" y="139" class="panel-sub">ES Base=6c vs ES Matched=12c vs External=6c ES + 6c Vector (12c total)</text>
+  <line x1="72.0" y1="428.0" x2="718.0" y2="428.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="64.0" y="432.0" text-anchor="end" class="tick">0</text>
+  <line x1="72.0" y1="360.5" x2="718.0" y2="360.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="64.0" y="364.5" text-anchor="end" class="tick">350</text>
+  <line x1="72.0" y1="293.0" x2="718.0" y2="293.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="64.0" y="297.0" text-anchor="end" class="tick">700</text>
+  <line x1="72.0" y1="225.5" x2="718.0" y2="225.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="64.0" y="229.5" text-anchor="end" class="tick">1050</text>
+  <line x1="72.0" y1="158.0" x2="718.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="64.0" y="162.0" text-anchor="end" class="tick">1400</text>
+  <text x="36.0" y="293.0" text-anchor="middle" transform="rotate(-90 36.0 293.0)" class="axis-label">Throughput (QPS) — Higher is Better</text>
+  <text x="125.8" y="446.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="125.8" y="459.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="76.8" y="343.9" width="14.7" height="84.1" rx="2" fill="#1e293b"/>
+  <text x="84.2" y="339.9" text-anchor="middle" class="val">436</text>
+  <rect x="93.5" y="296.6" width="14.7" height="131.4" rx="2" fill="#64748b"/>
+  <text x="100.8" y="292.6" text-anchor="middle" class="val">681</text>
+  <rect x="110.2" y="270.6" width="14.7" height="157.4" rx="2" fill="#dc2626"/>
+  <text x="117.5" y="266.6" text-anchor="middle" class="val">816</text>
+  <rect x="126.8" y="326.2" width="14.7" height="101.8" rx="2" fill="#2563eb"/>
+  <text x="134.2" y="322.2" text-anchor="middle" class="val">528</text>
+  <rect x="143.5" y="339.9" width="14.7" height="88.1" rx="2" fill="#f59e0b"/>
+  <text x="150.8" y="335.9" text-anchor="middle" class="val">457</text>
+  <rect x="160.2" y="294.2" width="14.7" height="133.8" rx="2" fill="#059669"/>
+  <text x="167.5" y="290.2" text-anchor="middle" class="val">694</text>
+  <text x="233.5" y="446.0" text-anchor="middle" class="cat">High-K</text>
+  <text x="233.5" y="459.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="184.5" y="342.4" width="14.7" height="85.6" rx="2" fill="#1e293b"/>
+  <text x="191.8" y="338.4" text-anchor="middle" class="val">444</text>
+  <rect x="201.2" y="300.9" width="14.7" height="127.1" rx="2" fill="#64748b"/>
+  <text x="208.5" y="296.9" text-anchor="middle" class="val">659</text>
+  <rect x="217.8" y="225.6" width="14.7" height="202.4" rx="2" fill="#dc2626"/>
+  <text x="225.2" y="221.6" text-anchor="middle" class="val">1050</text>
+  <rect x="234.5" y="308.3" width="14.7" height="119.7" rx="2" fill="#2563eb"/>
+  <text x="241.8" y="304.3" text-anchor="middle" class="val">621</text>
+  <rect x="251.2" y="386.3" width="14.7" height="41.7" rx="2" fill="#f59e0b"/>
+  <text x="258.5" y="382.3" text-anchor="middle" class="val">216</text>
+  <rect x="267.8" y="295.1" width="14.7" height="132.9" rx="2" fill="#059669"/>
+  <text x="275.2" y="291.1" text-anchor="middle" class="val">689</text>
+  <text x="341.2" y="446.0" text-anchor="middle" class="cat">Filtered 1%</text>
+  <text x="341.2" y="459.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
+  <rect x="292.2" y="281.9" width="14.7" height="146.1" rx="2" fill="#1e293b"/>
+  <text x="299.5" y="277.9" text-anchor="middle" class="val">757</text>
+  <rect x="308.8" y="207.5" width="14.7" height="220.5" rx="2" fill="#64748b"/>
+  <text x="316.2" y="203.5" text-anchor="middle" class="val">1143</text>
+  <rect x="325.5" y="395.9" width="14.7" height="32.1" rx="2" fill="#dc2626"/>
+  <text x="332.8" y="391.9" text-anchor="middle" class="val">166</text>
+  <rect x="342.2" y="259.6" width="14.7" height="168.4" rx="2" fill="#2563eb"/>
+  <text x="349.5" y="255.6" text-anchor="middle" class="val">873</text>
+  <rect x="358.8" y="316.0" width="14.7" height="112.0" rx="2" fill="#f59e0b"/>
+  <text x="366.2" y="312.0" text-anchor="middle" class="val">581</text>
+  <rect x="375.5" y="318.4" width="14.7" height="109.6" rx="2" fill="#059669"/>
+  <text x="382.8" y="303.5" text-anchor="middle" class="val">568</text>
+  <text x="448.8" y="446.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="448.8" y="459.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="399.8" y="362.9" width="14.7" height="65.1" rx="2" fill="#1e293b"/>
+  <text x="407.2" y="358.9" text-anchor="middle" class="val">338</text>
+  <rect x="416.5" y="309.3" width="14.7" height="118.7" rx="2" fill="#64748b"/>
+  <text x="423.8" y="305.3" text-anchor="middle" class="val">616</text>
+  <rect x="433.2" y="261.6" width="14.7" height="166.4" rx="2" fill="#dc2626"/>
+  <text x="440.5" y="257.6" text-anchor="middle" class="val">863</text>
+  <rect x="449.8" y="322.0" width="14.7" height="106.0" rx="2" fill="#2563eb"/>
+  <text x="457.2" y="318.0" text-anchor="middle" class="val">550</text>
+  <rect x="466.5" y="342.1" width="14.7" height="85.9" rx="2" fill="#f59e0b"/>
+  <text x="473.8" y="338.1" text-anchor="middle" class="val">445</text>
+  <rect x="483.2" y="295.7" width="14.7" height="132.3" rx="2" fill="#059669"/>
+  <text x="490.5" y="291.7" text-anchor="middle" class="val">686</text>
+  <text x="556.5" y="446.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="556.5" y="459.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="507.5" y="371.7" width="14.7" height="56.3" rx="2" fill="#1e293b"/>
+  <text x="514.8" y="367.7" text-anchor="middle" class="val">292</text>
+  <rect x="524.2" y="339.7" width="14.7" height="88.3" rx="2" fill="#64748b"/>
+  <text x="531.5" y="335.7" text-anchor="middle" class="val">458</text>
+  <rect x="540.8" y="329.5" width="14.7" height="98.5" rx="2" fill="#dc2626"/>
+  <text x="548.2" y="325.5" text-anchor="middle" class="val">511</text>
+  <rect x="557.5" y="350.8" width="14.7" height="77.2" rx="2" fill="#2563eb"/>
+  <text x="564.8" y="346.8" text-anchor="middle" class="val">400</text>
+  <rect x="574.2" y="357.9" width="14.7" height="70.1" rx="2" fill="#f59e0b"/>
+  <text x="581.5" y="338.3" text-anchor="middle" class="val">363</text>
+  <rect x="590.8" y="341.1" width="14.7" height="86.9" rx="2" fill="#059669"/>
+  <text x="598.2" y="328.6" text-anchor="middle" class="val">451</text>
+  <text x="664.2" y="446.0" text-anchor="middle" class="cat">Live 60w/s</text>
+  <text x="664.2" y="459.0" text-anchor="middle" class="cat-sub">Hybrid+Writes</text>
+  <rect x="615.2" y="384.1" width="14.7" height="43.9" rx="2" fill="#1e293b"/>
+  <text x="622.5" y="380.1" text-anchor="middle" class="val">227</text>
+  <rect x="631.8" y="368.7" width="14.7" height="59.3" rx="2" fill="#64748b"/>
+  <text x="639.2" y="364.7" text-anchor="middle" class="val">308</text>
+  <rect x="648.5" y="352.0" width="14.7" height="76.0" rx="2" fill="#dc2626"/>
+  <text x="655.8" y="348.0" text-anchor="middle" class="val">394</text>
+  <rect x="665.2" y="375.8" width="14.7" height="52.2" rx="2" fill="#2563eb"/>
+  <text x="672.5" y="371.8" text-anchor="middle" class="val">271</text>
+  <rect x="681.8" y="391.8" width="14.7" height="36.2" rx="2" fill="#f59e0b"/>
+  <text x="689.2" y="387.8" text-anchor="middle" class="val">188</text>
+  <rect x="698.5" y="356.4" width="14.7" height="71.6" rx="2" fill="#059669"/>
+  <text x="705.8" y="352.4" text-anchor="middle" class="val">371</text>
+  <rect x="750" y="96" width="710" height="382" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="768" y="122" class="panel-title">Shard Mode (1-Hop Shard-Local)</text>
+  <text x="768" y="139" class="panel-sub">Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard</text>
+  <line x1="802.0" y1="428.0" x2="1448.0" y2="428.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="794.0" y="432.0" text-anchor="end" class="tick">0</text>
+  <line x1="802.0" y1="360.5" x2="1448.0" y2="360.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="794.0" y="364.5" text-anchor="end" class="tick">350</text>
+  <line x1="802.0" y1="293.0" x2="1448.0" y2="293.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="794.0" y="297.0" text-anchor="end" class="tick">700</text>
+  <line x1="802.0" y1="225.5" x2="1448.0" y2="225.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="794.0" y="229.5" text-anchor="end" class="tick">1050</text>
+  <line x1="802.0" y1="158.0" x2="1448.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="794.0" y="162.0" text-anchor="end" class="tick">1400</text>
+  <text x="766.0" y="293.0" text-anchor="middle" transform="rotate(-90 766.0 293.0)" class="axis-label">Throughput (QPS) — Higher is Better</text>
+  <text x="855.8" y="446.0" text-anchor="middle" class="cat">Pure KNN</text>
+  <text x="855.8" y="459.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
+  <rect x="806.8" y="352.4" width="14.7" height="75.6" rx="2" fill="#1e293b"/>
+  <text x="814.2" y="348.4" text-anchor="middle" class="val">392</text>
+  <rect x="823.5" y="309.4" width="14.7" height="118.6" rx="2" fill="#64748b"/>
+  <text x="830.8" y="305.4" text-anchor="middle" class="val">615</text>
+  <rect x="840.2" y="254.1" width="14.7" height="173.9" rx="2" fill="#dc2626"/>
+  <text x="847.5" y="250.1" text-anchor="middle" class="val">901</text>
+  <rect x="856.8" y="355.9" width="14.7" height="72.1" rx="2" fill="#2563eb"/>
+  <text x="864.2" y="351.9" text-anchor="middle" class="val">374</text>
+  <rect x="873.5" y="363.9" width="14.7" height="64.1" rx="2" fill="#f59e0b"/>
+  <text x="880.8" y="359.9" text-anchor="middle" class="val">332</text>
+  <rect x="890.2" y="362.5" width="14.7" height="65.5" rx="2" fill="#059669"/>
+  <text x="897.5" y="350.0" text-anchor="middle" class="val">340</text>
+  <text x="963.5" y="446.0" text-anchor="middle" class="cat">High-K</text>
+  <text x="963.5" y="459.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
+  <rect x="914.5" y="349.1" width="14.7" height="78.9" rx="2" fill="#1e293b"/>
+  <text x="921.8" y="345.1" text-anchor="middle" class="val">409</text>
+  <rect x="931.2" y="283.7" width="14.7" height="144.3" rx="2" fill="#64748b"/>
+  <text x="938.5" y="279.7" text-anchor="middle" class="val">748</text>
+  <rect x="947.8" y="303.5" width="14.7" height="124.5" rx="2" fill="#dc2626"/>
+  <text x="955.2" y="299.5" text-anchor="middle" class="val">646</text>
+  <rect x="964.5" y="356.5" width="14.7" height="71.5" rx="2" fill="#2563eb"/>
+  <text x="971.8" y="352.5" text-anchor="middle" class="val">371</text>
+  <rect x="981.2" y="363.9" width="14.7" height="64.1" rx="2" fill="#f59e0b"/>
+  <text x="988.5" y="344.0" text-anchor="middle" class="val">333</text>
+  <rect x="997.8" y="364.1" width="14.7" height="63.9" rx="2" fill="#059669"/>
+  <text x="1005.2" y="360.1" text-anchor="middle" class="val">331</text>
+  <text x="1071.2" y="446.0" text-anchor="middle" class="cat">Filtered 1%</text>
+  <text x="1071.2" y="459.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
+  <rect x="1022.2" y="244.5" width="14.7" height="183.5" rx="2" fill="#1e293b"/>
+  <text x="1029.5" y="240.5" text-anchor="middle" class="val">952</text>
+  <rect x="1038.8" y="204.3" width="14.7" height="223.7" rx="2" fill="#64748b"/>
+  <text x="1046.2" y="200.3" text-anchor="middle" class="val">1160</text>
+  <rect x="1055.5" y="395.7" width="14.7" height="32.3" rx="2" fill="#dc2626"/>
+  <text x="1062.8" y="391.7" text-anchor="middle" class="val">168</text>
+  <rect x="1072.2" y="340.0" width="14.7" height="88.0" rx="2" fill="#2563eb"/>
+  <text x="1079.5" y="336.0" text-anchor="middle" class="val">456</text>
+  <rect x="1088.8" y="367.7" width="14.7" height="60.3" rx="2" fill="#f59e0b"/>
+  <text x="1096.2" y="363.7" text-anchor="middle" class="val">312</text>
+  <rect x="1105.5" y="374.7" width="14.7" height="53.3" rx="2" fill="#059669"/>
+  <text x="1112.8" y="355.2" text-anchor="middle" class="val">276</text>
+  <text x="1178.8" y="446.0" text-anchor="middle" class="cat">Hybrid</text>
+  <text x="1178.8" y="459.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
+  <rect x="1129.8" y="353.0" width="14.7" height="75.0" rx="2" fill="#1e293b"/>
+  <text x="1137.2" y="349.0" text-anchor="middle" class="val">389</text>
+  <rect x="1146.5" y="305.8" width="14.7" height="122.2" rx="2" fill="#64748b"/>
+  <text x="1153.8" y="301.8" text-anchor="middle" class="val">633</text>
+  <rect x="1163.2" y="321.4" width="14.7" height="106.6" rx="2" fill="#dc2626"/>
+  <text x="1170.5" y="317.4" text-anchor="middle" class="val">553</text>
+  <rect x="1179.8" y="359.2" width="14.7" height="68.8" rx="2" fill="#2563eb"/>
+  <text x="1187.2" y="355.2" text-anchor="middle" class="val">357</text>
+  <rect x="1196.5" y="361.5" width="14.7" height="66.5" rx="2" fill="#f59e0b"/>
+  <text x="1203.8" y="346.7" text-anchor="middle" class="val">345</text>
+  <rect x="1213.2" y="369.2" width="14.7" height="58.8" rx="2" fill="#059669"/>
+  <text x="1220.5" y="365.2" text-anchor="middle" class="val">305</text>
+  <text x="1286.5" y="446.0" text-anchor="middle" class="cat">Hybrid Full</text>
+  <text x="1286.5" y="459.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
+  <rect x="1237.5" y="376.1" width="14.7" height="51.9" rx="2" fill="#1e293b"/>
+  <text x="1244.8" y="372.1" text-anchor="middle" class="val">269</text>
+  <rect x="1254.2" y="326.7" width="14.7" height="101.3" rx="2" fill="#64748b"/>
+  <text x="1261.5" y="322.7" text-anchor="middle" class="val">525</text>
+  <rect x="1270.8" y="352.5" width="14.7" height="75.5" rx="2" fill="#dc2626"/>
+  <text x="1278.2" y="348.5" text-anchor="middle" class="val">391</text>
+  <rect x="1287.5" y="371.6" width="14.7" height="56.4" rx="2" fill="#2563eb"/>
+  <text x="1294.8" y="367.6" text-anchor="middle" class="val">293</text>
+  <rect x="1304.2" y="375.2" width="14.7" height="52.8" rx="2" fill="#f59e0b"/>
+  <text x="1311.5" y="359.1" text-anchor="middle" class="val">274</text>
+  <rect x="1320.8" y="370.3" width="14.7" height="57.7" rx="2" fill="#059669"/>
+  <text x="1328.2" y="350.6" text-anchor="middle" class="val">299</text>
+  <text x="1394.2" y="446.0" text-anchor="middle" class="cat">Live 60w/s</text>
+  <text x="1394.2" y="459.0" text-anchor="middle" class="cat-sub">Hybrid+Writes</text>
+  <rect x="1345.2" y="376.5" width="14.7" height="51.5" rx="2" fill="#1e293b"/>
+  <text x="1352.5" y="372.5" text-anchor="middle" class="val">267</text>
+  <rect x="1361.8" y="337.8" width="14.7" height="90.2" rx="2" fill="#64748b"/>
+  <text x="1369.2" y="333.8" text-anchor="middle" class="val">468</text>
+  <rect x="1378.5" y="356.7" width="14.7" height="71.3" rx="2" fill="#dc2626"/>
+  <text x="1385.8" y="352.7" text-anchor="middle" class="val">370</text>
+  <rect x="1395.2" y="391.1" width="14.7" height="36.9" rx="2" fill="#2563eb"/>
+  <text x="1402.5" y="387.1" text-anchor="middle" class="val">191</text>
+  <rect x="1411.8" y="401.9" width="14.7" height="26.1" rx="2" fill="#f59e0b"/>
+  <text x="1419.2" y="397.9" text-anchor="middle" class="val">135</text>
+  <rect x="1428.5" y="387.5" width="14.7" height="40.5" rx="2" fill="#059669"/>
+  <text x="1435.8" y="383.5" text-anchor="middle" class="val">210</text>
+  <text x="740.0" y="506" text-anchor="middle" class="footnote">Sequential isolated runs (1 active competitor at a time, exclusive pinned CPUs). Exact ES cosine parity on 50 unseen queries: max |Δscore| ≤ 1.04e-07, 0 degradation headers, 0 live-write errors.</text>
 </svg>

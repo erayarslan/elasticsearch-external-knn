@@ -1,7 +1,10 @@
-# Send only the built plugin ZIP into the Docker build context for benchmark/Dockerfile.elasticsearch
+# Send only the built plugin ZIP and ES entrypoint script into the Docker build context for benchmark/Dockerfile.elasticsearch
 *
 !build/
 build/*
 !build/distributions/
 build/distributions/*
 !build/distributions/external-knn-*.zip
+!benchmark/
+benchmark/*
+!benchmark/es-bench-entrypoint.sh

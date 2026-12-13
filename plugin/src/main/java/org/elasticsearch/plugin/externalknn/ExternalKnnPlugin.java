@@ -19,6 +19,8 @@ package org.elasticsearch.plugin.externalknn;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.plugin.externalknn.driver.milvus.MilvusDriverFactory;
+import org.elasticsearch.plugin.externalknn.driver.qdrant.QdrantDriverFactory;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisDriverFactory;
 import org.elasticsearch.plugin.externalknn.driver.vespa.VespaDriverFactory;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
@@ -38,14 +40,14 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Elasticsearch {@link SearchPlugin} that offloads HNSW vector search to external vector backends
- * (Redis / RediSearch and self-hosted Vespa) through named providers and pluggable drivers.
+ * (Redis / RediSearch, self-hosted Vespa, Qdrant, and Milvus) through named providers and pluggable drivers.
  */
 public class ExternalKnnPlugin extends Plugin implements SearchPlugin, ReloadablePlugin {
 
     public static final String EXECUTOR_NAME = ExternalKnnService.EXECUTOR_NAME;
 
     private static final DriverRegistry DEFAULT_DRIVER_REGISTRY = new DriverRegistry(
-        List.of(new RedisDriverFactory(), new VespaDriverFactory())
+        List.of(new RedisDriverFactory(), new VespaDriverFactory(), new QdrantDriverFactory(), new MilvusDriverFactory())
     );
 
     private final Settings settings;

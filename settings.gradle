@@ -1,3 +1,3 @@
 rootProject.name = 'elasticsearch-external-knn'
 
-include 'core', 'driver-redis', 'driver-vespa', 'plugin'
+include 'core', 'driver-redis', 'driver-vespa', 'driver-qdrant', 'driver-milvus', 'plugin'

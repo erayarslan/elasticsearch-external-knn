@@ -30,7 +30,7 @@ base {
 
 esplugin {
   name = 'external-knn'
-  description = 'The External KNN plugin offloads HNSW vector search to external vector backends (Redis, Vespa) via pluggable drivers.'
+  description = 'The External KNN plugin offloads HNSW vector search to external vector backends (Redis, Vespa, Qdrant, Milvus) via pluggable drivers.'
   classname = 'org.elasticsearch.plugin.externalknn.ExternalKnnPlugin'
   licenseFile = rootProject.file('LICENSE.txt')
   noticeFile = rootProject.file('NOTICE.txt')
@@ -40,10 +40,14 @@ dependencies {
   implementation project(':core')
   implementation project(':driver-redis')
   implementation project(':driver-vespa')
+  implementation project(':driver-qdrant')
+  implementation project(':driver-milvus')
 
   testImplementation "org.elasticsearch.plugin:transport-netty4:${elasticsearchVersion}"
   testImplementation project(':driver-redis').sourceSets.test.output
   testImplementation project(':driver-vespa').sourceSets.test.output
+  testImplementation project(':driver-qdrant').sourceSets.test.output
+  testImplementation project(':driver-milvus').sourceSets.test.output
 }
 
 tasks.named('bundlePlugin', Zip).configure {
@@ -81,7 +85,9 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
       "external-knn-${ver}.jar",
       "external-knn-core-${ver}.jar",
       "external-knn-driver-redis-${ver}.jar",
-      "external-knn-driver-vespa-${ver}.jar"
+      "external-knn-driver-vespa-${ver}.jar",
+      "external-knn-driver-qdrant-${ver}.jar",
+      "external-knn-driver-milvus-${ver}.jar"
     ] as LinkedHashSet
     if (entries != expected) {
       throw new GradleException("Plugin ZIP entries mismatch. Expected=${expected}, Actual=${entries}")
@@ -162,7 +168,7 @@ final class BenchmarkClasspathFilter implements Spec<File> {
 
 tasks.register('runLocalBenchmark', JavaExec) {
   group = 'verification'
-  description = 'Runs the local benchmark comparing 3-node ES native KNN vs ES + external_knn (Redis / Vespa).'
+  description = 'Runs the local benchmark comparing 3-node ES native KNN vs ES + external_knn (Redis / Vespa / Qdrant / Milvus).'
   dependsOn tasks.named('testClasses')
   classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.externalknn.benchmark.ExternalVsEsKnnLocalBenchmark'

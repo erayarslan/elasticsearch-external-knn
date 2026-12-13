@@ -1,0 +1,338 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.milvus;
+
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
+import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Encodes Milvus v2 REST {@code POST /v2/vectordb/entities/search} JSON requests and streams
+ * JSON responses directly into primitive {@link KnnHitList} arrays using Elasticsearch's built-in
+ * {@link XContentParser} (zero third-party JSON dependencies).
+ */
+public final class MilvusCodec {
+
+    public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+    public static final int MAX_ERROR_BODY_BYTES = 4096;
+    private static final int MAX_ERROR_SNIPPET_CHARS = 256;
+
+    private MilvusCodec() {}
+
+    /**
+     * Serializes a Milvus v2 REST {@code /v2/vectordb/entities/search} JSON request body.
+     */
+    public static byte[] buildSearchRequestJson(
+        String collectionName,
+        @Nullable String dbName,
+        String annsField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String filterExpr,
+        DistanceMetric metric,
+        @Nullable Integer ef,
+        @Nullable Integer nprobe,
+        @Nullable Float radius,
+        @Nullable Float rangeFilter,
+        @Nullable List<String> partitionNames,
+        @Nullable String consistencyLevel,
+        boolean idFromPrimaryKey
+    ) throws IOException {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.startObject();
+            builder.field("collectionName", collectionName);
+            if (dbName != null && dbName.isBlank() == false) {
+                builder.field("dbName", dbName);
+            }
+            builder.startArray("data");
+            builder.startArray();
+            for (float v : vector) {
+                builder.value(v);
+            }
+            builder.endArray();
+            builder.endArray();
+            builder.field("annsField", annsField);
+            builder.field("limit", k);
+
+            if (idFromPrimaryKey == false) {
+                builder.startArray("outputFields").value(idField).endArray();
+            }
+            if (filterExpr != null && filterExpr.isBlank() == false) {
+                builder.field("filter", filterExpr);
+            }
+            if (partitionNames != null && partitionNames.isEmpty() == false) {
+                builder.stringListField("partitionNames", partitionNames);
+            }
+            if (consistencyLevel != null && consistencyLevel.isBlank() == false) {
+                builder.field("consistencyLevel", consistencyLevel);
+            }
+
+            builder.startObject("searchParams");
+            builder.field("metricType", MilvusScoreConverter.toMilvusMetricType(metric));
+            if (ef != null || nprobe != null || radius != null || rangeFilter != null) {
+                builder.startObject("params");
+                if (ef != null) {
+                    builder.field("ef", ef.intValue());
+                }
+                if (nprobe != null) {
+                    builder.field("nprobe", nprobe.intValue());
+                }
+                if (radius != null) {
+                    builder.field("radius", radius.floatValue());
+                }
+                if (rangeFilter != null) {
+                    builder.field("range_filter", rangeFilter.floatValue());
+                }
+                builder.endObject();
+            }
+            builder.endObject();
+
+            builder.endObject();
+            return BytesReference.toBytes(BytesReference.bytes(builder));
+        }
+    }
+
+    public static String sanitizeErrorSnippet(@Nullable byte[] bodyBytes) {
+        if (bodyBytes == null || bodyBytes.length == 0) {
+            return "";
+        }
+        String decoded = new String(bodyBytes, 0, Math.min(bodyBytes.length, MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8);
+        int len = Math.min(decoded.length(), MAX_ERROR_SNIPPET_CHARS);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = decoded.charAt(i);
+            sb.append((c < 0x20 || c > 0x7E) ? ' ' : c);
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Streams a Milvus v2 REST {@code /v2/vectordb/entities/search} JSON response directly into
+     * primitive {@link KnnHitList} arrays, converting raw Milvus distances via
+     * {@link MilvusScoreConverter#toElasticsearchScore}.
+     */
+    public static KnnHitList parseSearchResponse(
+        byte[] responseBytes,
+        String idField,
+        int maxHits,
+        boolean idFromPrimaryKey,
+        DistanceMetric metric
+    ) throws MilvusProtocolException {
+        if (responseBytes == null || responseBytes.length == 0) {
+            throw new MilvusProtocolException("Empty JSON response body from Milvus");
+        }
+        if (responseBytes.length > MAX_RESPONSE_BYTES) {
+            throw new MilvusProtocolException("Milvus response exceeds maximum size [" + MAX_RESPONSE_BYTES + "] bytes");
+        }
+        if (maxHits < 1) {
+            throw new IllegalArgumentException("maxHits must be >= 1, got [" + maxHits + "]");
+        }
+
+        int initialCap = Math.min(maxHits, 256);
+        long[] ids = new long[initialCap];
+        float[] scores = new float[initialCap];
+        int hitCount = 0;
+
+        boolean sawCode = false;
+        int code = 0;
+        String errorMessage = null;
+        boolean sawData = false;
+
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, responseBytes)
+        ) {
+            XContentParser.Token token = parser.nextToken();
+            if (token != XContentParser.Token.START_OBJECT) {
+                throw new MilvusProtocolException("Expected JSON object from Milvus, got [" + token + "]");
+            }
+            String topField = null;
+            while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                if (token == XContentParser.Token.FIELD_NAME) {
+                    topField = parser.currentName();
+                } else if ("code".equals(topField) && token == XContentParser.Token.VALUE_NUMBER) {
+                    sawCode = true;
+                    code = parser.intValue();
+                } else if ("message".equals(topField) && token == XContentParser.Token.VALUE_STRING) {
+                    errorMessage = parser.text();
+                } else if ("data".equals(topField)) {
+                    sawData = true;
+                    if (token == XContentParser.Token.START_ARRAY) {
+                        HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                        parseHitsArray(parser, idField, maxHits, idFromPrimaryKey, metric, hb);
+                        ids = hb.ids;
+                        scores = hb.scores;
+                        hitCount = hb.count;
+                    } else {
+                        parser.skipChildren();
+                    }
+                } else {
+                    parser.skipChildren();
+                }
+            }
+        } catch (MilvusProtocolException ex) {
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            throw new MilvusProtocolException("Failed to parse Milvus JSON response: " + ex.getMessage(), ex);
+        }
+
+        if (sawCode && code != 0) {
+            String msg = errorMessage != null && errorMessage.isBlank() == false ? errorMessage : ("code=" + code);
+            throw new MilvusProtocolException("Milvus search returned error code [" + code + "]: " + msg);
+        }
+        if (sawData == false && sawCode == false) {
+            throw new MilvusProtocolException("Malformed Milvus JSON response: missing [code] and [data]");
+        }
+        if (hitCount == 0) {
+            return KnnHitList.EMPTY;
+        }
+        return new KnnHitList(ids, scores, hitCount);
+    }
+
+    private static final class HitBuffer {
+        long[] ids;
+        float[] scores;
+        int count;
+
+        HitBuffer(long[] ids, float[] scores, int count) {
+            this.ids = ids;
+            this.scores = scores;
+            this.count = count;
+        }
+    }
+
+    private static void parseHitsArray(
+        XContentParser parser,
+        String idField,
+        int maxHits,
+        boolean idFromPrimaryKey,
+        DistanceMetric metric,
+        HitBuffer hb
+    ) throws IOException {
+        XContentParser.Token token;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+            if (token == XContentParser.Token.START_OBJECT) {
+                parseSingleHit(parser, idField, maxHits, idFromPrimaryKey, metric, hb);
+            } else {
+                parser.skipChildren();
+            }
+        }
+    }
+
+    private static void parseSingleHit(
+        XContentParser parser,
+        String idField,
+        int maxHits,
+        boolean idFromPrimaryKey,
+        DistanceMetric metric,
+        HitBuffer hb
+    ) throws IOException {
+        long primaryId = -1L;
+        long fieldId = -1L;
+        double rawDistance = Double.NaN;
+
+        XContentParser.Token token;
+        String field = null;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                field = parser.currentName();
+            } else if ("id".equals(field)) {
+                long parsed = parseNonNegativeLong(parser, token);
+                if (parsed >= 0L) {
+                    primaryId = parsed;
+                    if ("id".equals(idField)) {
+                        fieldId = parsed;
+                    }
+                }
+            } else if (idField.equals(field)) {
+                long parsed = parseNonNegativeLong(parser, token);
+                if (parsed >= 0L) {
+                    fieldId = parsed;
+                }
+            } else if ("distance".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                rawDistance = parser.doubleValue();
+            } else {
+                parser.skipChildren();
+            }
+        }
+
+        long resolvedId = idFromPrimaryKey ? primaryId : fieldId;
+        if (resolvedId < 0L || Double.isFinite(rawDistance) == false || hb.count >= maxHits) {
+            return;
+        }
+        float esScore = MilvusScoreConverter.toElasticsearchScore(metric, rawDistance);
+        if (hb.count == hb.ids.length) {
+            int newCap = Math.min(maxHits, Math.max(hb.ids.length * 2, hb.count + 1));
+            hb.ids = Arrays.copyOf(hb.ids, newCap);
+            hb.scores = Arrays.copyOf(hb.scores, newCap);
+        }
+        hb.ids[hb.count] = resolvedId;
+        hb.scores[hb.count] = esScore;
+        hb.count++;
+    }
+
+    private static long parseNonNegativeLong(XContentParser parser, XContentParser.Token token) throws IOException {
+        if (token == XContentParser.Token.VALUE_NUMBER) {
+            XContentParser.NumberType nt = parser.numberType();
+            if (nt == XContentParser.NumberType.INT || nt == XContentParser.NumberType.LONG) {
+                long v = parser.longValue();
+                return v >= 0L ? v : -1L;
+            }
+            double d = parser.doubleValue();
+            if (Double.isFinite(d) && d >= 0.0d && d == Math.rint(d) && d <= (double) Long.MAX_VALUE) {
+                return (long) d;
+            }
+            return -1L;
+        }
+        if (token == XContentParser.Token.VALUE_STRING) {
+            return parseDecimalNonNegativeLong(parser.text());
+        }
+        parser.skipChildren();
+        return -1L;
+    }
+
+    private static long parseDecimalNonNegativeLong(String s) {
+        if (s == null || s.isEmpty() || s.length() > 19) {
+            return -1L;
+        }
+        long val = 0L;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+            int digit = c - '0';
+            if (val > (Long.MAX_VALUE - digit) / 10L) {
+                return -1L;
+            }
+            val = val * 10L + digit;
+        }
+        return val;
+    }
+}

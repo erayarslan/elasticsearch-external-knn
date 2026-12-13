@@ -27,12 +27,19 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: gradle
 
-      - name: Check shell scripts and Docker Compose config
+      - name: Check shell scripts, Python tools, and Docker Compose config
         run: |
           bash -n benchmark/run-benchmark.sh
+          bash -n benchmark/es-bench-entrypoint.sh
+          python3 -m py_compile benchmark/merge-results.py benchmark/generate-charts.py
           docker compose -f benchmark/docker-compose.yml config -q
-          ES1_CPUSET=0 ES2_CPUSET=1 ES3_CPUSET=2 REDIS1_CPUSET=3 REDIS2_CPUSET=4 REDIS3_CPUSET=5 \
-            docker compose -f benchmark/docker-compose.yml -f benchmark/docker-compose.cpuset.yml config -q
+          ES1_CPUSET=0 ES2_CPUSET=1 ES3_CPUSET=2 \
+          REDIS1_CPUSET=3 REDIS2_CPUSET=4 REDIS3_CPUSET=5 \
+          QDRANT1_CPUSET=3 QDRANT2_CPUSET=4 QDRANT3_CPUSET=5 \
+          MILVUS1_CPUSET=3 MILVUS2_CPUSET=4 MILVUS3_CPUSET=5 \
+          VESPA1_CPUSET=3 VESPA2_CPUSET=4 VESPA3_CPUSET=5 \
+            docker compose --profile redis --profile qdrant --profile milvus --profile vespa \
+              -f benchmark/docker-compose.yml -f benchmark/docker-compose.cpuset.yml config -q
 
       - name: Build, test, and verify plugin bundle
         run: ./gradlew clean check bundlePlugin --stacktrace

@@ -13,6 +13,18 @@ services:
     cpuset: "${VESPA2_CPUSET}"
   vespa-3:
     cpuset: "${VESPA3_CPUSET}"
+  qdrant-1:
+    cpuset: "${QDRANT1_CPUSET}"
+  qdrant-2:
+    cpuset: "${QDRANT2_CPUSET}"
+  qdrant-3:
+    cpuset: "${QDRANT3_CPUSET}"
+  milvus-1:
+    cpuset: "${MILVUS1_CPUSET}"
+  milvus-2:
+    cpuset: "${MILVUS2_CPUSET}"
+  milvus-3:
+    cpuset: "${MILVUS3_CPUSET}"
   es-node-1:
     cpuset: "${ES1_CPUSET}"
   es-node-2:

@@ -3,5 +3,9 @@ FROM ${ES_IMAGE}
 
 ARG PLUGIN_ZIP=build/distributions/external-knn-9.2.1.zip
 COPY --chown=elasticsearch:root ${PLUGIN_ZIP} /tmp/external-knn.zip
+COPY --chown=elasticsearch:root --chmod=0755 benchmark/es-bench-entrypoint.sh /usr/local/bin/es-bench-entrypoint.sh
 RUN bin/elasticsearch-plugin install --batch file:///tmp/external-knn.zip \
     && rm -f /tmp/external-knn.zip
+
+ENTRYPOINT ["/bin/tini", "--", "/usr/local/bin/es-bench-entrypoint.sh"]
+CMD ["eswrapper"]

@@ -1,0 +1,401 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.qdrant;
+
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
+import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+/**
+ * Encodes Qdrant {@code POST /collections/{collection}/points/query} JSON requests and streams
+ * Qdrant JSON responses directly into primitive {@link KnnHitList} arrays using Elasticsearch's
+ * built-in {@link XContentParser} (zero third-party JSON dependencies).
+ */
+public final class QdrantCodec {
+
+    public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+    public static final int MAX_ERROR_BODY_BYTES = 4096;
+    private static final int MAX_ERROR_SNIPPET_CHARS = 256;
+
+    private QdrantCodec() {}
+
+    /**
+     * Serializes a Qdrant {@code /points/query} JSON request body.
+     */
+    public static byte[] buildQueryRequestJson(
+        String vectorField,
+        boolean usingDefaultVector,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String filterJson,
+        @Nullable Integer hnswEf,
+        @Nullable Boolean exact,
+        @Nullable Boolean indexedOnly,
+        @Nullable Float scoreThreshold,
+        @Nullable String shardKey,
+        boolean idFromPointId
+    ) throws IOException {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.startObject();
+            builder.startArray("query");
+            for (float v : vector) {
+                builder.value(v);
+            }
+            builder.endArray();
+            if (usingDefaultVector == false) {
+                builder.field("using", vectorField);
+            }
+            builder.field("limit", k);
+            if (idFromPointId) {
+                builder.field("with_payload", false);
+            } else {
+                builder.startObject("with_payload");
+                builder.startArray("include").value(idField).endArray();
+                builder.endObject();
+            }
+            builder.field("with_vector", false);
+
+            if (hnswEf != null || exact != null || indexedOnly != null) {
+                builder.startObject("params");
+                if (hnswEf != null) {
+                    builder.field("hnsw_ef", hnswEf.intValue());
+                }
+                if (exact != null) {
+                    builder.field("exact", exact.booleanValue());
+                }
+                if (indexedOnly != null) {
+                    builder.field("indexed_only", indexedOnly.booleanValue());
+                }
+                builder.endObject();
+            }
+            if (scoreThreshold != null) {
+                builder.field("score_threshold", scoreThreshold.floatValue());
+            }
+            if (shardKey != null && shardKey.isBlank() == false) {
+                builder.field("shard_key", shardKey.trim());
+            }
+            if (filterJson != null && filterJson.isBlank() == false) {
+                builder.field("filter");
+                writeValidatedJsonObject(builder, filterJson);
+            }
+            builder.endObject();
+            return BytesReference.toBytes(BytesReference.bytes(builder));
+        }
+    }
+
+    private static void writeValidatedJsonObject(XContentBuilder builder, String json) throws IOException {
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            XContentParser.Token first = parser.nextToken();
+            if (first != XContentParser.Token.START_OBJECT) {
+                throw new IllegalArgumentException("Qdrant filter must be a JSON object, got [" + first + "]");
+            }
+            builder.copyCurrentStructure(parser);
+            if (parser.nextToken() != null) {
+                throw new IllegalArgumentException("Qdrant filter contains trailing JSON tokens");
+            }
+        }
+    }
+
+    public static String sanitizeErrorSnippet(@Nullable byte[] bodyBytes) {
+        if (bodyBytes == null || bodyBytes.length == 0) {
+            return "";
+        }
+        String decoded = new String(bodyBytes, 0, Math.min(bodyBytes.length, MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8);
+        int len = Math.min(decoded.length(), MAX_ERROR_SNIPPET_CHARS);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = decoded.charAt(i);
+            sb.append((c < 0x20 || c > 0x7E) ? ' ' : c);
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Streams a Qdrant {@code /points/query} JSON response directly into primitive {@link KnnHitList}
+     * arrays, converting raw Qdrant scores via {@link QdrantScoreConverter#toElasticsearchScore}.
+     */
+    public static KnnHitList parseQueryResponse(
+        byte[] responseBytes,
+        String idField,
+        int maxHits,
+        boolean idFromPointId,
+        DistanceMetric metric
+    ) throws QdrantProtocolException {
+        if (responseBytes == null || responseBytes.length == 0) {
+            throw new QdrantProtocolException("Empty JSON response body from Qdrant");
+        }
+        if (responseBytes.length > MAX_RESPONSE_BYTES) {
+            throw new QdrantProtocolException("Qdrant response exceeds maximum size [" + MAX_RESPONSE_BYTES + "] bytes");
+        }
+        if (maxHits < 1) {
+            throw new IllegalArgumentException("maxHits must be >= 1, got [" + maxHits + "]");
+        }
+
+        int initialCap = Math.min(maxHits, 256);
+        long[] ids = new long[initialCap];
+        float[] scores = new float[initialCap];
+        int hitCount = 0;
+
+        boolean sawResult = false;
+        String errorStatus = null;
+
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, responseBytes)
+        ) {
+            XContentParser.Token token = parser.nextToken();
+            if (token != XContentParser.Token.START_OBJECT) {
+                throw new QdrantProtocolException("Expected JSON object from Qdrant, got [" + token + "]");
+            }
+            String topField = null;
+            while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                if (token == XContentParser.Token.FIELD_NAME) {
+                    topField = parser.currentName();
+                } else if ("status".equals(topField)) {
+                    if (token == XContentParser.Token.VALUE_STRING) {
+                        String st = parser.text();
+                        if ("ok".equalsIgnoreCase(st) == false) {
+                            errorStatus = st;
+                        }
+                    } else if (token == XContentParser.Token.START_OBJECT) {
+                        errorStatus = parseStatusErrorObject(parser);
+                    } else {
+                        parser.skipChildren();
+                    }
+                } else if ("result".equals(topField)) {
+                    sawResult = true;
+                    if (token == XContentParser.Token.START_OBJECT) {
+                        // Qdrant /points/query returns { "result": { "points": [ ... ] } }
+                        String resField = null;
+                        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                            if (token == XContentParser.Token.FIELD_NAME) {
+                                resField = parser.currentName();
+                            } else if ("points".equals(resField) && token == XContentParser.Token.START_ARRAY) {
+                                HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                                parsePointsArray(parser, idField, maxHits, idFromPointId, metric, hb);
+                                ids = hb.ids;
+                                scores = hb.scores;
+                                hitCount = hb.count;
+                            } else {
+                                parser.skipChildren();
+                            }
+                        }
+                    } else if (token == XContentParser.Token.START_ARRAY) {
+                        // Also accept flat array { "result": [ ... ] } (/points/search compatibility)
+                        HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                        parsePointsArray(parser, idField, maxHits, idFromPointId, metric, hb);
+                        ids = hb.ids;
+                        scores = hb.scores;
+                        hitCount = hb.count;
+                    } else {
+                        parser.skipChildren();
+                    }
+                } else {
+                    parser.skipChildren();
+                }
+            }
+        } catch (QdrantProtocolException ex) {
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            throw new QdrantProtocolException("Failed to parse Qdrant JSON response: " + ex.getMessage(), ex);
+        }
+
+        if (errorStatus != null && errorStatus.isEmpty() == false) {
+            throw new QdrantProtocolException("Qdrant query returned error status: " + errorStatus);
+        }
+        if (sawResult == false) {
+            throw new QdrantProtocolException("Malformed Qdrant JSON response: missing [result]");
+        }
+        if (hitCount == 0) {
+            return KnnHitList.EMPTY;
+        }
+        return new KnnHitList(ids, scores, hitCount);
+    }
+
+    private static final class HitBuffer {
+        long[] ids;
+        float[] scores;
+        int count;
+
+        HitBuffer(long[] ids, float[] scores, int count) {
+            this.ids = ids;
+            this.scores = scores;
+            this.count = count;
+        }
+    }
+
+    private static void parsePointsArray(
+        XContentParser parser,
+        String idField,
+        int maxHits,
+        boolean idFromPointId,
+        DistanceMetric metric,
+        HitBuffer out
+    ) throws IOException {
+        XContentParser.Token token;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+            if (token != XContentParser.Token.START_OBJECT) {
+                parser.skipChildren();
+                continue;
+            }
+            if (out.count >= maxHits) {
+                parser.skipChildren();
+                continue;
+            }
+            ParsedPoint pt = parsePoint(parser, idField, idFromPointId, metric);
+            if (pt != null) {
+                if (out.count == out.ids.length) {
+                    int newCap = Math.min(maxHits, Math.max(out.ids.length * 2, out.count + 1));
+                    out.ids = Arrays.copyOf(out.ids, newCap);
+                    out.scores = Arrays.copyOf(out.scores, newCap);
+                }
+                out.ids[out.count] = pt.id;
+                out.scores[out.count] = pt.score;
+                out.count++;
+            }
+        }
+    }
+
+    private record ParsedPoint(long id, float score) {}
+
+    @Nullable
+    private static ParsedPoint parsePoint(
+        XContentParser parser,
+        String idField,
+        boolean idFromPointId,
+        DistanceMetric metric
+    ) throws IOException {
+        boolean hasPointId = false;
+        long pointId = -1L;
+        boolean hasPayloadId = false;
+        long payloadId = -1L;
+        boolean hasScore = false;
+        double rawScore = 0.0d;
+
+        XContentParser.Token token;
+        String field = null;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                field = parser.currentName();
+            } else if ("id".equals(field) && idFromPointId) {
+                if (token == XContentParser.Token.VALUE_NUMBER) {
+                    long parsed = parser.longValue();
+                    if (parsed < 0L) {
+                        throw new QdrantProtocolException("Qdrant point [id] must be non-negative long, got [" + parsed + "]");
+                    }
+                    pointId = parsed;
+                    hasPointId = true;
+                } else if (token == XContentParser.Token.VALUE_STRING) {
+                    pointId = parseNonNegativeLong(parser.text(), "point [id]");
+                    hasPointId = true;
+                } else {
+                    parser.skipChildren();
+                }
+            } else if ("score".equals(field) && token == XContentParser.Token.VALUE_NUMBER) {
+                rawScore = parser.doubleValue();
+                hasScore = true;
+            } else if ("payload".equals(field) && idFromPointId == false && token == XContentParser.Token.START_OBJECT) {
+                String pField = null;
+                while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+                    if (token == XContentParser.Token.FIELD_NAME) {
+                        pField = parser.currentName();
+                    } else if (idField.equals(pField)) {
+                        if (token == XContentParser.Token.VALUE_NUMBER) {
+                            long parsed = parser.longValue();
+                            if (parsed < 0L) {
+                                throw new QdrantProtocolException(
+                                    "Qdrant payload field [" + idField + "] must be non-negative long, got [" + parsed + "]"
+                                );
+                            }
+                            payloadId = parsed;
+                            hasPayloadId = true;
+                        } else if (token == XContentParser.Token.VALUE_STRING) {
+                            payloadId = parseNonNegativeLong(parser.text(), "payload field [" + idField + "]");
+                            hasPayloadId = true;
+                        } else {
+                            parser.skipChildren();
+                        }
+                    } else {
+                        parser.skipChildren();
+                    }
+                }
+            } else {
+                parser.skipChildren();
+            }
+        }
+
+        if (hasScore == false) {
+            return null;
+        }
+        final long extId;
+        if (idFromPointId) {
+            if (hasPointId == false) {
+                return null;
+            }
+            extId = pointId;
+        } else {
+            if (hasPayloadId == false) {
+                return null;
+            }
+            extId = payloadId;
+        }
+        return new ParsedPoint(extId, QdrantScoreConverter.toElasticsearchScore(metric, rawScore));
+    }
+
+    private static String parseStatusErrorObject(XContentParser parser) throws IOException {
+        String err = null;
+        XContentParser.Token token;
+        String field = null;
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                field = parser.currentName();
+            } else if ("error".equals(field) && token == XContentParser.Token.VALUE_STRING) {
+                err = parser.text();
+            } else {
+                parser.skipChildren();
+            }
+        }
+        return err != null ? err : "unknown Qdrant error";
+    }
+
+    private static long parseNonNegativeLong(String raw, String label) throws QdrantProtocolException {
+        if (raw == null || raw.isEmpty()) {
+            throw new QdrantProtocolException("Missing numeric value in Qdrant " + label);
+        }
+        final long val;
+        try {
+            val = Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new QdrantProtocolException("Invalid long value [" + raw + "] in Qdrant " + label, ex);
+        }
+        if (val < 0L) {
+            throw new QdrantProtocolException("Negative long value [" + val + "] in Qdrant " + label);
+        }
+        return val;
+    }
+}

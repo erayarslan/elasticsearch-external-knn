@@ -68,8 +68,8 @@ public final class VespaKnnDriver implements KnnDriver {
                 context.executor(),
                 context.threadContext(),
                 context.scheduler(),
-                VespaDriverSettings.ENDPOINTS.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-                VespaDriverSettings.HTTP_VERSION.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
+                VespaDriverSettings.resolveEndpoints(providerName, mergedProviderSettings),
+                VespaDriverSettings.resolveHttpVersion(providerName, mergedProviderSettings),
                 ExternalKnnSettings.PROVIDER_TIMEOUT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 VespaDriverSettings.CONNECT_TIMEOUT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 VespaDriverSettings.MAX_CONCURRENT_REQUESTS.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
@@ -80,8 +80,8 @@ public final class VespaKnnDriver implements KnnDriver {
                 VespaDriverSettings.SCORE_MODE.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 VespaDriverSettings.VECTOR_ENCODING.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 VespaDriverSettings.TARGET_HITS_MODE.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-                VespaDriverSettings.AUTH_HEADER.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-                VespaDriverSettings.AUTH_SCHEME.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
+                VespaDriverSettings.resolveAuthHeader(providerName, mergedProviderSettings),
+                VespaDriverSettings.resolveAuthScheme(providerName, mergedProviderSettings),
                 apiKey,
                 caCert
             );
@@ -190,8 +190,8 @@ public final class VespaKnnDriver implements KnnDriver {
     @Override
     public void updateDynamicSettings(Settings mergedProviderSettings) {
         client.updateSettings(
-            VespaDriverSettings.ENDPOINTS.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-            VespaDriverSettings.HTTP_VERSION.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
+            VespaDriverSettings.resolveEndpoints(providerName, mergedProviderSettings),
+            VespaDriverSettings.resolveHttpVersion(providerName, mergedProviderSettings),
             ExternalKnnSettings.PROVIDER_TIMEOUT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
             VespaDriverSettings.CONNECT_TIMEOUT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
             VespaDriverSettings.MAX_CONCURRENT_REQUESTS.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
@@ -202,8 +202,8 @@ public final class VespaKnnDriver implements KnnDriver {
             VespaDriverSettings.SCORE_MODE.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
             VespaDriverSettings.VECTOR_ENCODING.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
             VespaDriverSettings.TARGET_HITS_MODE.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-            VespaDriverSettings.AUTH_HEADER.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
-            VespaDriverSettings.AUTH_SCHEME.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings)
+            VespaDriverSettings.resolveAuthHeader(providerName, mergedProviderSettings),
+            VespaDriverSettings.resolveAuthScheme(providerName, mergedProviderSettings)
         );
     }
 

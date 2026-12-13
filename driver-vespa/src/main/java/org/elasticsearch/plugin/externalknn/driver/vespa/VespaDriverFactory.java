@@ -52,12 +52,7 @@ public final class VespaDriverFactory implements KnnDriverFactory {
 
     @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
-        List<String> endpoints = VespaDriverSettings.ENDPOINTS.getConcreteSettingForNamespace(providerName).get(providerSettings);
-        if (endpoints.isEmpty()) {
-            throw new IllegalArgumentException(
-                "Provider [" + providerName + "]: vespa endpoints must not be empty"
-            );
-        }
+        List<String> endpoints = VespaDriverSettings.resolveEndpoints(providerName, providerSettings);
         VespaEndpoint.parseList(endpoints);
     }
 

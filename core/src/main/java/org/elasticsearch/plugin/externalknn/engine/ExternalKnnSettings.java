@@ -16,6 +16,8 @@
 
 package org.elasticsearch.plugin.externalknn.engine;
 
+import org.elasticsearch.common.settings.SecureSetting;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Setting.Property;
@@ -26,9 +28,12 @@ import org.elasticsearch.plugin.externalknn.model.QueryValidation;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriverFactory;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Node and dynamic cluster settings for {@code external_knn}, supporting multiple named providers
@@ -38,6 +43,18 @@ public final class ExternalKnnSettings {
 
     public static final String PROVIDERS_PREFIX = "external_knn.providers.";
     public static final int MAX_PROVIDERS = 32;
+    public static final int MAX_HTTP_ENDPOINTS = 256;
+    private static final Set<String> RESTRICTED_HTTP_HEADERS = Set.of(
+        "connection",
+        "content-length",
+        "expect",
+        "host",
+        "upgrade",
+        "content-type",
+        "accept",
+        "transfer-encoding",
+        "date"
+    );
 
     /**
      * Optional default provider name used when an {@code external_knn} query omits {@code provider}.
@@ -153,6 +170,162 @@ public final class ExternalKnnSettings {
         }, Property.NodeScope, Property.Dynamic)
     );
 
+    // --- Shared HTTP/HTTPS transport settings (reused by Vespa, Qdrant, and future HTTP drivers) ---
+
+    public static final AffixSetting<List<String>> PROVIDER_ENDPOINTS = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "endpoints",
+        key -> Setting.listSetting(key, List.of(), spec -> {
+            validateHttpEndpointUrl(key, spec);
+            return spec.trim();
+        }, list -> {
+            if (list.size() > MAX_HTTP_ENDPOINTS) {
+                throw new IllegalArgumentException(key + " exceeds maximum size [" + MAX_HTTP_ENDPOINTS + "]");
+            }
+        }, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<String> PROVIDER_HTTP_VERSION = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "http_version",
+        key -> new Setting<>(key, "http2", value -> {
+            if (value == null || value.isBlank()) {
+                throw new IllegalArgumentException(key + " must not be blank (supported: http2, http1_1)");
+            }
+            return switch (value.trim().toLowerCase(Locale.ROOT)) {
+                case "http2", "h2", "2" -> "http2";
+                case "http1_1", "http1.1", "http1", "1.1" -> "http1_1";
+                default -> throw new IllegalArgumentException(
+                    "Unsupported " + key + " [" + value + "] (supported: http2, http1_1)"
+                );
+            };
+        }, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<TimeValue> PROVIDER_CONNECT_TIMEOUT = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "connect_timeout",
+        key -> Setting.timeSetting(
+            key,
+            TimeValue.timeValueSeconds(2),
+            TimeValue.timeValueMillis(100),
+            TimeValue.timeValueSeconds(60),
+            Property.NodeScope,
+            Property.Dynamic
+        )
+    );
+
+    public static final AffixSetting<Integer> PROVIDER_MAX_CONCURRENT_REQUESTS = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "max_concurrent_requests",
+        key -> Setting.intSetting(key, 256, 1, 4096, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<String> PROVIDER_AUTH_HEADER = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "auth_header",
+        key -> new Setting<>(key, "", value -> {
+            if (value == null || value.isBlank()) {
+                return "";
+            }
+            String trimmed = value.trim();
+            validateHttpHeaderName(key, trimmed);
+            return trimmed;
+        }, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<String> PROVIDER_AUTH_SCHEME = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "auth_scheme",
+        key -> new Setting<>(key, "", value -> {
+            if (value == null || value.isBlank()) {
+                return "";
+            }
+            String trimmed = value.trim();
+            for (int i = 0; i < trimmed.length(); i++) {
+                char c = trimmed.charAt(i);
+                if (c <= 0x20 || c >= 0x7f) {
+                    throw new IllegalArgumentException(key + " must not contain whitespace or non-ASCII/control characters");
+                }
+            }
+            return trimmed;
+        }, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<SecureString> PROVIDER_API_KEY = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "api_key",
+        key -> SecureSetting.secureString(key, null)
+    );
+
+    public static final AffixSetting<SecureString> PROVIDER_TLS_CA_CERT = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "tls.ca_cert",
+        key -> SecureSetting.secureString(key, null)
+    );
+
+    public static final AffixSetting<Boolean> PROVIDER_SCATTER_GATHER = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "scatter_gather",
+        key -> Setting.boolSetting(key, false, Property.NodeScope, Property.Dynamic)
+    );
+
+    public static final AffixSetting<Boolean> PROVIDER_ALLOW_PARTIAL_RESULTS = Setting.affixKeySetting(
+        PROVIDERS_PREFIX,
+        "allow_partial_results",
+        key -> Setting.boolSetting(key, true, Property.NodeScope, Property.Dynamic)
+    );
+
+    private static void validateHttpEndpointUrl(String settingName, String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException(settingName + " entry must not be blank");
+        }
+        String trimmed = raw.trim();
+        final URI parsed;
+        try {
+            parsed = new URI(trimmed);
+        } catch (URISyntaxException ex) {
+            throw new IllegalArgumentException("Invalid URL [" + trimmed + "] in " + settingName + ": " + ex.getMessage(), ex);
+        }
+        String scheme = parsed.getScheme();
+        if (scheme == null || ("http".equalsIgnoreCase(scheme) == false && "https".equalsIgnoreCase(scheme) == false)) {
+            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] must use http:// or https://");
+        }
+        if (parsed.getRawUserInfo() != null) {
+            throw new IllegalArgumentException(settingName + " URL must not embed credentials; use api_key in keystore");
+        }
+        if (parsed.getHost() == null || parsed.getHost().isBlank()) {
+            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] is missing host");
+        }
+        int port = parsed.getPort();
+        if (port == 0 || port > 65535 || port < -1) {
+            throw new IllegalArgumentException("Invalid port [" + port + "] in " + settingName + " URL [" + trimmed + "]");
+        }
+        if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
+            throw new IllegalArgumentException(settingName + " URL [" + trimmed + "] must not contain query or fragment");
+        }
+    }
+
+    private static void validateHttpHeaderName(String settingName, String headerName) {
+        if (headerName.length() > 128) {
+            throw new IllegalArgumentException(settingName + " exceeds max length [128]");
+        }
+        for (int i = 0; i < headerName.length(); i++) {
+            char c = headerName.charAt(i);
+            boolean allowed = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '-'
+                || c == '_';
+            if (allowed == false) {
+                throw new IllegalArgumentException(settingName + " contains invalid HTTP header character [" + c + "]");
+            }
+        }
+        if (RESTRICTED_HTTP_HEADERS.contains(headerName.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException(settingName + " must not use restricted HTTP header [" + headerName + "]");
+        }
+    }
+
     private ExternalKnnSettings() {}
 
     @Nullable
@@ -188,6 +361,16 @@ public final class ExternalKnnSettings {
         all.add(PROVIDER_TIMEOUT);
         all.add(PROVIDER_FALLBACK_ON_ERROR);
         all.add(PROVIDER_EXECUTION_MODE);
+        all.add(PROVIDER_ENDPOINTS);
+        all.add(PROVIDER_HTTP_VERSION);
+        all.add(PROVIDER_CONNECT_TIMEOUT);
+        all.add(PROVIDER_MAX_CONCURRENT_REQUESTS);
+        all.add(PROVIDER_AUTH_HEADER);
+        all.add(PROVIDER_AUTH_SCHEME);
+        all.add(PROVIDER_API_KEY);
+        all.add(PROVIDER_TLS_CA_CERT);
+        all.add(PROVIDER_SCATTER_GATHER);
+        all.add(PROVIDER_ALLOW_PARTIAL_RESULTS);
         for (KnnDriverFactory factory : registry.allFactories()) {
             all.addAll(factory.registerSettings());
         }
@@ -200,6 +383,14 @@ public final class ExternalKnnSettings {
         dynamic.add(PROVIDER_TIMEOUT);
         dynamic.add(PROVIDER_FALLBACK_ON_ERROR);
         dynamic.add(PROVIDER_EXECUTION_MODE);
+        dynamic.add(PROVIDER_ENDPOINTS);
+        dynamic.add(PROVIDER_HTTP_VERSION);
+        dynamic.add(PROVIDER_CONNECT_TIMEOUT);
+        dynamic.add(PROVIDER_MAX_CONCURRENT_REQUESTS);
+        dynamic.add(PROVIDER_AUTH_HEADER);
+        dynamic.add(PROVIDER_AUTH_SCHEME);
+        dynamic.add(PROVIDER_SCATTER_GATHER);
+        dynamic.add(PROVIDER_ALLOW_PARTIAL_RESULTS);
         for (KnnDriverFactory factory : registry.allFactories()) {
             dynamic.addAll(factory.dynamicAffixSettings());
         }

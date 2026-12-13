@@ -136,15 +136,70 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
     public void testModesConfigParsing() {
         expectThrows(IllegalArgumentException.class, () -> ExternalVsEsKnnLocalBenchmark.Config.parse(new String[] { "--modes=invalid" }));
         ExternalVsEsKnnLocalBenchmark.Config both = ExternalVsEsKnnLocalBenchmark.Config.parse(
-            new String[] { "--engines=es,redis,vespa", "--modes=coordinator,shard", "--docs=100", "--shards=3", "--vespa-urls=http://v1:8080,http://v2:8080,http://v3:8080" }
+            new String[] {
+                "--engines=es,redis,vespa,qdrant,milvus",
+                "--modes=coordinator,shard",
+                "--docs=100",
+                "--shards=3",
+                "--vespa-urls=http://v1:8080,http://v2:8080,http://v3:8080",
+                "--qdrant-urls=http://q1:6333,http://q2:6333,http://q3:6333",
+                "--milvus-urls=http://m1:19530,http://m2:19530,http://m3:19530",
+                "--milvus-metrics-urls=http://m1:9091,http://m2:9091,http://m3:9091"
+            }
         );
         assertTrue(both.enableCoordinator());
         assertTrue(both.enableShard());
+        assertTrue(both.enableQdrant());
+        assertTrue(both.enableMilvus());
         assertTrue(both.vespaShardAligned());
+        assertThat(both.qdrantUrls(), equalTo(List.of("http://q1:6333", "http://q2:6333", "http://q3:6333")));
+        assertThat(both.milvusUrls(), equalTo(List.of("http://m1:19530", "http://m2:19530", "http://m3:19530")));
+        assertThat(both.milvusMetricsUrls(), equalTo(List.of("http://m1:9091", "http://m2:9091", "http://m3:9091")));
         assertThat(
             both.enabledEngineNames(),
-            equalTo(List.of("es_coord", "redis_coord", "vespa_coord", "es_shard", "redis_shard", "vespa_shard"))
+            equalTo(
+                List.of(
+                    "es_coord",
+                    "redis_coord",
+                    "vespa_coord",
+                    "qdrant_coord",
+                    "milvus_coord",
+                    "es_shard",
+                    "redis_shard",
+                    "vespa_shard",
+                    "qdrant_shard",
+                    "milvus_shard"
+                )
+            )
         );
+    }
+
+    public void testParseMilvusPrometheusMemoryBytes() {
+        String sample = """
+            # HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.
+            # TYPE go_memstats_alloc_bytes gauge
+            go_memstats_alloc_bytes 4.15606e+07
+            # HELP process_resident_memory_bytes Resident memory size in bytes.
+            # TYPE process_resident_memory_bytes gauge
+            process_resident_memory_bytes 2.23428608e+08
+            """;
+        long[] mem = ExternalVsEsKnnLocalBenchmark.parseMilvusPrometheusMemoryBytes(sample);
+        assertThat(mem[0], equalTo(41560600L));
+        assertThat(mem[1], equalTo(223428608L));
+    }
+
+    public void testParseQdrantPrometheusMemoryBytes() {
+        String sample = """
+            # HELP memory_allocated_bytes Total number of bytes allocated by the application
+            # TYPE memory_allocated_bytes gauge
+            memory_allocated_bytes 54785304
+            # HELP memory_resident_bytes Maximum number of bytes in physically resident data pages mapped
+            # TYPE memory_resident_bytes gauge
+            memory_resident_bytes 83476480
+            """;
+        long[] mem = ExternalVsEsKnnLocalBenchmark.parseQdrantPrometheusMemoryBytes(sample);
+        assertThat(mem[0], equalTo(54785304L));
+        assertThat(mem[1], equalTo(83476480L));
     }
 
     public void testParseVespaNodeProtonMemoryBytes() throws Exception {
@@ -175,14 +230,16 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
         assertThat(mem[1], equalTo(134217728L));
     }
 
-    public void testWriteJsonReportProducesValidEscapedJsonForAllThreeEngines() throws Exception {
+    public void testWriteJsonReportProducesValidEscapedJsonForAllFiveEngines() throws Exception {
         Path outFile = createTempDir().resolve("report.json");
         ExternalVsEsKnnLocalBenchmark.Config cfg = ExternalVsEsKnnLocalBenchmark.Config.parse(
             new String[] {
-                "--engines=es,redis,vespa",
+                "--engines=es,redis,vespa,qdrant,milvus",
                 "--docs=100",
                 "--dims=16",
                 "--vespa-urls=http://127.0.0.1:18081,http://127.0.0.1:18082,http://127.0.0.1:18083",
+                "--qdrant-urls=http://127.0.0.1:16331,http://127.0.0.1:16332,http://127.0.0.1:16333",
+                "--milvus-urls=http://127.0.0.1:19531,http://127.0.0.1:19532,http://127.0.0.1:19533",
                 "--cpu-pin-info=es=[0\\1] \"quoted\"\nline2",
                 "--output-json=" + outFile.toAbsolutePath()
             }
@@ -200,7 +257,13 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             15.2,
             2.11,
             6144L,
-            12288L
+            12288L,
+            1.44,
+            5120L,
+            9216L,
+            2.55,
+            7168L,
+            14336L
         );
         ExternalVsEsKnnLocalBenchmark.RecallReport recall = new ExternalVsEsKnnLocalBenchmark.RecallReport(
             1.0,
@@ -209,12 +272,21 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             100,
             0.99,
             2e-7,
-            98
+            98,
+            1.0,
+            3e-7,
+            100,
+            1.0,
+            4e-7,
+            100,
+            Map.of()
         );
         List<ExternalVsEsKnnLocalBenchmark.LatencyStats> results = List.of(
             new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "es_knn", 8, 200, 0.40, 500.0, 16.0, 15.0, 22.0, 28.0, 35.0),
             new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "redis_knn", 8, 200, 0.25, 800.0, 10.0, 9.5, 15.0, 20.0, 25.0),
-            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "vespa_knn", 8, 200, 0.28, 714.3, 11.2, 10.8, 16.0, 21.0, 27.0)
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "vespa_knn", 8, 200, 0.28, 714.3, 11.2, 10.8, 16.0, 21.0, 27.0),
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "qdrant_knn", 8, 200, 0.26, 769.2, 10.4, 9.8, 15.5, 20.5, 26.0),
+            new ExternalVsEsKnnLocalBenchmark.LatencyStats("4. Hybrid 2-Hop", "milvus_knn", 8, 200, 0.29, 689.7, 11.6, 11.0, 16.5, 21.5, 28.0)
         );
 
         ExternalVsEsKnnLocalBenchmark.writeJsonReportForTest(cfg, idx, recall, results);
@@ -227,15 +299,61 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             Map<String, Object> configMap = (Map<String, Object>) root.get("config");
             assertThat(configMap.get("docs"), equalTo(100));
             assertThat(configMap.get("vespa_nodes"), equalTo(3));
+            assertThat(configMap.get("qdrant_nodes"), equalTo(3));
+            assertThat(configMap.get("milvus_nodes"), equalTo(3));
             assertThat(configMap.get("vespa_vector_encoding"), equalTo("hex"));
             assertThat(configMap.get("cpu_pin_info"), equalTo("es=[0\\1] \"quoted\"\nline2"));
             @SuppressWarnings("unchecked")
             Map<String, Object> recallMap = (Map<String, Object>) root.get("recall");
             assertThat(recallMap.get("vespa_overlapping_pairs"), equalTo(98));
+            assertThat(recallMap.get("qdrant_overlapping_pairs"), equalTo(100));
+            assertThat(recallMap.get("milvus_overlapping_pairs"), equalTo(100));
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> resList = (List<Map<String, Object>>) root.get("results");
-            assertThat(resList.size(), equalTo(3));
-            assertThat(resList.get(2).get("engine"), equalTo("vespa_knn"));
+            assertThat(resList.size(), equalTo(5));
+            assertThat(resList.get(4).get("engine"), equalTo("milvus_knn"));
         }
+    }
+
+    public void testProductionDefaultsAndVespaTlsPackage() throws Exception {
+        ExternalVsEsKnnLocalBenchmark.Config defaults = ExternalVsEsKnnLocalBenchmark.Config.parse(new String[0]);
+        assertThat(defaults.docs(), equalTo(250_000));
+        assertThat(defaults.dims(), equalTo(768));
+        assertThat(defaults.clusters(), equalTo(256));
+        assertThat(defaults.efConstruction(), equalTo(100));
+        assertThat(defaults.efSearch(), equalTo(100));
+        assertThat(defaults.forceMerge(), equalTo(false));
+        assertThat(defaults.liveWriteRate(), equalTo(60));
+        assertThat(defaults.concurrencies(), equalTo(new int[] { 1, 16, 32 }));
+
+        ExternalVsEsKnnLocalBenchmark.Config matched = ExternalVsEsKnnLocalBenchmark.Config.parse(
+            new String[] { "--engines=es_matched", "--modes=coordinator,shard", "--docs=100", "--es-processors=4" }
+        );
+        assertTrue(matched.enableEs());
+        assertFalse(matched.enableRedis());
+        assertThat(matched.esLabel(), equalTo("es_matched"));
+        assertThat(matched.enabledEngineNames(), equalTo(List.of("es_matched_coord", "es_matched_shard")));
+
+        byte[] tlsZip = ExternalVsEsKnnLocalBenchmark.buildVespaApplicationPackageZip(
+            768,
+            16,
+            100,
+            List.of("vespa-1", "vespa-2", "vespa-3"),
+            true,
+            "/certs/server.pem",
+            "/certs/server.key"
+        );
+        Map<String, String> entries = new HashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(tlsZip), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                entries.put(entry.getName(), new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        assertThat(entries.get("services.xml"), containsString("<server id=\"tls\" port=\"8443\">"));
+        assertThat(entries.get("services.xml"), containsString("<certificate-file>/certs/server.pem</certificate-file>"));
+        assertThat(entries.get("services.xml"), containsString("<private-key-file>/certs/server.key</private-key-file>"));
+        assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field in_stock type bool"));
+        assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field price type float"));
     }
 }

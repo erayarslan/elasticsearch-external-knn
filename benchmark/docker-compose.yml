@@ -1,12 +1,14 @@
 x-es-common: &es-common
   image: external-knn-bench-es:${PLUGIN_VERSION:-9.2.1}
-  cpus: "${CPUS_PER_NODE:-2}"
-  mem_limit: "${ES_MEM_LIMIT:-4g}"
+  cpus: "${ES_CPUS_PER_NODE:-2}"
+  mem_limit: "${ES_MEM_LIMIT:-5g}"
+  volumes:
+    - "${BENCH_CERTS_DIR:-./certs}:/certs:ro"
   environment: &es-env
     cluster.name: external-knn-bench
     discovery.seed_hosts: es-node-1,es-node-2,es-node-3
     cluster.initial_master_nodes: es-node-1,es-node-2,es-node-3
-    node.processors: "${CPUS_PER_NODE:-2}"
+    node.processors: "${ES_CPUS_PER_NODE:-2}"
     xpack.security.enabled: "false"
     xpack.security.enrollment.enabled: "false"
     xpack.ml.enabled: "false"
@@ -23,7 +25,7 @@ x-es-common: &es-common
     external_knn.providers.redis.timeout: "5s"
     external_knn.providers.redis.cluster.allow_partial_results: "false"
     external_knn.providers.vespa.type: "vespa"
-    external_knn.providers.vespa.endpoints: "http://vespa-1:8080,http://vespa-2:8080,http://vespa-3:8080"
+    external_knn.providers.vespa.endpoints: "${EXTERNAL_SCHEME:-https}://vespa-1:${VESPA_INTERNAL_PORT:-8443},${EXTERNAL_SCHEME:-https}://vespa-2:${VESPA_INTERNAL_PORT:-8443},${EXTERNAL_SCHEME:-https}://vespa-3:${VESPA_INTERNAL_PORT:-8443}"
     external_knn.providers.vespa.http_version: "http2"
     external_knn.providers.vespa.timeout: "5s"
     external_knn.providers.vespa.connect_timeout: "5s"
@@ -35,6 +37,27 @@ x-es-common: &es-common
     external_knn.providers.vespa.score_mode: "clamp_zero"
     external_knn.providers.vespa.vector_encoding: "${VESPA_VECTOR_ENCODING:-hex}"
     external_knn.providers.vespa.target_hits_mode: "target_hits"
+    external_knn.providers.qdrant.type: "qdrant"
+    external_knn.providers.qdrant.endpoints: "${EXTERNAL_SCHEME:-https}://qdrant-1:6333,${EXTERNAL_SCHEME:-https}://qdrant-2:6333,${EXTERNAL_SCHEME:-https}://qdrant-3:6333"
+    external_knn.providers.qdrant.http_version: "http2"
+    external_knn.providers.qdrant.timeout: "5s"
+    external_knn.providers.qdrant.connect_timeout: "5s"
+    external_knn.providers.qdrant.max_concurrent_requests: "256"
+    external_knn.providers.qdrant.scatter_gather: "true"
+    external_knn.providers.qdrant.allow_partial_results: "false"
+    external_knn.providers.qdrant.hnsw_ef: "100"
+    external_knn.providers.qdrant.id_from_point_id: "true"
+    external_knn.providers.milvus.type: "milvus"
+    external_knn.providers.milvus.endpoints: "${EXTERNAL_SCHEME:-https}://milvus-1:${MILVUS_INTERNAL_HTTP_PORT:-19532},${EXTERNAL_SCHEME:-https}://milvus-2:${MILVUS_INTERNAL_HTTP_PORT:-19532},${EXTERNAL_SCHEME:-https}://milvus-3:${MILVUS_INTERNAL_HTTP_PORT:-19532}"
+    external_knn.providers.milvus.http_version: "http2"
+    external_knn.providers.milvus.timeout: "5s"
+    external_knn.providers.milvus.connect_timeout: "5s"
+    external_knn.providers.milvus.max_concurrent_requests: "256"
+    external_knn.providers.milvus.scatter_gather: "true"
+    external_knn.providers.milvus.allow_partial_results: "false"
+    external_knn.providers.milvus.ef: "100"
+    external_knn.providers.milvus.consistency_level: "Eventually"
+    external_knn.providers.milvus.id_from_primary_key: "true"
   healthcheck:
     test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null || exit 1"]
     interval: 2s
@@ -47,7 +70,7 @@ x-redis-common: &redis-common
   image: ${REDIS_IMAGE:-redis:8.4.0}
   profiles: ["redis"]
   cpus: "${CPUS_PER_NODE:-2}"
-  mem_limit: "${REDIS_MEM_LIMIT:-2g}"
+  mem_limit: "${REDIS_MEM_LIMIT:-4g}"
   healthcheck:
     test: ["CMD", "redis-cli", "PING"]
     interval: 1s
@@ -60,7 +83,9 @@ x-vespa-common: &vespa-common
   image: ${VESPA_IMAGE:-vespaengine/vespa:8}
   profiles: ["vespa"]
   cpus: "${CPUS_PER_NODE:-2}"
-  mem_limit: "${VESPA_MEM_LIMIT:-3g}"
+  mem_limit: "${VESPA_MEM_LIMIT:-5g}"
+  volumes:
+    - "${BENCH_CERTS_DIR:-./certs}:/certs:ro"
   environment: &vespa-env
     VESPA_IGNORE_NOT_ENOUGH_MEMORY: "true"
     VESPA_CONFIGSERVERS: "vespa-1"
@@ -69,8 +94,52 @@ x-vespa-common: &vespa-common
   networks:
     - bench-net
 
+x-qdrant-common: &qdrant-common
+  image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.13.4}
+  profiles: ["qdrant"]
+  cpus: "${CPUS_PER_NODE:-2}"
+  mem_limit: "${QDRANT_MEM_LIMIT:-4g}"
+  volumes:
+    - "${BENCH_CERTS_DIR:-./certs}:/certs:ro"
+  environment:
+    QDRANT__TELEMETRY_DISABLED: "true"
+    QDRANT__LOG_LEVEL: "WARN"
+    QDRANT__SERVICE__ENABLE_TLS: "${QDRANT_ENABLE_TLS:-true}"
+    QDRANT__TLS__CERT: "/certs/server.pem"
+    QDRANT__TLS__KEY: "/certs/server.key"
+  healthcheck:
+    test: ["CMD-SHELL", "/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"]
+    interval: 1s
+    timeout: 2s
+    retries: 20
+  networks:
+    - bench-net
+
+x-milvus-common: &milvus-common
+  image: ${MILVUS_IMAGE:-milvusdb/milvus:v2.5.10}
+  profiles: ["milvus"]
+  cpus: "${CPUS_PER_NODE:-2}"
+  mem_limit: "${MILVUS_MEM_LIMIT:-5g}"
+  command: ["milvus", "run", "standalone"]
+  volumes:
+    - "${BENCH_CERTS_DIR:-./certs}:/milvus/configs/cert:ro"
+  environment:
+    ETCD_USE_EMBED: "true"
+    ETCD_DATA_DIR: "/var/lib/milvus/etcd"
+    COMMON_STORAGETYPE: "local"
+    DEPLOY_MODE: "STANDALONE"
+    PROXY_HTTP_PORT: "${MILVUS_INTERNAL_HTTP_PORT:-19532}"
+    COMMON_SECURITY_TLSMODE: "${MILVUS_TLS_MODE:-1}"
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9091/healthz | grep -qi ok || exit 1"]
+    interval: 2s
+    timeout: 5s
+    retries: 45
+  networks:
+    - bench-net
+
 services:
-  # --- 3 Independent Standalone Redis Shards (HNSW, coordinated directly by external_knn) ---
+  # --- 3 Independent Standalone Redis Shards (Durable AOF everysec, HNSW, coordinated by external_knn) ---
   redis-1:
     <<: *redis-common
     ports:
@@ -82,7 +151,9 @@ services:
       - --save
       - ""
       - --appendonly
-      - "no"
+      - "${REDIS_APPENDONLY:-yes}"
+      - --appendfsync
+      - "${REDIS_APPENDFSYNC:-everysec}"
       # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
       # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
       - --io-threads
@@ -90,7 +161,7 @@ services:
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
-      - "${REDIS_MAXMEMORY:-1700m}"
+      - "${REDIS_MAXMEMORY:-3500m}"
       - --maxmemory-policy
       - noeviction
 
@@ -105,15 +176,15 @@ services:
       - --save
       - ""
       - --appendonly
-      - "no"
-      # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
-      # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
+      - "${REDIS_APPENDONLY:-yes}"
+      - --appendfsync
+      - "${REDIS_APPENDFSYNC:-everysec}"
       - --io-threads
       - "${REDIS_IO_THREADS:-1}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
-      - "${REDIS_MAXMEMORY:-1700m}"
+      - "${REDIS_MAXMEMORY:-3500m}"
       - --maxmemory-policy
       - noeviction
 
@@ -128,19 +199,19 @@ services:
       - --save
       - ""
       - --appendonly
-      - "no"
-      # Keep Redis io-threads=1 (Redis 8 default): enabling io-threads>1 degrades RediSearch
-      # FT.SEARCH module-blocked-client wakeups (~2.8x lower QPS, ~6x higher p99); scale via search-workers.
+      - "${REDIS_APPENDONLY:-yes}"
+      - --appendfsync
+      - "${REDIS_APPENDFSYNC:-everysec}"
       - --io-threads
       - "${REDIS_IO_THREADS:-1}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
-      - "${REDIS_MAXMEMORY:-1700m}"
+      - "${REDIS_MAXMEMORY:-3500m}"
       - --maxmemory-policy
       - noeviction
 
-  # --- 3-Node Distributed Vespa 8 Cluster (3 Content Shards + 3 Stateless Containers) ---
+  # --- 3-Node Distributed Vespa 8 Cluster (3 Content Shards + 3 Stateless Containers, HTTPS/HTTP2 :8443) ---
   vespa-1:
     <<: *vespa-common
     hostname: vespa-1
@@ -151,6 +222,7 @@ services:
     ports:
       - "127.0.0.1:${VESPA_CONFIG_PORT:-19071}:19071"
       - "127.0.0.1:${VESPA1_PORT:-18081}:8080"
+      - "127.0.0.1:${VESPA1_TLS_PORT:-18441}:8443"
       - "127.0.0.1:${VESPA1_METRICS_PORT:-19091}:19092"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:19071/state/v1/health >/dev/null || exit 1"]
@@ -167,6 +239,7 @@ services:
       VESPA_HOSTNAME: vespa-2
     ports:
       - "127.0.0.1:${VESPA2_PORT:-18082}:8080"
+      - "127.0.0.1:${VESPA2_TLS_PORT:-18442}:8443"
       - "127.0.0.1:${VESPA2_METRICS_PORT:-19092}:19092"
     healthcheck:
       test: ["CMD-SHELL", "pgrep -f vespa-configproxy >/dev/null || exit 1"]
@@ -183,6 +256,7 @@ services:
       VESPA_HOSTNAME: vespa-3
     ports:
       - "127.0.0.1:${VESPA3_PORT:-18083}:8080"
+      - "127.0.0.1:${VESPA3_TLS_PORT:-18443}:8443"
       - "127.0.0.1:${VESPA3_METRICS_PORT:-19093}:19092"
     healthcheck:
       test: ["CMD-SHELL", "pgrep -f vespa-configproxy >/dev/null || exit 1"]
@@ -190,8 +264,42 @@ services:
       timeout: 5s
       retries: 45
 
-  # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, external-knn Pre-Installed) ---
-  # Only es-node-1 declares build: so the custom ES+plugin image is built once and shared.
+  # --- 3 Independent Standalone Qdrant Shards (HTTPS/HTTP2, multi-segment HNSW, coordinated by external_knn) ---
+  qdrant-1:
+    <<: *qdrant-common
+    ports:
+      - "127.0.0.1:${QDRANT1_PORT:-16331}:6333"
+
+  qdrant-2:
+    <<: *qdrant-common
+    ports:
+      - "127.0.0.1:${QDRANT2_PORT:-16332}:6333"
+
+  qdrant-3:
+    <<: *qdrant-common
+    ports:
+      - "127.0.0.1:${QDRANT3_PORT:-16333}:6333"
+
+  # --- 3 Independent Standalone Milvus 2.5 Shards (HTTPS TLS, Embedded etcd + Local Storage, HNSW) ---
+  milvus-1:
+    <<: *milvus-common
+    ports:
+      - "127.0.0.1:${MILVUS1_PORT:-19531}:${MILVUS_INTERNAL_HTTP_PORT:-19532}"
+      - "127.0.0.1:${MILVUS1_METRICS_PORT:-19191}:9091"
+
+  milvus-2:
+    <<: *milvus-common
+    ports:
+      - "127.0.0.1:${MILVUS2_PORT:-19532}:${MILVUS_INTERNAL_HTTP_PORT:-19532}"
+      - "127.0.0.1:${MILVUS2_METRICS_PORT:-19192}:9091"
+
+  milvus-3:
+    <<: *milvus-common
+    ports:
+      - "127.0.0.1:${MILVUS3_PORT:-19533}:${MILVUS_INTERNAL_HTTP_PORT:-19532}"
+      - "127.0.0.1:${MILVUS3_METRICS_PORT:-19193}:9091"
+
+  # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, external-knn + TLS CA Keystore Pre-Installed) ---
   es-node-1:
     <<: *es-common
     build:
