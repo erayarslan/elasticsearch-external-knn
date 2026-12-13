@@ -409,6 +409,13 @@ public final class QdrantCodec {
     }
 
     private static long parseStrictNonNegativeLong(XContentParser parser, String label) throws IOException {
+        XContentParser.NumberType nt = parser.numberType();
+        if (nt == XContentParser.NumberType.BIG_INTEGER) {
+            throw new QdrantProtocolException("Qdrant " + label + " exceeds signed 64-bit long range");
+        }
+        if (nt != XContentParser.NumberType.INT && nt != XContentParser.NumberType.LONG) {
+            throw new QdrantProtocolException("Qdrant " + label + " must be an exact integer, got [" + nt + "]");
+        }
         final long parsed;
         try {
             parsed = parser.longValue(false);

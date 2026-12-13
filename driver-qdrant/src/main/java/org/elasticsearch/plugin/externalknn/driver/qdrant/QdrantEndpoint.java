@@ -18,6 +18,8 @@ package org.elasticsearch.plugin.externalknn.driver.qdrant;
 
 import org.elasticsearch.core.Nullable;
 
+import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
@@ -47,16 +49,25 @@ public final class QdrantEndpoint {
             throw new IllegalArgumentException("Qdrant endpoint URL must not be blank");
         }
         String trimmed = raw.trim();
+        String safeUrl = HttpClientSupport.redactUrlForError(trimmed);
         final URI parsed;
         try {
             parsed = new URI(trimmed);
         } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Invalid Qdrant endpoint URL [" + trimmed + "]: " + ex.getMessage(), ex);
+            if (trimmed.indexOf('@') >= 0) {
+                throw new IllegalArgumentException("Invalid Qdrant endpoint URL [" + safeUrl + "]: " + ex.getReason());
+            }
+            throw new IllegalArgumentException("Invalid Qdrant endpoint URL [" + safeUrl + "]: " + ex.getReason(), ex);
         }
 
+        if (parsed.getRawUserInfo() != null) {
+            throw new IllegalArgumentException(
+                "Qdrant endpoint URL must not embed credentials; store api_key in Elasticsearch keystore instead"
+            );
+        }
         String scheme = parsed.getScheme();
         if (scheme == null) {
-            throw new IllegalArgumentException("Qdrant endpoint URL [" + trimmed + "] must specify http:// or https:// scheme");
+            throw new IllegalArgumentException("Qdrant endpoint URL [" + safeUrl + "] must specify http:// or https:// scheme");
         }
         String lowerScheme = scheme.toLowerCase(Locale.ROOT);
         if ("http".equals(lowerScheme) == false && "https".equals(lowerScheme) == false) {
@@ -64,23 +75,18 @@ public final class QdrantEndpoint {
                 "Unsupported Qdrant endpoint scheme [" + scheme + "]; only http and https are allowed"
             );
         }
-        if (parsed.getRawUserInfo() != null) {
-            throw new IllegalArgumentException(
-                "Qdrant endpoint URL must not embed credentials; store api_key in Elasticsearch keystore instead"
-            );
-        }
         String host = parsed.getHost();
         if (host == null || host.isBlank()) {
-            throw new IllegalArgumentException("Qdrant endpoint URL [" + trimmed + "] is missing a valid host");
+            throw new IllegalArgumentException("Qdrant endpoint URL [" + safeUrl + "] is missing a valid host");
         }
         String canonicalHost = host.toLowerCase(Locale.ROOT);
         int port = parsed.getPort();
         if (port == 0 || port > 65535 || port < -1) {
-            throw new IllegalArgumentException("Invalid port [" + port + "] in Qdrant endpoint URL [" + trimmed + "]");
+            throw new IllegalArgumentException("Invalid port [" + port + "] in Qdrant endpoint URL [" + safeUrl + "]");
         }
         int canonicalPort = (("http".equals(lowerScheme) && port == 80) || ("https".equals(lowerScheme) && port == 443)) ? -1 : port;
         if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
-            throw new IllegalArgumentException("Qdrant endpoint URL [" + trimmed + "] must not contain query parameters or fragments");
+            throw new IllegalArgumentException("Qdrant endpoint URL [" + safeUrl + "] must not contain query parameters or fragments");
         }
 
         String rawPath = parsed.getRawPath();
@@ -98,7 +104,7 @@ public final class QdrantEndpoint {
             URI base = new URI(prefix);
             return new QdrantEndpoint(base, prefix);
         } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Failed to normalize Qdrant endpoint URL [" + trimmed + "]", ex);
+            throw new IllegalArgumentException("Failed to normalize Qdrant endpoint URL [" + safeUrl + "]", ex);
         }
     }
 

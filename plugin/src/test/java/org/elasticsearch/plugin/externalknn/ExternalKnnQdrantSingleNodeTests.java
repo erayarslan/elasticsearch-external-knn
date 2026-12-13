@@ -27,6 +27,7 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -40,6 +41,7 @@ import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.ExecutionMode;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -71,6 +73,7 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
     private final AtomicBoolean failAll = new AtomicBoolean(false);
     private final AtomicBoolean failShard1 = new AtomicBoolean(false);
     private final AtomicBoolean payloadIdMode = new AtomicBoolean(false);
+    private final AtomicReference<String> requiredApiKey = new AtomicReference<>(null);
     private final long[] shardRepresentativeId = new long[3];
 
     @Override
@@ -78,6 +81,10 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
         for (int s = 0; s < 3; s++) {
             final int shardIdx = s;
             qdrantShards[s] = MockQdrantServer.http(req -> {
+                String expectedKey = requiredApiKey.get();
+                if (expectedKey != null && expectedKey.equals(req.header("api-key")) == false) {
+                    return MockQdrantServer.MockResponse.statusJson(401, "{\"status\":{\"error\":\"unauthorized\"}}");
+                }
                 if (failAll.get() || (shardIdx == 1 && failShard1.get())) {
                     return MockQdrantServer.MockResponse.statusJson(500, "{\"status\":{\"error\":\"10.88.77.66 internal_secret\"}}");
                 }
@@ -389,6 +396,50 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
             }
         } finally {
             payloadIdMode.set(false);
+        }
+
+        // 7. End-to-end ExternalKnnPlugin.reload(Settings) for an HTTP driver (C1 + H10):
+        //    live API-key rotation survives closing the reload MockSecureSettings (simulating ES 9.2.1 KeyStoreWrapper.close),
+        //    and a failed phase-1 reload preserves the previously active API key.
+        ExternalKnnPlugin plugin = getInstanceFromNode(PluginsService.class)
+            .filterPlugins(ExternalKnnPlugin.class)
+            .findFirst()
+            .orElseThrow();
+        try {
+            MockSecureSettings reloadV1 = new MockSecureSettings();
+            reloadV1.setString("external_knn.providers.qdrant_main.api_key", "qdrant-key-v1");
+            plugin.reload(Settings.builder().setSecureSettings(reloadV1).build());
+            reloadV1.close();
+
+            requiredApiKey.set("qdrant-key-v1");
+            assertResponse(client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(coordQuery).size(10)), resp -> {
+                assertThat(resp.getHits().getHits().length, equalTo(3));
+            });
+
+            // Phase-1 validation failure (corrupted PEM ca_cert) must reject reload without breaking qdrant-key-v1
+            MockSecureSettings badReload = new MockSecureSettings();
+            badReload.setString("external_knn.providers.qdrant_main.api_key", "qdrant-key-should-not-apply");
+            badReload.setString("external_knn.providers.qdrant_main.tls.ca_cert", "NOT-A-VALID-PEM");
+            expectThrows(IllegalArgumentException.class, () -> plugin.reload(Settings.builder().setSecureSettings(badReload).build()));
+            badReload.close();
+            assertResponse(client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(coordQuery).size(10)), resp -> {
+                assertThat(resp.getHits().getHits().length, equalTo(3));
+            });
+
+            // Rotate cleanly to v2
+            MockSecureSettings reloadV2 = new MockSecureSettings();
+            reloadV2.setString("external_knn.providers.qdrant_main.api_key", "qdrant-key-v2");
+            plugin.reload(Settings.builder().setSecureSettings(reloadV2).build());
+            reloadV2.close();
+            requiredApiKey.set("qdrant-key-v2");
+            assertResponse(client().prepareSearch("catalog").setSource(new SearchSourceBuilder().query(coordQuery).size(10)), resp -> {
+                assertThat(resp.getHits().getHits().length, equalTo(3));
+            });
+        } finally {
+            requiredApiKey.set(null);
+            MockSecureSettings clearKey = new MockSecureSettings();
+            plugin.reload(Settings.builder().setSecureSettings(clearKey).build());
+            clearKey.close();
         }
     }
 

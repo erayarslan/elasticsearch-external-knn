@@ -142,6 +142,7 @@ public final class AsyncVespaClient implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final AtomicReference<ConfigSnapshot> configRef;
     private final Set<HttpClient> retiringClients = ConcurrentHashMap.newKeySet();
+    private final Set<ScheduledFuture<?>> retirementFutures = ConcurrentHashMap.newKeySet();
     private final AtomicInteger roundRobin = new AtomicInteger(0);
     private final AtomicInteger inFlight = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -272,6 +273,9 @@ public final class AsyncVespaClient implements AutoCloseable {
         Objects.requireNonNull(vectorEncoding, "vectorEncoding must not be null");
         Objects.requireNonNull(targetHitsMode, "targetHitsMode must not be null");
         Objects.requireNonNull(authHeader, "authHeader must not be null");
+        if (maxConcurrentRequests < 1) {
+            throw new IllegalArgumentException("maxConcurrentRequests must be >= 1, got [" + maxConcurrentRequests + "]");
+        }
         HttpClientSupport.ClientLease oldLeaseToRetire = null;
         long prevTimeoutNanos = 0L;
         synchronized (configLock) {
@@ -288,6 +292,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 nextLease = new HttpClientSupport.ClientLease(nextClient);
                 oldLeaseToRetire = prev.clientLease();
                 prevTimeoutNanos = prev.timeoutNanos();
+                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
             }
             configRef.set(
                 new ConfigSnapshot(
@@ -312,9 +317,11 @@ public final class AsyncVespaClient implements AutoCloseable {
             );
         }
         if (oldLeaseToRetire != null) {
-            HttpClientSupport.retireClientGracefully(
-                oldLeaseToRetire,
+            HttpClientSupport.scheduleClientForcedShutdown(
+                oldLeaseToRetire.client(),
                 retiringClients,
+                retirementFutures,
+                closed,
                 scheduler,
                 prevTimeoutNanos,
                 "vespa",
@@ -346,6 +353,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                     nextLease = new HttpClientSupport.ClientLease(nextClient);
                     oldLeaseToRetire = prev.clientLease();
                     prevTimeoutNanos = prev.timeoutNanos();
+                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
                 }
                 configRef.set(
                     new ConfigSnapshot(
@@ -375,9 +383,11 @@ public final class AsyncVespaClient implements AutoCloseable {
             }
         }
         if (oldLeaseToRetire != null) {
-            HttpClientSupport.retireClientGracefully(
-                oldLeaseToRetire,
+            HttpClientSupport.scheduleClientForcedShutdown(
+                oldLeaseToRetire.client(),
                 retiringClients,
+                retirementFutures,
+                closed,
                 scheduler,
                 prevTimeoutNanos,
                 "vespa",
@@ -561,11 +571,10 @@ public final class AsyncVespaClient implements AutoCloseable {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)));
-            // JDK HttpClient does not support h2c prior knowledge; requesting HTTP_2 over plaintext
-            // http:// sends "Upgrade: h2c" on every POST (which Vespa Jetty declines on requests with
-            // bodies, degrading throughput ~30-40%). Use keep-alive HTTP/1.1 for plaintext http://
-            // while keeping true ALPN HTTP/2 multiplexing for https:// endpoints.
-            if (cfg.httpVersion() == VespaHttpVersion.HTTP_2 && endpoint.isPlaintextHttp()) {
+            // Unconditionally enforce HTTP/1.1 on plaintext http:// POSTs to avoid JDK h2c upgrade
+            // overhead and eliminate any TOCTOU window during live HTTP_1_1 -> HTTP_2 reloads;
+            // retain true ALPN HTTP/2 multiplexing for https:// endpoints.
+            if (endpoint.isPlaintextHttp()) {
                 reqBuilder.version(HttpClient.Version.HTTP_1_1);
             }
 
@@ -594,7 +603,19 @@ public final class AsyncVespaClient implements AutoCloseable {
                 return sub;
             };
 
-            CompletableFuture<HttpResponse<byte[]>> responseFuture = sendWithActiveLease(httpRequest, bodyHandler);
+            final CompletableFuture<HttpResponse<byte[]>> responseFuture;
+            try {
+                responseFuture = sendWithActiveLease(httpRequest, bodyHandler);
+            } catch (IOException ioe) {
+                if (attempt + 1 < maxAttempts
+                    && (deadlineNanos - System.nanoTime()) >= MIN_RETRY_BUDGET_NANOS
+                    && closed.get() == false) {
+                    executeAttempt(endpoints, startIndex, attempt + 1, maxAttempts, deadlineNanos, spec, listener);
+                    return;
+                }
+                listener.onFailure(ioe);
+                return;
+            }
             if (responseFuture == null) {
                 listener.onFailure(new ClientClosedException("Vespa KNN client is closed"));
                 return;
@@ -603,9 +624,9 @@ public final class AsyncVespaClient implements AutoCloseable {
             // End-to-end deadline timer covers BOTH headers AND full response body streaming.
             // Dispatch abort/cancel onto the external_knn executor so ES's single-threaded scheduler
             // never executes downstream search continuations inline.
-            final ScheduledFuture<?> deadlineTask;
+            final Runnable cancelDeadline;
             try {
-                deadlineTask = scheduleDeadline(remainingNanos, () -> {
+                cancelDeadline = scheduleDeadline(remainingNanos, () -> {
                     if (timedOutByDeadline.compareAndSet(false, true)) {
                         Runnable abortAction = () -> {
                             BoundedByteArraySubscriber sub = activeSubscriberRef.get();
@@ -622,19 +643,18 @@ public final class AsyncVespaClient implements AutoCloseable {
                     }
                 });
             } catch (RejectedExecutionException rex) {
+                timedOutByDeadline.set(true);
                 BoundedByteArraySubscriber sub = activeSubscriberRef.get();
                 if (sub != null) {
                     sub.abort(rex);
                 }
                 responseFuture.cancel(true);
-                listener.onFailure(new IOException("Vespa deadline scheduler rejected request", rex));
+                listener.onFailure(rex);
                 return;
             }
 
             responseFuture.whenComplete((response, throwable) -> {
-                if (deadlineTask != null) {
-                    deadlineTask.cancel(false);
-                }
+                cancelDeadline.run();
                 final KnnHitList hits;
                 try {
                     BoundedByteArraySubscriber sub = activeSubscriberRef.get();
@@ -756,7 +776,7 @@ public final class AsyncVespaClient implements AutoCloseable {
     private CompletableFuture<HttpResponse<byte[]>> sendWithActiveLease(
         HttpRequest httpRequest,
         HttpResponse.BodyHandler<byte[]> bodyHandler
-    ) {
+    ) throws IOException {
         for (int attempt = 0; attempt < 4; attempt++) {
             if (closed.get()) {
                 return null;
@@ -765,20 +785,35 @@ public final class AsyncVespaClient implements AutoCloseable {
             if (lease.tryAcquireDispatch()) {
                 try {
                     return lease.client().sendAsync(httpRequest, bodyHandler);
+                } catch (RejectedExecutionException rex) {
+                    if (closed.get()) {
+                        return null;
+                    }
+                    throw rex;
                 } finally {
                     lease.releaseDispatch();
                 }
             }
         }
-        return null;
-    }
-
-    @Nullable
-    private ScheduledFuture<?> scheduleDeadline(long delayNanos, Runnable onTimeout) {
-        if (scheduler == null) {
+        if (closed.get()) {
             return null;
         }
-        return scheduler.schedule(onTimeout, Math.max(1L, delayNanos), TimeUnit.NANOSECONDS);
+        throw new IOException("Vespa HTTP transport reloaded concurrently during dispatch");
+    }
+
+    private Runnable scheduleDeadline(long delayNanos, Runnable onTimeout) {
+        long clamped = Math.max(1L, delayNanos);
+        if (scheduler != null) {
+            ScheduledFuture<?> future = scheduler.schedule(onTimeout, clamped, TimeUnit.NANOSECONDS);
+            return () -> future.cancel(false);
+        }
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        CompletableFuture.delayedExecutor(clamped, TimeUnit.NANOSECONDS, executor).execute(() -> {
+            if (cancelled.get() == false) {
+                onTimeout.run();
+            }
+        });
+        return () -> cancelled.set(true);
     }
 
     private static Exception unwrapAndTranslate(Throwable t) {
@@ -928,6 +963,7 @@ public final class AsyncVespaClient implements AutoCloseable {
             toClose.add(activeLease.client());
             toClose.addAll(retiringClients);
             retiringClients.clear();
+            HttpClientSupport.cancelRetirementFutures(retirementFutures);
         }
         HttpClientSupport.closeAllClients(toClose, 2_000L, "vespa", logger);
     }

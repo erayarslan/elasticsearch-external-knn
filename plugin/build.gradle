@@ -19,7 +19,11 @@ import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.bundling.Zip
 import org.gradle.process.CommandLineArgumentProvider
 
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+import java.util.Properties
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
 apply plugin: 'java'
 apply plugin: 'elasticsearch.esplugin'
@@ -32,8 +36,6 @@ esplugin {
   name = 'external-knn'
   description = 'The External KNN plugin offloads HNSW vector search to external vector backends (Redis, Vespa, Qdrant, Milvus) via pluggable drivers.'
   classname = 'org.elasticsearch.plugin.externalknn.ExternalKnnPlugin'
-  licenseFile = rootProject.file('LICENSE.txt')
-  noticeFile = rootProject.file('NOTICE.txt')
 }
 
 dependencies {
@@ -62,22 +64,15 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
   description = 'Verifies plugin ZIP contents (descriptor, entitlement policy, LICENSE/NOTICE, internal module JARs only).'
   dependsOn tasks.named('bundlePlugin')
   def zipFileProvider = tasks.named('bundlePlugin', Zip).flatMap { it.archiveFile }
+  def policyFile = project.layout.projectDirectory.file('src/main/plugin-metadata/entitlement-policy.yaml')
   def ver = project.version.toString()
+  def esVer = elasticsearchVersion.toString()
   inputs.file(zipFileProvider)
+  inputs.file(policyFile)
   doLast {
     File zipFile = zipFileProvider.get().asFile
     if (!zipFile.isFile()) {
       throw new GradleException("Expected plugin bundle ZIP not found: ${zipFile}")
-    }
-    Set<String> entries = [] as LinkedHashSet
-    new ZipFile(zipFile).withCloseable { zf ->
-      zf.entries().each { entry ->
-        if (!entry.directory) {
-          if (!entries.add(entry.name)) {
-            throw new GradleException("Duplicate entry in plugin bundle ZIP: ${entry.name}")
-          }
-        }
-      }
     }
     Set<String> expected = [
       'plugin-descriptor.properties',
@@ -91,8 +86,77 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
       "external-knn-driver-qdrant-${ver}.jar",
       "external-knn-driver-milvus-${ver}.jar"
     ] as LinkedHashSet
-    if (entries != expected) {
-      throw new GradleException("Plugin ZIP entries mismatch. Expected=${expected}, Actual=${entries}")
+    Set<String> entries = [] as LinkedHashSet
+    new ZipFile(zipFile).withCloseable { zf ->
+      zf.entries().each { entry ->
+        if (!entry.directory) {
+          if (!entries.add(entry.name)) {
+            throw new GradleException("Duplicate entry in plugin bundle ZIP: ${entry.name}")
+          }
+        }
+      }
+      if (entries != expected) {
+        throw new GradleException("Plugin ZIP entries mismatch. Expected=${expected}, Actual=${entries}")
+      }
+      // 1. Validate plugin-descriptor.properties contents
+      Properties desc = new Properties()
+      zf.getInputStream(zf.getEntry('plugin-descriptor.properties')).withCloseable { desc.load(it) }
+      if (desc.getProperty('name') != 'external-knn') {
+        throw new GradleException("Unexpected plugin name in descriptor: ${desc.getProperty('name')}")
+      }
+      if (desc.getProperty('version') != ver) {
+        throw new GradleException("Unexpected plugin version in descriptor: ${desc.getProperty('version')} != ${ver}")
+      }
+      if (desc.getProperty('elasticsearch.version') != esVer) {
+        throw new GradleException("Unexpected elasticsearch.version in descriptor: ${desc.getProperty('elasticsearch.version')} != ${esVer}")
+      }
+      if (desc.getProperty('java.version') != '21') {
+        throw new GradleException("Unexpected java.version in descriptor: ${desc.getProperty('java.version')} != 21")
+      }
+      if (desc.getProperty('classname') != 'org.elasticsearch.plugin.externalknn.ExternalKnnPlugin') {
+        throw new GradleException("Unexpected classname in descriptor: ${desc.getProperty('classname')}")
+      }
+      if (!desc.getProperty('description')?.trim()) {
+        throw new GradleException('Empty description in plugin-descriptor.properties')
+      }
+      // 2. Validate entitlement-policy.yaml matches source and is non-empty
+      String expectedPolicy = policyFile.asFile.getText('UTF-8')
+      String bundledPolicy = new String(zf.getInputStream(zf.getEntry('entitlement-policy.yaml')).readAllBytes(), StandardCharsets.UTF_8)
+      if (!bundledPolicy.trim() || bundledPolicy != expectedPolicy) {
+        throw new GradleException('Bundled entitlement-policy.yaml is empty or differs from plugin metadata source')
+      }
+      // 3. Validate every bundled JAR is a valid non-empty JAR containing only org/elasticsearch/plugin/externalknn/** classes
+      Map<String, String> requiredClassByJar = [
+        ("external-knn-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/ExternalKnnPlugin.class',
+        ("external-knn-core-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/engine/ExternalKnnService.class',
+        ("external-knn-driver-redis-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/redis/RedisDriverFactory.class',
+        ("external-knn-driver-vespa-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/vespa/VespaDriverFactory.class',
+        ("external-knn-driver-qdrant-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/qdrant/QdrantDriverFactory.class',
+        ("external-knn-driver-milvus-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/milvus/MilvusDriverFactory.class'
+      ]
+      requiredClassByJar.each { jarName, requiredClass ->
+        byte[] jarBytes = zf.getInputStream(zf.getEntry(jarName)).readAllBytes()
+        if (jarBytes.length == 0) {
+          throw new GradleException("Bundled JAR is empty: ${jarName}")
+        }
+        boolean foundRequired = false
+        new ZipInputStream(new ByteArrayInputStream(jarBytes)).withCloseable { jis ->
+          def je
+          while ((je = jis.nextEntry) != null) {
+            if (!je.directory && je.name.endsWith('.class')) {
+              if (!je.name.startsWith('org/elasticsearch/plugin/externalknn/')) {
+                throw new GradleException("Unexpected third-party class [${je.name}] inside ${jarName}")
+              }
+              if (je.name == requiredClass) {
+                foundRequired = true
+              }
+            }
+          }
+        }
+        if (!foundRequired) {
+          throw new GradleException("Expected class [${requiredClass}] missing from ${jarName}")
+        }
+      }
     }
   }
 }

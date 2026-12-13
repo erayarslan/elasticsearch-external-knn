@@ -19,7 +19,7 @@
   </defs>
   <rect x="0.5" y="0.5" width="1479" height="519" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
   <text x="740.0" y="34" text-anchor="middle" class="title">Production Search Throughput (QPS) — Coordinator vs. Shard Mode (Concurrency 32)</text>
-  <text x="740.0" y="54" text-anchor="middle" class="subtitle">250,000 docs × 768d FLOAT32 · M=16, ef_construction=100, ef_search=100 · Multi-segment ES · HTTPS/HTTP2 TLS · Redis AOF everysec · 60 live writes/s · Recall@10=99.4-100.0%</text>
+  <text x="740.0" y="54" text-anchor="middle" class="subtitle">250,000 docs × 768d FLOAT32 · M=16, ef_construction=100, ef_search=100 · Multi-segment ES · HTTPS/HTTP2 TLS (Redis: TCP) · Redis AOF everysec · 60 live writes/s · Recall@10=99.4-100.0%</text>
   <rect x="399.8" y="69.0" width="12" height="12" rx="3" fill="#1e293b"/>
   <text x="416.8" y="79.0" class="legend">ES Native (6c)</text>
   <rect x="529.6" y="69.0" width="12" height="12" rx="3" fill="#64748b"/>

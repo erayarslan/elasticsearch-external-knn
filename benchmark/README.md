@@ -35,9 +35,9 @@ External competitors (**Redis**, **Qdrant**, **Milvus**, **Vespa**) **never run 
 | **HNSW Parameters** | `M = 16`, `ef_construction = 100` (ES default), `ef_search = 100` across ES (`num_candidates`), Redis (`EF_RUNTIME`), Qdrant (`hnsw_ef`), Milvus (`ef`), and Vespa (`targetHits + exploreAdditionalHits`) |
 | **Segments & Caching** | Natural multi-segment ES (`force_merge = false`, `refresh_interval = 1s`, `index.requests.cache.enable = false`), Qdrant default multi-segment optimizer (`default_segment_number = 0`) |
 | **Durability & Transport** | **Redis 8.4:** `--appendonly yes --appendfsync everysec` (`--io-threads 1`, `--search-workers 2`, binary RESP2, automatic `hybrid_policy` default); **Qdrant 1.13:** HTTPS/HTTP2 + WAL (`on_disk = false`, synchronous `?wait=true` live writes, payload indexes on `category`/`in_stock`/`price`); **Milvus 2.5:** HTTPS TLS on `:19532` + embedded etcd (`INVERTED` on `category`/`in_stock`, `STL_SORT` on `price`, `consistencyLevel = Eventually`); **Vespa 8:** HTTPS/HTTP2 on `:8443` + Proton WAL (`fast-search` on `category`/`in_stock`/`price`, `id_from_match_features = true`, `hex` tensors) |
-| **Scenarios** | 1. Pure KNN (`k=10`) · 2. High-K (`k=100`) · 3. **Filtered 1%** (`cat_0 AND in_stock=true AND price ∈ [100, 300]`, `k=10`) · 4. Hybrid (`BM25 + KNN, k=100`) · 5. Hybrid Full (`+Aggs +Rescore, k=100`) · 6. **Live Traffic** (`Hybrid Full + 60 docs/sec` synchronous concurrent upserts to both ES & external backend, ≥5s window at `c≥16`) |
-| **Execution Modes & Top-`k`** | **`coordinator` (Global Top-`k`):** External engines return a single global top-`k` (`<= k` hits across all 3 shards), then Murmur3-slice onto the 3 ES shards; native ES mirrors this in Hybrid Scenarios 4–6 via top-level `"knn"` (global `KnnSearchPhase` + `"query"`). **`shard` (Per-Shard Local Top-`k`):** Each of the 3 ES shards queries its aligned external shard for up to `k` local hits (up to `3 × k` candidates total before ES Query-Then-Fetch reduces to `size: 10`), matching native ES's `"query.bool.should[].knn"` in Hybrid Scenarios 4–6 (and `"query.knn"` in Scenarios 1–3). See [Global vs. Per-Shard Local Top-`k`](../docs/ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard). |
-| **Concurrency & Samples** | `concurrency = 1, 16, 32`; `50` warmup + `500` measured queries per high-concurrency cell (`200` at `c=1`); `50` unseen queries verified against exact brute-force ground truth |
+| **Scenarios** | 1. Pure KNN (`k=10`) · 2. High-K (`k=100`) · 3. **Filtered 1%** (`cat_0 AND in_stock=true AND price ∈ [100, 300]`, `k=10`) · 4. Hybrid (`BM25 + KNN, k=100`) · 5. Hybrid Full (`+Aggs +Rescore, k=100`) · 6. **Live Traffic** (`Hybrid Full + 60 docs/sec` concurrent upserts to both ES & external backend — synchronous `?wait=true` on Qdrant, async `refresh_interval=1s` / AOF `everysec` on ES/Redis; ≥5s window at `c≥8`, `150` queries at `c=1`) |
+| **Execution Modes & Top-`k`** | **`coordinator` (Global Top-`k`):** External engines return a single global top-`k` (`<= k` hits across all 3 shards), then Murmur3-slice onto the 3 ES shards; native ES mirrors this in Hybrid Scenarios 4–6 via top-level `"knn"` (global `KnnSearchPhase` + `"query"`). **`shard` (Per-Shard Local Top-`k`):** Each of the 3 ES shards queries its aligned external shard for up to `k` local hits (up to `3 × k` candidates total before ES Query-Then-Fetch reduces to `size: 10`), matching native ES's `"query.bool.should[].knn"` in Hybrid Scenarios 4–6. *(Note: the published run below used `"query.knn"` for native ES across Scenarios 1–3 in both modes; the harness now emits top-level `"knn"` for `es_coord` in Scenarios 1–3 on fresh runs.)* See [Global vs. Per-Shard Local Top-`k`](../docs/ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard). |
+| **Concurrency & Samples** | `concurrency = 1, 16, 32`; `50` warmup + `500` measured queries per high-concurrency cell (`200` at `c=1` for Scenarios 1–5; `150` at `c=1` and `≥5s` duration window at `c≥8` for Scenario 6); `50` unseen queries verified against exact brute-force ground truth |
 
 ---
 
@@ -57,7 +57,7 @@ External competitors (**Redis**, **Qdrant**, **Milvus**, **Vespa**) **never run 
    - **Qdrant (`-23.5%`, `271.4` QPS, `p99 243.4 ms` with synchronous `?wait=true` upserts)** holds steady tail latency; **Milvus** drops **`-48.3%`** (`363.3 → 187.8` QPS, `p99 457.8 ms`) because live upserts stream into unindexed growing segments scanned linearly alongside sealed HNSW.
 5. **Memory Footprint at `250k × 768d`:**
    - **Qdrant (`872.1 MiB` RSS)** uses **`54%` less RAM** than **Redis (`1.86 GiB` RSS)** and **Milvus (`1.87 GiB` RSS)** — a critical cost advantage as datasets grow toward millions of 768d/1536d vectors.
-   - *(Note on Qdrant `c=1` `k=10`: single-threaded tiny HTTP/2 responses on Linux loopback hit the 40 ms TCP Delayed ACK timer (`p50 ~48.3 ms` in shard mode), which vanishes completely once `k=100` (`p50 ~8.1 ms`) or concurrent HTTP/2 streams (`c=16, 32`) are active.)*
+   - *(Note on Qdrant `c=1` `k=10`: single-threaded tiny HTTP/2 responses on Linux loopback hit the 40 ms TCP Delayed ACK timer (`p50 ~48.3 ms` in shard mode), which vanishes completely once `k=100` (`p50 8.64 / 7.96 ms`) or concurrent HTTP/2 streams (`c=16, 32`) are active.)*
 
 ---
 
@@ -83,8 +83,8 @@ External competitors (**Redis**, **Qdrant**, **Milvus**, **Vespa**) **never run 
 | `es_matched_coord` / `es_matched_shard` | `100.00%` | baseline (`0.00e+00`) | — | `0` |
 | `redis_coord` / `redis_shard` | `99.40%` | `1.00e-07` | `497` / `497` | `0` |
 | `qdrant_coord` / `qdrant_shard` | `100.00%` | `8.90e-08` | `500` / `500` | `0` |
-| `milvus_coord` / `milvus_shard` | `100.00%` | `1.04e-07` | `500` | `0` |
-| `vespa_coord` / `vespa_shard` | `100.00%` | `9.10e-08` | `500` | `0` |
+| `milvus_coord` / `milvus_shard` | `100.00%` | `1.04e-07` | `500` / `500` | `0` |
+| `vespa_coord` / `vespa_shard` | `100.00%` | `9.10e-08` | `500` / `500` | `0` |
 
 ---
 

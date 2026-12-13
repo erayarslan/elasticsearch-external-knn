@@ -19,14 +19,15 @@ package org.elasticsearch.plugin.externalknn.driver.milvus;
 import com.carrotsearch.randomizedtesting.ThreadFilter;
 
 /**
- * Ignores JVM-global {@code ForkJoinPool.commonPool} and JDK {@code HttpClient} selector worker threads
- * created lazily during test execution.
+ * Ignores JVM-global {@code ForkJoinPool.commonPool-worker-*} and {@code CompletableFutureDelayScheduler}
+ * daemon threads lazily initialized inside JDK {@code java.net.http} / {@code CompletableFuture} internals
+ * while preserving strict leak checks on all {@code HttpClient-*-SelectorManager} and executor threads.
  */
 public final class ForkJoinCommonPoolThreadFilter implements ThreadFilter {
 
     @Override
     public boolean reject(Thread t) {
         String name = t.getName();
-        return name.startsWith("ForkJoinPool.commonPool-worker-") || name.startsWith("HttpClient-");
+        return name.startsWith("ForkJoinPool.commonPool-worker-") || "CompletableFutureDelayScheduler".equals(name);
     }
 }

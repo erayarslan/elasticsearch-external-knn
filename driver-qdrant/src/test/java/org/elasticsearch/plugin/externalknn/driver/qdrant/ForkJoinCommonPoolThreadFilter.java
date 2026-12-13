@@ -19,13 +19,14 @@ package org.elasticsearch.plugin.externalknn.driver.qdrant;
 import com.carrotsearch.randomizedtesting.ThreadFilter;
 
 /**
- * Ignores JVM-global {@code ForkJoinPool.commonPool-worker-*} daemon threads lazily initialized inside
- * JDK {@code java.net.http} / TLS internals while preserving strict leak checks on all
- * {@code HttpClient-*-SelectorManager} and executor threads.
+ * Ignores JVM-global {@code ForkJoinPool.commonPool-worker-*} and {@code CompletableFutureDelayScheduler}
+ * daemon threads lazily initialized inside JDK {@code java.net.http} / {@code CompletableFuture} internals
+ * while preserving strict leak checks on all {@code HttpClient-*-SelectorManager} and executor threads.
  */
 public final class ForkJoinCommonPoolThreadFilter implements ThreadFilter {
     @Override
     public boolean reject(Thread t) {
-        return t.getName().startsWith("ForkJoinPool.commonPool-worker-");
+        String name = t.getName();
+        return name.startsWith("ForkJoinPool.commonPool-worker-") || "CompletableFutureDelayScheduler".equals(name);
     }
 }

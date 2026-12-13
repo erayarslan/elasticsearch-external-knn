@@ -51,6 +51,16 @@ public final class RedisDriverFactory implements KnnDriverFactory {
     }
 
     @Override
+    public List<AffixSetting<SecureString>> secureAffixSettings() {
+        return List.of(
+            RedisDriverSettings.USERNAME,
+            RedisDriverSettings.PASSWORD,
+            RedisDriverSettings.SENTINEL_USERNAME,
+            RedisDriverSettings.SENTINEL_PASSWORD
+        );
+    }
+
+    @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
         boolean clusterEnabled = RedisDriverSettings.CLUSTER_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);
         boolean sentinelEnabled = RedisDriverSettings.SENTINEL_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);

@@ -45,7 +45,7 @@ import java.util.function.Function;
 
 /**
  * Embedded loopback RESP2 TCP server for testing {@link AsyncRedisKnnClient} and
- * end-to-end {@link RedisKnnPlugin} searches without an external Redis dependency.
+ * end-to-end {@code ExternalKnnPlugin} searches without an external Redis dependency.
  */
 public final class MockRedisServer implements Closeable {
 

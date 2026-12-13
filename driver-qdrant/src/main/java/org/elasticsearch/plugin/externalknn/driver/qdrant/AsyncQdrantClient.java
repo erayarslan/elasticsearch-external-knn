@@ -28,6 +28,7 @@ import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
+import org.elasticsearch.plugin.externalknn.util.HitGatherer;
 
 import java.io.IOException;
 import java.net.URI;
@@ -41,9 +42,7 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
@@ -126,6 +125,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final AtomicReference<ConfigSnapshot> configRef;
     private final Set<HttpClient> retiringClients = ConcurrentHashMap.newKeySet();
+    private final Set<ScheduledFuture<?>> retirementFutures = ConcurrentHashMap.newKeySet();
     private final AtomicInteger roundRobin = new AtomicInteger(0);
     private final AtomicInteger inFlight = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -245,6 +245,9 @@ public final class AsyncQdrantClient implements AutoCloseable {
         Objects.requireNonNull(timeout, "timeout must not be null");
         Objects.requireNonNull(connectTimeout, "connectTimeout must not be null");
         Objects.requireNonNull(authHeader, "authHeader must not be null");
+        if (maxConcurrentRequests < 1) {
+            throw new IllegalArgumentException("maxConcurrentRequests must be >= 1, got [" + maxConcurrentRequests + "]");
+        }
         HttpClientSupport.ClientLease oldLeaseToRetire = null;
         long prevTimeoutNanos = 0L;
         synchronized (configLock) {
@@ -261,6 +264,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 nextLease = new HttpClientSupport.ClientLease(nextClient);
                 oldLeaseToRetire = prev.clientLease();
                 prevTimeoutNanos = prev.timeoutNanos();
+                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
             }
             configRef.set(
                 new ConfigSnapshot(
@@ -285,9 +289,11 @@ public final class AsyncQdrantClient implements AutoCloseable {
             );
         }
         if (oldLeaseToRetire != null) {
-            HttpClientSupport.retireClientGracefully(
-                oldLeaseToRetire,
+            HttpClientSupport.scheduleClientForcedShutdown(
+                oldLeaseToRetire.client(),
                 retiringClients,
+                retirementFutures,
+                closed,
                 scheduler,
                 prevTimeoutNanos,
                 "qdrant",
@@ -319,6 +325,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     nextLease = new HttpClientSupport.ClientLease(nextClient);
                     oldLeaseToRetire = prev.clientLease();
                     prevTimeoutNanos = prev.timeoutNanos();
+                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
                 }
                 configRef.set(
                     new ConfigSnapshot(
@@ -348,9 +355,11 @@ public final class AsyncQdrantClient implements AutoCloseable {
             }
         }
         if (oldLeaseToRetire != null) {
-            HttpClientSupport.retireClientGracefully(
-                oldLeaseToRetire,
+            HttpClientSupport.scheduleClientForcedShutdown(
+                oldLeaseToRetire.client(),
                 retiringClients,
+                retirementFutures,
+                closed,
                 scheduler,
                 prevTimeoutNanos,
                 "qdrant",
@@ -503,26 +512,57 @@ public final class AsyncQdrantClient implements AutoCloseable {
         KnnHitList[] shardHits = new KnnHitList[total];
         Exception[] shardErrors = new Exception[total];
         AtomicInteger remaining = new AtomicInteger(total);
+        AtomicBoolean failedFast = new AtomicBoolean(false);
+        Runnable[] cancelHandles = new Runnable[total];
+
+        Runnable cancelAllSiblings = () -> {
+            for (int j = 0; j < total; j++) {
+                Runnable h = cancelHandles[j];
+                if (h != null) {
+                    try {
+                        h.run();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        };
 
         for (int i = 0; i < total; i++) {
+            if (failedFast.get()) {
+                return;
+            }
             final int idx = i;
-            executeSingleEndpoint(endpoints.get(i), deadlineNanos, spec, new ActionListener<>() {
+            Runnable handle = executeSingleEndpoint(endpoints.get(i), deadlineNanos, spec, new ActionListener<>() {
                 @Override
                 public void onResponse(KnnHitList hits) {
+                    if (failedFast.get()) {
+                        return;
+                    }
                     shardHits[idx] = hits;
                     if (remaining.decrementAndGet() == 0) {
-                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), listener);
+                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), failedFast, listener);
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     shardErrors[idx] = e;
+                    if (allowPartialResults == false) {
+                        if (failedFast.compareAndSet(false, true)) {
+                            cancelAllSiblings.run();
+                            listener.onFailure(e);
+                        }
+                        return;
+                    }
                     if (remaining.decrementAndGet() == 0) {
-                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), listener);
+                        completeScatterGather(endpoints, shardHits, shardErrors, allowPartialResults, spec.k(), failedFast, listener);
                     }
                 }
             });
+            cancelHandles[idx] = handle;
+            if (failedFast.get()) {
+                handle.run();
+                return;
+            }
         }
     }
 
@@ -532,168 +572,54 @@ public final class AsyncQdrantClient implements AutoCloseable {
         Exception[] shardErrors,
         boolean allowPartialResults,
         int k,
+        AtomicBoolean failedFast,
         ActionListener<KnnHitList> listener
     ) {
-        int total = shardHits.length;
-        int failed = 0;
-        Exception firstErr = null;
-        for (int i = 0; i < total; i++) {
-            if (shardErrors[i] != null) {
-                failed++;
-                if (firstErr == null) {
-                    firstErr = shardErrors[i];
-                }
-            }
-        }
-        if (failed == total || (failed > 0 && allowPartialResults == false)) {
-            listener.onFailure(firstErr != null ? firstErr : new IOException("All Qdrant shards failed"));
+        if (failedFast.get()) {
             return;
         }
-        if (failed > 0) {
+        try {
+            int total = shardHits.length;
+            int failed = 0;
+            Exception firstErr = null;
             for (int i = 0; i < total; i++) {
                 if (shardErrors[i] != null) {
-                    logger.warn("Qdrant scatter-gather shard [{}] failed (returning partial results)", endpoints.get(i), shardErrors[i]);
+                    failed++;
+                    if (firstErr == null) {
+                        firstErr = shardErrors[i];
+                    }
                 }
             }
+            if (failed == total || (failed > 0 && allowPartialResults == false)) {
+                listener.onFailure(firstErr != null ? firstErr : new IOException("All Qdrant shards failed"));
+                return;
+            }
+            if (failed > 0) {
+                for (int i = 0; i < total; i++) {
+                    if (shardErrors[i] != null) {
+                        logger.warn("Qdrant scatter-gather shard [{}] failed (returning partial results)", endpoints.get(i), shardErrors[i]);
+                    }
+                }
+            }
+            String partialWarning = failed > 0
+                ? "Qdrant scatter-gather partial results (" + failed + "/" + total + " shards failed)"
+                : null;
+            listener.onResponse(mergeTopK(shardHits, k, partialWarning));
+        } catch (Throwable t) {
+            listener.onFailure(asException(t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
-        String partialWarning = failed > 0
-            ? "Qdrant scatter-gather partial results (" + failed + "/" + total + " shards failed)"
-            : null;
-        listener.onResponse(mergeTopK(shardHits, k, partialWarning));
     }
 
     /**
-     * Merges sorted hit lists from multiple standalone Qdrant shards into global top-k (descending by
-     * score, deduplicating overlapping point IDs by retaining max score).
+     * Merges hit lists from multiple standalone Qdrant shards into global top-k (descending by score,
+     * deduplicating overlapping point IDs by retaining max score) using zero-boxing primitive arrays.
      */
     static KnnHitList mergeTopK(KnnHitList[] shardLists, int k, @Nullable String partialWarning) {
-        int totalCandidates = 0;
-        int nonEmptyCount = 0;
-        int singleNonEmptyIdx = -1;
-        for (int i = 0; i < shardLists.length; i++) {
-            KnnHitList list = shardLists[i];
-            if (list != null && list.isEmpty() == false) {
-                totalCandidates += list.size();
-                nonEmptyCount++;
-                singleNonEmptyIdx = i;
-            }
-        }
-        if (totalCandidates == 0) {
-            return partialWarning != null ? KnnHitList.EMPTY.withPartialFailureMessage(partialWarning) : KnnHitList.EMPTY;
-        }
-        if (nonEmptyCount == 1) {
-            KnnHitList single = shardLists[singleNonEmptyIdx];
-            if (single.size() <= k) {
-                return partialWarning != null ? single.withPartialFailureMessage(partialWarning) : single;
-            }
-            return new KnnHitList(
-                Arrays.copyOf(single.ids(), k),
-                Arrays.copyOf(single.scores(), k),
-                k,
-                partialWarning
-            );
-        }
-
-        // Deduplicate by ID (keeping max score) and select top-k descending by score.
-        Map<Long, Float> merged = new HashMap<>(Math.min(totalCandidates * 2, 16384));
-        for (KnnHitList list : shardLists) {
-            if (list == null) {
-                continue;
-            }
-            long[] ids = list.ids();
-            float[] scores = list.scores();
-            int n = list.size();
-            for (int i = 0; i < n; i++) {
-                long id = ids[i];
-                float score = scores[i];
-                Float prev = merged.get(id);
-                if (prev == null || score > prev) {
-                    merged.put(id, score);
-                }
-            }
-        }
-
-        int size = merged.size();
-        int outCount = Math.min(k, size);
-        // Min-heap of size outCount (by score ascending, tie-broken by id descending so smaller id wins)
-        long[] heapIds = new long[outCount];
-        float[] heapScores = new float[outCount];
-        int heapSize = 0;
-
-        for (Map.Entry<Long, Float> entry : merged.entrySet()) {
-            long id = entry.getKey();
-            float score = entry.getValue();
-            if (heapSize < outCount) {
-                heapIds[heapSize] = id;
-                heapScores[heapSize] = score;
-                siftUpMin(heapIds, heapScores, heapSize);
-                heapSize++;
-            } else if (isBetter(id, score, heapIds[0], heapScores[0])) {
-                heapIds[0] = id;
-                heapScores[0] = score;
-                siftDownMin(heapIds, heapScores, 0, heapSize);
-            }
-        }
-
-        long[] outIds = new long[heapSize];
-        float[] outScores = new float[heapSize];
-        for (int i = heapSize - 1; i >= 0; i--) {
-            outIds[i] = heapIds[0];
-            outScores[i] = heapScores[0];
-            heapSize--;
-            if (heapSize > 0) {
-                heapIds[0] = heapIds[heapSize];
-                heapScores[0] = heapScores[heapSize];
-                siftDownMin(heapIds, heapScores, 0, heapSize);
-            }
-        }
-        return new KnnHitList(outIds, outScores, outIds.length, partialWarning);
-    }
-
-    private static boolean isBetter(long idA, float scoreA, long idB, float scoreB) {
-        if (scoreA != scoreB) {
-            return scoreA > scoreB;
-        }
-        return idA < idB;
-    }
-
-    private static void siftUpMin(long[] ids, float[] scores, int idx) {
-        while (idx > 0) {
-            int parent = (idx - 1) >>> 1;
-            if (isBetter(ids[parent], scores[parent], ids[idx], scores[idx])) {
-                swap(ids, scores, parent, idx);
-                idx = parent;
-            } else {
-                break;
-            }
-        }
-    }
-
-    private static void siftDownMin(long[] ids, float[] scores, int idx, int size) {
-        int half = size >>> 1;
-        while (idx < half) {
-            int left = (idx << 1) + 1;
-            int right = left + 1;
-            int worst = left;
-            if (right < size && isBetter(ids[left], scores[left], ids[right], scores[right])) {
-                worst = right;
-            }
-            if (isBetter(ids[idx], scores[idx], ids[worst], scores[worst])) {
-                swap(ids, scores, idx, worst);
-                idx = worst;
-            } else {
-                break;
-            }
-        }
-    }
-
-    private static void swap(long[] ids, float[] scores, int a, int b) {
-        long ti = ids[a];
-        ids[a] = ids[b];
-        ids[b] = ti;
-        float ts = scores[a];
-        scores[a] = scores[b];
-        scores[b] = ts;
+        KnnHitList gathered = HitGatherer.sortByScoreDesc(HitGatherer.gatherTopK(Arrays.asList(shardLists), k));
+        return partialWarning != null ? gathered.withPartialFailureMessage(partialWarning) : gathered;
     }
 
     private void executeAttempt(
@@ -732,7 +658,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
         });
     }
 
-    private void executeSingleEndpoint(
+    private Runnable executeSingleEndpoint(
         QdrantEndpoint endpoint,
         long deadlineNanos,
         QuerySpec spec,
@@ -741,12 +667,12 @@ public final class AsyncQdrantClient implements AutoCloseable {
         try {
             if (closed.get()) {
                 listener.onFailure(new ClientClosedException("Qdrant KNN client is closed"));
-                return;
+                return () -> {};
             }
             long remainingNanos = deadlineNanos - System.nanoTime();
             if (remainingNanos <= 0L) {
                 listener.onFailure(new TimeoutException("Timed out before sending Qdrant search request"));
-                return;
+                return () -> {};
             }
 
             ConfigSnapshot cfg = configRef.get();
@@ -759,9 +685,10 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)));
-            // Avoid JDK HttpClient's plaintext POST "Upgrade: h2c" fallback overhead on http://;
+            // Unconditionally enforce HTTP/1.1 on plaintext http:// POSTs to avoid JDK h2c upgrade
+            // overhead and eliminate any TOCTOU window during live HTTP_1_1 -> HTTP_2 reloads;
             // retain true ALPN HTTP/2 multiplexing for https:// endpoints.
-            if (cfg.httpVersion() == QdrantHttpVersion.HTTP_2 && endpoint.isPlaintextHttp()) {
+            if (endpoint.isPlaintextHttp()) {
                 reqBuilder.version(HttpClient.Version.HTTP_1_1);
             }
 
@@ -773,6 +700,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
             HttpRequest httpRequest = reqBuilder.build();
             AtomicReference<BoundedByteArraySubscriber> activeSubscriberRef = new AtomicReference<>();
             AtomicBoolean timedOutByDeadline = new AtomicBoolean(false);
+            AtomicBoolean cancelledByCaller = new AtomicBoolean(false);
 
             HttpResponse.BodyHandler<byte[]> bodyHandler = responseInfo -> {
                 int status = responseInfo.statusCode();
@@ -786,20 +714,28 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 activeSubscriberRef.set(sub);
                 if (timedOutByDeadline.get()) {
                     sub.abort(new TimeoutException("Qdrant HTTP response timed out"));
+                } else if (cancelledByCaller.get()) {
+                    sub.abort(new CancellationException("Qdrant sibling request cancelled"));
                 }
                 return sub;
             };
 
-            CompletableFuture<HttpResponse<byte[]>> responseFuture = sendWithActiveLease(httpRequest, bodyHandler);
+            final CompletableFuture<HttpResponse<byte[]>> responseFuture;
+            try {
+                responseFuture = sendWithActiveLease(httpRequest, bodyHandler);
+            } catch (IOException ioe) {
+                listener.onFailure(ioe);
+                return () -> {};
+            }
             if (responseFuture == null) {
                 listener.onFailure(new ClientClosedException("Qdrant KNN client is closed"));
-                return;
+                return () -> {};
             }
 
-            final ScheduledFuture<?> deadlineTask;
+            final Runnable cancelDeadline;
             try {
-                deadlineTask = scheduleDeadline(remainingNanos, () -> {
-                    if (timedOutByDeadline.compareAndSet(false, true)) {
+                cancelDeadline = scheduleDeadline(remainingNanos, () -> {
+                    if (cancelledByCaller.get() == false && timedOutByDeadline.compareAndSet(false, true)) {
                         Runnable abortAction = () -> {
                             BoundedByteArraySubscriber sub = activeSubscriberRef.get();
                             if (sub != null) {
@@ -815,18 +751,31 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     }
                 });
             } catch (RejectedExecutionException rex) {
+                timedOutByDeadline.set(true);
                 BoundedByteArraySubscriber sub = activeSubscriberRef.get();
                 if (sub != null) {
                     sub.abort(rex);
                 }
                 responseFuture.cancel(true);
-                listener.onFailure(new IOException("Qdrant deadline scheduler rejected request", rex));
-                return;
+                listener.onFailure(rex);
+                return () -> {};
             }
 
+            Runnable cancelHandle = () -> {
+                if (cancelledByCaller.compareAndSet(false, true)) {
+                    cancelDeadline.run();
+                    BoundedByteArraySubscriber sub = activeSubscriberRef.get();
+                    if (sub != null) {
+                        sub.abort(new CancellationException("Qdrant sibling request cancelled"));
+                    }
+                    responseFuture.cancel(true);
+                }
+            };
+
             responseFuture.whenComplete((response, throwable) -> {
-                if (deadlineTask != null) {
-                    deadlineTask.cancel(false);
+                cancelDeadline.run();
+                if (cancelledByCaller.get()) {
+                    return;
                 }
                 final KnnHitList hits;
                 try {
@@ -870,8 +819,10 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 }
                 listener.onResponse(hits);
             });
+            return cancelHandle;
         } catch (Exception ex) {
             listener.onFailure(ex);
+            return () -> {};
         } catch (Error err) {
             listener.onFailure(new IllegalStateException("Qdrant fatal error: " + err.getClass().getSimpleName(), err));
             throw err;
@@ -882,7 +833,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
     private CompletableFuture<HttpResponse<byte[]>> sendWithActiveLease(
         HttpRequest httpRequest,
         HttpResponse.BodyHandler<byte[]> bodyHandler
-    ) {
+    ) throws IOException {
         for (int attempt = 0; attempt < 4; attempt++) {
             if (closed.get()) {
                 return null;
@@ -891,12 +842,20 @@ public final class AsyncQdrantClient implements AutoCloseable {
             if (lease.tryAcquireDispatch()) {
                 try {
                     return lease.client().sendAsync(httpRequest, bodyHandler);
+                } catch (RejectedExecutionException rex) {
+                    if (closed.get()) {
+                        return null;
+                    }
+                    throw rex;
                 } finally {
                     lease.releaseDispatch();
                 }
             }
         }
-        return null;
+        if (closed.get()) {
+            return null;
+        }
+        throw new IOException("Qdrant HTTP transport reloaded concurrently during dispatch");
     }
 
     private static QdrantProtocolException buildHttpStatusError(int status, @Nullable byte[] bodyBytes) {
@@ -908,12 +867,19 @@ public final class AsyncQdrantClient implements AutoCloseable {
         return new QdrantProtocolException(message, status, retryableStatus);
     }
 
-    @Nullable
-    private ScheduledFuture<?> scheduleDeadline(long delayNanos, Runnable onTimeout) {
-        if (scheduler == null) {
-            return null;
+    private Runnable scheduleDeadline(long delayNanos, Runnable onTimeout) {
+        long clamped = Math.max(1L, delayNanos);
+        if (scheduler != null) {
+            ScheduledFuture<?> future = scheduler.schedule(onTimeout, clamped, TimeUnit.NANOSECONDS);
+            return () -> future.cancel(false);
         }
-        return scheduler.schedule(onTimeout, Math.max(1L, delayNanos), TimeUnit.NANOSECONDS);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        CompletableFuture.delayedExecutor(clamped, TimeUnit.NANOSECONDS, executor).execute(() -> {
+            if (cancelled.get() == false) {
+                onTimeout.run();
+            }
+        });
+        return () -> cancelled.set(true);
     }
 
     private static Exception unwrapAndTranslate(Throwable t) {
@@ -1061,6 +1027,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
             toClose.add(activeLease.client());
             toClose.addAll(retiringClients);
             retiringClients.clear();
+            HttpClientSupport.cancelRetirementFutures(retirementFutures);
         }
         HttpClientSupport.closeAllClients(toClose, 2_000L, "qdrant", logger);
     }

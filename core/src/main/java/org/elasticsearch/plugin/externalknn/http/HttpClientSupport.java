@@ -33,12 +33,14 @@ import java.security.cert.CertificateFactory;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
@@ -119,10 +121,129 @@ public final class HttpClientSupport {
     }
 
     /**
-     * Retires {@code oldLease} gracefully: waits for any concurrent {@code sendAsync()} call to exit
-     * before triggering {@link HttpClient#shutdown()}, tracks the client in {@code retiringClients},
-     * prunes already-terminated clients, and schedules a forced {@link HttpClient#shutdownNow()}
-     * strictly after {@code max(5s, prevTimeout + 2s)} so valid long-timeout requests are not aborted.
+     * Redacts any embedded {@code user:pass@} authority credentials from a raw URL string before
+     * including it in exception messages or logs.
+     */
+    public static String redactUrlForError(String url) {
+        if (url == null) {
+            return "";
+        }
+        int schemeSep = url.indexOf("://");
+        if (schemeSep >= 0) {
+            int authStart = schemeSep + 3;
+            int pathStart = url.indexOf('/', authStart);
+            int authEnd = pathStart >= 0 ? pathStart : url.length();
+            int atIdx = url.lastIndexOf('@', authEnd - 1);
+            if (atIdx >= authStart) {
+                return url.substring(0, authStart) + "***@" + url.substring(atIdx + 1);
+            }
+        }
+        if (url.indexOf('@') >= 0) {
+            return "<redacted>";
+        }
+        return url;
+    }
+
+    /**
+     * Phase 1 of graceful client retirement — MUST be invoked while holding the caller's {@code configLock}
+     * so a racing {@code close()} always sees {@code oldLease.client()} in {@code retiringClients}.
+     */
+    public static void beginClientRetirement(ClientLease oldLease, Set<HttpClient> retiringClients) {
+        retiringClients.removeIf(HttpClient::isTerminated);
+        retiringClients.add(oldLease.client());
+        oldLease.markRetired();
+    }
+
+    /**
+     * Phase 2 of graceful client retirement — invoked after releasing {@code configLock}. Forces
+     * immediate shutdown if {@code closed} is already true; otherwise schedules forced
+     * {@link HttpClient#shutdownNow()} strictly after {@code max(5s, prevTimeout + 2s)} and tracks
+     * the scheduled future so {@code close()} can cancel pending timers cleanly.
+     */
+    @Nullable
+    public static ScheduledFuture<?> scheduleClientForcedShutdown(
+        HttpClient oldClient,
+        Set<HttpClient> retiringClients,
+        @Nullable Set<ScheduledFuture<?>> retirementFutures,
+        AtomicBoolean closed,
+        @Nullable ScheduledExecutorService scheduler,
+        long prevTimeoutNanos,
+        String providerName,
+        Logger logger
+    ) {
+        if (closed.get()) {
+            closeAllClients(java.util.List.of(oldClient), 2_000L, providerName, logger);
+            retiringClients.remove(oldClient);
+            return null;
+        }
+        long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_TIMEOUT_MARGIN_MS);
+        AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
+        Runnable forceClose = () -> {
+            try {
+                if (oldClient.isTerminated() == false) {
+                    oldClient.shutdownNow();
+                }
+            } catch (Throwable ex) {
+                logger.debug("Error forcing shutdown of retired HTTP client for provider [{}]", providerName, ex);
+            } finally {
+                retiringClients.remove(oldClient);
+                ScheduledFuture<?> f = futureRef.get();
+                if (f != null && retirementFutures != null) {
+                    retirementFutures.remove(f);
+                }
+            }
+        };
+        if (scheduler != null) {
+            try {
+                ScheduledFuture<?> future = scheduler.schedule(forceClose, graceMs, TimeUnit.MILLISECONDS);
+                futureRef.set(future);
+                if (retirementFutures != null) {
+                    retirementFutures.add(future);
+                }
+                if (closed.get()) {
+                    future.cancel(false);
+                    if (retirementFutures != null) {
+                        retirementFutures.remove(future);
+                    }
+                    closeAllClients(java.util.List.of(oldClient), 2_000L, providerName, logger);
+                    retiringClients.remove(oldClient);
+                    return null;
+                }
+                return future;
+            } catch (RejectedExecutionException ignored) {
+                if (closed.get()) {
+                    closeAllClients(java.util.List.of(oldClient), 2_000L, providerName, logger);
+                    retiringClients.remove(oldClient);
+                }
+                return null;
+            }
+        }
+        // Fallback when no scheduler was provided (direct client usage): enforce forced shutdown
+        // via CompletableFuture.delayedExecutor so retired clients never leak indefinitely.
+        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(() -> {
+            if (oldClient.isTerminated() == false) {
+                forceClose.run();
+            } else {
+                retiringClients.remove(oldClient);
+            }
+        });
+        return null;
+    }
+
+    /**
+     * Cancels and clears all tracked client retirement timers during driver shutdown.
+     */
+    public static void cancelRetirementFutures(Set<ScheduledFuture<?>> retirementFutures) {
+        for (ScheduledFuture<?> f : retirementFutures) {
+            try {
+                f.cancel(false);
+            } catch (Throwable ignored) {}
+        }
+        retirementFutures.clear();
+    }
+
+    /**
+     * Convenience wrapper combining {@link #beginClientRetirement} and {@link #scheduleClientForcedShutdown}.
      */
     @Nullable
     public static ScheduledFuture<?> retireClientGracefully(
@@ -133,31 +254,17 @@ public final class HttpClientSupport {
         String providerName,
         Logger logger
     ) {
-        retiringClients.removeIf(HttpClient::isTerminated);
-        HttpClient oldClient = oldLease.client();
-        retiringClients.add(oldClient);
-        oldLease.markRetired();
-
-        if (scheduler == null) {
-            return null;
-        }
-        long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_TIMEOUT_MARGIN_MS);
-        try {
-            return scheduler.schedule(() -> {
-                try {
-                    if (oldClient.isTerminated() == false) {
-                        oldClient.shutdownNow();
-                    }
-                } catch (Throwable ex) {
-                    logger.debug("Error forcing shutdown of retired HTTP client for provider [{}]", providerName, ex);
-                } finally {
-                    retiringClients.remove(oldClient);
-                }
-            }, graceMs, TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException ignored) {
-            // Scheduler shutting down; close() will drain retiringClients.
-            return null;
-        }
+        beginClientRetirement(oldLease, retiringClients);
+        return scheduleClientForcedShutdown(
+            oldLease.client(),
+            retiringClients,
+            null,
+            new AtomicBoolean(false),
+            scheduler,
+            prevTimeoutNanos,
+            providerName,
+            logger
+        );
     }
 
     /**

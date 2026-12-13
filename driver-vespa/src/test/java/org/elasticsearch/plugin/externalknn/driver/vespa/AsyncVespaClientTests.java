@@ -22,6 +22,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.OutputStream;
@@ -30,6 +31,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -63,6 +65,8 @@ public class AsyncVespaClientTests extends ESTestCase {
     public void tearDown() throws Exception {
         scheduler.shutdownNow();
         executor.shutdownNow();
+        scheduler.awaitTermination(5, TimeUnit.SECONDS);
+        executor.awaitTermination(5, TimeUnit.SECONDS);
         super.tearDown();
     }
 
@@ -322,26 +326,40 @@ public class AsyncVespaClientTests extends ESTestCase {
      * never self-deadlock the shared worker pool.
      */
     public void testMidBodyStallTimesOutAndDoesNotDeadlockSmallPool() throws Exception {
-        CountDownLatch releaseSocket = new CountDownLatch(1);
+        final int concurrentRequests = 4; // exceeds 2-thread tinyPool to prove zero pool deadlock
+        CountDownLatch releaseSockets = new CountDownLatch(1);
         ExecutorService tinyPool = Executors.newFixedThreadPool(2);
+        List<Socket> acceptedSockets = java.util.Collections.synchronizedList(new ArrayList<>());
         try (ServerSocket rawServer = new ServerSocket()) {
             rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
             int port = rawServer.getLocalPort();
             Thread acceptThread = new Thread(() -> {
-                try (Socket sock = rawServer.accept()) {
-                    sock.getInputStream().read(new byte[1024]);
-                    OutputStream out = sock.getOutputStream();
-                    // Send HTTP 200 headers with Content-Length: 5000, send 10 bytes, then stall!
-                    out.write(
-                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{\"root\":{")
-                            .getBytes(StandardCharsets.US_ASCII)
-                    );
-                    out.flush();
-                    releaseSocket.await(5, TimeUnit.SECONDS);
-                } catch (Exception ignored) {
-                    // closed by test
+                while (rawServer.isClosed() == false) {
+                    try {
+                        Socket sock = rawServer.accept();
+                        acceptedSockets.add(sock);
+                        Thread worker = new Thread(() -> {
+                            try (sock) {
+                                sock.getInputStream().read(new byte[1024]);
+                                OutputStream out = sock.getOutputStream();
+                                // Send HTTP 200 headers with Content-Length: 5000, send 10 bytes, then stall!
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{\"root\":{")
+                                        .getBytes(StandardCharsets.US_ASCII)
+                                );
+                                out.flush();
+                                releaseSockets.await(5, TimeUnit.SECONDS);
+                            } catch (Exception ignored) {
+                                // closed by test
+                            }
+                        }, "vespa-midbody-stall-conn");
+                        worker.setDaemon(true);
+                        worker.start();
+                    } catch (Exception ignored) {
+                        break;
+                    }
                 }
-            }, "vespa-midbody-stall-test");
+            }, "vespa-midbody-stall-accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
 
@@ -368,18 +386,30 @@ public class AsyncVespaClientTests extends ESTestCase {
                     null
                 )
             ) {
-                ExecutionException ex = expectThrows(
-                    ExecutionException.class,
-                    () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
-                );
-                assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                List<CompletableFuture<KnnHitList>> futures = new ArrayList<>(concurrentRequests);
+                for (int i = 0; i < concurrentRequests; i++) {
+                    CompletableFuture<KnnHitList> f = new CompletableFuture<>();
+                    client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, VespaQueryOptions.EMPTY, futureListener(f));
+                    futures.add(f);
+                }
+                for (CompletableFuture<KnnHitList> f : futures) {
+                    ExecutionException ex = expectThrows(ExecutionException.class, () -> f.get(5, TimeUnit.SECONDS));
+                    assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                }
                 assertThat("inFlight permit must not leak on mid-body timeout", client.inFlightRequests(), equalTo(0));
             } finally {
-                releaseSocket.countDown();
+                releaseSockets.countDown();
+                rawServer.close();
+                for (Socket s : acceptedSockets) {
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {}
+                }
                 acceptThread.join(2000);
             }
         } finally {
             tinyPool.shutdownNow();
+            tinyPool.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -615,6 +645,7 @@ public class AsyncVespaClientTests extends ESTestCase {
         // M11: rejected deadline scheduler fails fast instead of hanging indefinitely
         ScheduledExecutorService shutdownScheduler = Executors.newSingleThreadScheduledExecutor();
         shutdownScheduler.shutdownNow();
+        assertTrue(shutdownScheduler.awaitTermination(5, TimeUnit.SECONDS));
         try (
             MockVespaServer server = MockVespaServer.http(
                 req -> MockVespaServer.MockResponse.okJson(
@@ -647,8 +678,7 @@ public class AsyncVespaClientTests extends ESTestCase {
                 ExecutionException.class,
                 () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
             );
-            assertThat(ex.getCause(), instanceOf(java.io.IOException.class));
-            assertThat(ex.getCause().getCause(), instanceOf(RejectedExecutionException.class));
+            assertThat(ex.getCause(), instanceOf(RejectedExecutionException.class));
             assertThat(client.inFlightRequests(), equalTo(0));
         }
 
@@ -722,6 +752,179 @@ public class AsyncVespaClientTests extends ESTestCase {
         // M1: non-ASCII corrupted PEM in tls.ca_cert must fail validation instead of silently falling back to JVM truststore
         try (SecureString corruptedPem = new SecureString("\u00e9\u00e9\u00e9".toCharArray())) {
             expectThrows(IllegalArgumentException.class, () -> AsyncVespaClient.validateCredentials(null, corruptedPem));
+        }
+    }
+
+    public void testCloseDuringInFlightNullSchedulerStallAndHttpsCaRotation() throws Exception {
+        // 1. H2/H10: close() while request is in flight + post-close ClientClosedException
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        try (
+            MockVespaServer slow = MockVespaServer.http(req -> {
+                slowEntered.countDown();
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockVespaServer.MockResponse.okJson(MockVespaServer.searchResponseJson(new long[] { 1L }, new double[] { 0.9d }, "ext_id"));
+            })
+        ) {
+            AsyncVespaClient client = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(slow.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(5),
+                TimeValue.timeValueSeconds(2),
+                8,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            );
+            CompletableFuture<KnnHitList> inflight = new CompletableFuture<>();
+            client.searchGlobal("products", "embedding", new float[] { 1f }, "ext_id", 5, null, VespaQueryOptions.EMPTY, futureListener(inflight));
+            assertTrue(slowEntered.await(3, TimeUnit.SECONDS));
+
+            client.close();
+            releaseSlow.countDown();
+            expectThrows(ExecutionException.class, () -> inflight.get(5, TimeUnit.SECONDS));
+            assertThat(client.inFlightRequests(), equalTo(0));
+
+            ExecutionException afterClose = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+            assertThat(afterClose.getCause(), instanceOf(ClientClosedException.class));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        } finally {
+            releaseSlow.countDown();
+        }
+
+        // 2. M11: null scheduler still times out mid-body stalls cleanly via delayedExecutor fallback
+        CountDownLatch releaseNullSchedStall = new CountDownLatch(1);
+        try (ServerSocket rawServer = new ServerSocket()) {
+            rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            Thread stallThread = new Thread(() -> {
+                try (Socket sock = rawServer.accept()) {
+                    sock.getInputStream().read(new byte[1024]);
+                    OutputStream out = sock.getOutputStream();
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{\"root\":{")
+                            .getBytes(StandardCharsets.US_ASCII)
+                    );
+                    out.flush();
+                    releaseNullSchedStall.await(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            }, "vespa-null-sched-stall");
+            stallThread.setDaemon(true);
+            stallThread.start();
+            try (
+                AsyncVespaClient nullSchedClient = new AsyncVespaClient(
+                    executor,
+                    null,
+                    null,
+                    List.of("http://127.0.0.1:" + rawServer.getLocalPort()),
+                    VespaHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueMillis(250),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    null,
+                    "q",
+                    null,
+                    true,
+                    ScoreNormalization.CLAMP_ZERO,
+                    VespaVectorEncoding.ARRAY,
+                    VespaTargetHitsMode.TARGET_HITS,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(nullSchedClient, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                assertThat(nullSchedClient.inFlightRequests(), equalTo(0));
+            } finally {
+                releaseNullSchedStall.countDown();
+                stallThread.join(2000);
+            }
+        }
+
+        // 3. H10: live HTTPS CA1 -> CA2 certificate rotation
+        MockVespaServer.TlsMaterial tls1 = MockVespaServer.generateSelfSignedTls(createTempDir("vespa-ca1"));
+        MockVespaServer.TlsMaterial tls2 = MockVespaServer.generateSelfSignedTls(createTempDir("vespa-ca2"));
+        try (
+            MockVespaServer srv1 = MockVespaServer.https(
+                tls1.serverSslContext(),
+                req -> MockVespaServer.MockResponse.okJson(MockVespaServer.searchResponseJson(new long[] { 301L }, new double[] { 0.8d }, "ext_id"))
+            );
+            MockVespaServer srv2 = MockVespaServer.https(
+                tls2.serverSslContext(),
+                req -> MockVespaServer.MockResponse.okJson(MockVespaServer.searchResponseJson(new long[] { 402L }, new double[] { 0.9d }, "ext_id"))
+            );
+            SecureString ca1 = new SecureString(tls1.caCertPem().toCharArray());
+            SecureString ca2 = new SecureString(tls2.caCertPem().toCharArray());
+            AsyncVespaClient tlsClient = new AsyncVespaClient(
+                executor,
+                null,
+                scheduler,
+                List.of(srv1.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                8,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                ca1
+            )
+        ) {
+            assertThat(searchGlobalSync(tlsClient, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY).ids()[0], equalTo(301L));
+
+            tlsClient.updateSettings(
+                List.of(srv2.baseUrl()),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                8,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.ARRAY,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer"
+            );
+            expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(tlsClient, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY)
+            );
+
+            tlsClient.reloadCredentials(null, ca2);
+            assertThat(searchGlobalSync(tlsClient, "products", "embedding", new float[] { 1f }, 5, null, VespaQueryOptions.EMPTY).ids()[0], equalTo(402L));
+            assertThat(tlsClient.inFlightRequests(), equalTo(0));
         }
     }
 

@@ -77,13 +77,26 @@ def merge_reports(parts: list[dict], cpu_pin_override: str = "", allow_config_mi
     merged_cfg = dict(first_cfg)
     merged_cfg["engines"] = merged_engines
     merged_cfg["execution_strategy"] = "sequential_isolated"
+    merged_modes: list[str] = []
+    for p in parts:
+        for m in p["config"].get("modes", []):
+            if m not in merged_modes:
+                merged_modes.append(m)
+    if merged_modes:
+        merged_cfg["modes"] = merged_modes
     merged_cfg["redis_masters"] = max((p["config"].get("redis_masters", 0) for p in parts), default=0)
     redis_policies = [p["config"].get("redis_hybrid_policy") for p in parts if p["config"].get("redis_masters", 0) > 0 and p["config"].get("redis_hybrid_policy")]
     if redis_policies:
         merged_cfg["redis_hybrid_policy"] = redis_policies[-1]
+    redis_channels = [p["config"].get("channels_per_node") for p in parts if p["config"].get("redis_masters", 0) > 0 and p["config"].get("channels_per_node")]
+    if redis_channels:
+        merged_cfg["channels_per_node"] = redis_channels[-1]
     merged_cfg["qdrant_nodes"] = max((p["config"].get("qdrant_nodes", 0) for p in parts), default=0)
     merged_cfg["vespa_nodes"] = max((p["config"].get("vespa_nodes", 0) for p in parts), default=0)
     merged_cfg["vespa_shard_aligned"] = any(p["config"].get("vespa_shard_aligned", False) for p in parts)
+    vespa_encodings = [p["config"].get("vespa_vector_encoding") for p in parts if p["config"].get("vespa_nodes", 0) > 0 and p["config"].get("vespa_vector_encoding")]
+    if vespa_encodings:
+        merged_cfg["vespa_vector_encoding"] = vespa_encodings[-1]
     merged_cfg["milvus_nodes"] = max((p["config"].get("milvus_nodes", 0) for p in parts), default=0)
     merged_cfg["tls_enabled"] = any(p["config"].get("tls_enabled", False) for p in parts)
     achieved_wps = [
@@ -93,6 +106,15 @@ def merge_reports(parts: list[dict], cpu_pin_override: str = "", allow_config_mi
     ]
     if achieved_wps:
         merged_cfg["live_write_achieved_wps"] = round(sum(achieved_wps) / len(achieved_wps), 2)
+    wps_by_engine: dict[str, float] = {}
+    for p in parts:
+        wps = p["config"].get("live_write_achieved_wps", 0.0)
+        if wps > 0:
+            for eng in p["config"].get("engines", []):
+                base = eng.removesuffix("_coord").removesuffix("_shard")
+                wps_by_engine[base] = round(wps, 2)
+    if wps_by_engine:
+        merged_cfg["live_write_achieved_wps_by_engine"] = wps_by_engine
 
     # Preserve base es_processors (from non-matched parts) and record es_matched_processors separately
     base_procs = [
@@ -172,35 +194,54 @@ def merge_reports(parts: list[dict], cpu_pin_override: str = "", allow_config_mi
     merged_recall: dict[str, object] = {}
     for prefix in ("es", "redis", "vespa", "qdrant", "milvus"):
         if prefix == "es":
-            vals = [
-                p.get("recall", {}).get("es_recall_at_10", 0.0)
-                for p in parts
-                if p.get("config", {}).get("es_label", "es") != "es_matched"
-                and p.get("recall", {}).get("es_recall_at_10", 0.0)
+            es_entries = [
+                v for k, v in sorted_by_engine.items()
+                if k in ("es_coord", "es_shard", "es") and v.get("recall_at_10", 0.0) > 0
             ]
-            if not vals:
-                vals = [p.get("recall", {}).get("es_recall_at_10", 0.0) for p in parts if p.get("recall", {}).get("es_recall_at_10", 0.0)]
-            merged_recall["es_recall_at_10"] = vals[0] if vals else 0.0
+            if not es_entries:
+                es_entries = [
+                    v for k, v in sorted_by_engine.items()
+                    if k.startswith("es_") and v.get("recall_at_10", 0.0) > 0
+                ]
+            if es_entries:
+                merged_recall["es_recall_at_10"] = min(v["recall_at_10"] for v in es_entries)
+            else:
+                vals = [
+                    p.get("recall", {}).get("es_recall_at_10", 0.0)
+                    for p in parts
+                    if p.get("recall", {}).get("es_recall_at_10", 0.0) > 0
+                ]
+                merged_recall["es_recall_at_10"] = vals[0] if vals else 0.0
         else:
             rec_key = f"{prefix}_recall_at_10"
             delta_key = f"{prefix}_max_score_delta"
             ov_key = f"{prefix}_overlapping_pairs"
-            match = next((p.get("recall", {}) for p in parts if p.get("recall", {}).get(ov_key, 0) > 0), None)
-            merged_recall[rec_key] = match.get(rec_key, 0.0) if match else 0.0
-            merged_recall[delta_key] = match.get(delta_key, 0.0) if match else 0.0
-            merged_recall[ov_key] = match.get(ov_key, 0) if match else 0
+            eng_entries = [
+                v for k, v in sorted_by_engine.items()
+                if (k == prefix or k.startswith(f"{prefix}_")) and v.get("overlapping_pairs", 0) > 0
+            ]
+            if eng_entries:
+                merged_recall[rec_key] = min(v.get("recall_at_10", 0.0) for v in eng_entries)
+                merged_recall[delta_key] = max(v.get("max_score_delta", 0.0) for v in eng_entries)
+                merged_recall[ov_key] = sum(int(v.get("overlapping_pairs", 0)) for v in eng_entries)
+            else:
+                matches = [p.get("recall", {}) for p in parts if p.get("recall", {}).get(ov_key, 0) > 0]
+                merged_recall[rec_key] = min((m.get(rec_key, 0.0) for m in matches), default=0.0)
+                merged_recall[delta_key] = max((m.get(delta_key, 0.0) for m in matches), default=0.0)
+                merged_recall[ov_key] = sum(int(m.get(ov_key, 0)) for m in matches)
     if sorted_by_engine:
         merged_recall["by_engine"] = sorted_by_engine
 
-    # Merge results preserving scenario order, then concurrency, then canonical engine order
+    # Merge results preserving scenario order, deduplicating (scenario, concurrency, engine) last-writer-wins
     scenario_order: list[str] = []
-    all_results: list[dict] = []
+    deduped_results: dict[tuple[str, int, str], dict] = {}
     for p in parts:
         for r in p.get("results", []):
             if r["scenario"] not in scenario_order:
                 scenario_order.append(r["scenario"])
-            all_results.append(r)
+            deduped_results[(r["scenario"], int(r["concurrency"]), r["engine"])] = r
 
+    all_results = list(deduped_results.values())
     all_results.sort(
         key=lambda r: (
             scenario_order.index(r["scenario"]),

@@ -557,10 +557,7 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
                 // 2. Force TTL expiry while Sentinel is now blackholed -> discovery uses at most half the budget,
                 // retains previous topology with backoff, AND still completes FT.SEARCH against healthy dataMaster!
                 client.updateTopologyRefreshInterval(TimeValue.timeValueMillis(100));
-                long start = System.nanoTime();
-                while (System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(120)) {
-                    Thread.onSpinWait();
-                }
+                Thread.sleep(120L);
                 KnnHitList duringOutage = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
                 assertThat(duringOutage.ids()[0], equalTo(707L));
                 assertThat(sentinelCalls.get(), equalTo(2));
@@ -609,7 +606,7 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
                         List.of(new MockRedisServer.SentinelReplicaInfo(replicaEp.get(), "slave", "ok"))
                     );
                 }
-                return MockRedisServer.errorReply("ERR unexpected");
+                return MockRedisServer.errorReply("ERR unknown subcommand '" + sub + "'");
             })
         ) {
             masterEp.set(new RedisEndpoint("127.0.0.1", master.port()));
@@ -669,6 +666,90 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             releaseGen1.countDown();
             terminate(executor);
         }
+    }
+
+    public void testClusterMovedRedirectParsingAndSentinelMasterFallbackEligibility() {
+        // H6: MOVED handles IPv4, bare IPv6, bracketed IPv6, empty/unspecified hosts via sourceHost; ASK returns null
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 10.0.0.2:7001"),
+                "10.0.0.1"
+            ),
+            equalTo(new RedisEndpoint("10.0.0.2", 7001))
+        );
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 2001:db8::1:7001"),
+                "2001:db8::9"
+            ),
+            equalTo(new RedisEndpoint("2001:db8::1", 7001))
+        );
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 [::1]:7002"),
+                "2001:db8::9"
+            ),
+            equalTo(new RedisEndpoint("::1", 7002))
+        );
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 :7003"),
+                "10.0.0.9"
+            ),
+            equalTo(new RedisEndpoint("10.0.0.9", 7003))
+        );
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 0.0.0.0:7003"),
+                "10.0.0.9"
+            ),
+            equalTo(new RedisEndpoint("10.0.0.9", 7003))
+        );
+        assertThat(
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 3999 :::7003"),
+                "2001:db8::9"
+            ),
+            equalTo(new RedisEndpoint("2001:db8::9", 7003))
+        );
+        assertNull(
+            "ASK must not be redirected without ASKING handshake",
+            AsyncRedisKnnClient.tryParseClusterMovedEndpoint(
+                new Resp2Codec.RedisProtocolException("Redis returned error: ASK 3999 10.0.0.2:7001"),
+                "10.0.0.1"
+            )
+        );
+
+        // M6: Sentinel MASTER fallback only triggers on genuine server NOPERM / unknown subcommand errors
+        assertTrue(
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(
+                new Resp2Codec.RedisProtocolException("Redis returned error: NOPERM this user has no permissions")
+            )
+        );
+        assertTrue(
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(
+                new Resp2Codec.RedisProtocolException("Redis returned error: ERR unknown subcommand 'master'")
+            )
+        );
+        assertTrue(
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(
+                new Resp2Codec.RedisProtocolException("Redis returned error: ERR Unknown command 'SENTINEL'")
+            )
+        );
+        assertFalse(
+            "Unhealthy master role-reported=[unknown] must never bypass health check",
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(
+                new Resp2Codec.RedisProtocolException("Sentinel master [m1] unhealthy: role-reported=[unknown]")
+            )
+        );
+        assertFalse(
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(
+                new Resp2Codec.RedisProtocolException("Redis returned error: ERR unexpected")
+            )
+        );
+        assertFalse(
+            AsyncRedisKnnClient.isSentinelMasterFallbackEligible(new java.io.IOException("unknown host"))
+        );
     }
 
     private static KnnHitList searchSync(

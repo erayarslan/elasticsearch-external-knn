@@ -16,17 +16,28 @@
 
 package org.elasticsearch.plugin.externalknn;
 
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MapperMetrics;
+import org.elasticsearch.index.mapper.MappingLookup;
+import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.plugin.externalknn.driver.milvus.MilvusQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.qdrant.QdrantQueryOptions;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisHybridPolicy;
@@ -58,10 +69,20 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
 import static org.hamcrest.Matchers.containsString;
@@ -577,6 +598,333 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
         fallbackCtx.runAsyncActions();
         QueryBuilder pass2 = pass1.rewrite(fallbackCtx);
         assertThat(pass2, instanceOf(MatchNoneQueryBuilder.class));
+    }
+
+    public void testCaseInsensitiveNullClearsPreviouslyParsedDriverOptions() throws Exception {
+        String json = """
+            {
+              "index": "products",
+              "field": "embedding",
+              "vector": [0.1, 0.2],
+              "redis": { "ef_runtime": 64 },
+              "REDIS": null
+            }
+            """;
+        ExternalKnnQueryBuilder parsed = parseJson(json);
+        assertNull("case-insensitive null block must clear previously parsed driver options", parsed.driverOptions());
+    }
+
+    public void testCoordinatorExemptsTaskCancelledAndClassifiesTimeoutSubclasses() throws Exception {
+        AtomicReference<Exception> nextError = new AtomicReference<>();
+        KnnDriver failingDriver = new StubDriver(
+            "redis_fast",
+            "redis",
+            new DriverCapabilities(ScoreSemantics.DISTANCE, true, true, true),
+            false
+        ) {
+            @Override
+            public void searchGlobal(KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                listener.onFailure(nextError.get());
+            }
+        };
+        ExternalKnnService service = new ExternalKnnService(
+            REGISTRY,
+            Map.of("redis_fast", failingDriver),
+            "redis_fast",
+            () -> ClusterState.EMPTY_STATE,
+            null
+        );
+
+        ExternalKnnQueryBuilder fallbackCoord = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            true,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        );
+        ExternalKnnQueryBuilder strictCoord = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            false,
+            ExecutionMode.COORDINATOR,
+            null,
+            () -> service
+        );
+
+        // M3: TaskCancelledException propagates even with fallback_on_error=true
+        nextError.set(new TaskCancelledException("cancelled by user"));
+        CapturingRewriteContext cancelCtx = new CapturingRewriteContext();
+        fallbackCoord.rewrite(cancelCtx);
+        Exception cancelFailure = cancelCtx.runAsyncActionsCapturingFailure();
+        assertThat(cancelFailure, instanceOf(TaskCancelledException.class));
+
+        // M3: Non-timeout InterruptedIOException propagates as TaskCancelledException
+        nextError.set(new InterruptedIOException("interrupted read"));
+        CapturingRewriteContext interruptCtx = new CapturingRewriteContext();
+        fallbackCoord.rewrite(interruptCtx);
+        Exception interruptFailure = interruptCtx.runAsyncActionsCapturingFailure();
+        assertThat(interruptFailure, instanceOf(TaskCancelledException.class));
+
+        // M2: SocketTimeoutException and HttpTimeoutException degrade cleanly under fallback_on_error=true
+        // and classify as "backend timeout" under fallback_on_error=false
+        for (Exception timeoutEx : List.of(new SocketTimeoutException("read timed out"), new HttpTimeoutException("request timed out"))) {
+            nextError.set(timeoutEx);
+            CapturingRewriteContext fbCtx = new CapturingRewriteContext();
+            QueryBuilder p1 = fallbackCoord.rewrite(fbCtx);
+            fbCtx.runAsyncActions();
+            assertThat(p1.rewrite(fbCtx), instanceOf(MatchNoneQueryBuilder.class));
+
+            CapturingRewriteContext strictCtx = new CapturingRewriteContext();
+            strictCoord.rewrite(strictCtx);
+            Exception strictErr = strictCtx.runAsyncActionsCapturingFailure();
+            assertThat(strictErr, instanceOf(ElasticsearchException.class));
+            assertThat(strictErr.getMessage(), containsString("backend timeout"));
+        }
+    }
+
+    public void testShardModeSocketTimeoutDegradesAndDuplicateWaiterPropagatesFailureAndCancellation() throws Exception {
+        AtomicReference<Exception> shardErr = new AtomicReference<>();
+        AtomicInteger shardCalls = new AtomicInteger();
+        CountDownLatch enteredShard = new CountDownLatch(1);
+        CountDownLatch releaseShard = new CountDownLatch(1);
+        KnnDriver shardDriver = new StubDriver(
+            "redis_fast",
+            "redis",
+            new DriverCapabilities(ScoreSemantics.DISTANCE, true, true, true),
+            false
+        ) {
+            @Override
+            public void searchShard(ShardContext shard, KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                shardCalls.incrementAndGet();
+                enteredShard.countDown();
+                try {
+                    releaseShard.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                Exception err = shardErr.get();
+                if (err != null) {
+                    listener.onFailure(err);
+                } else {
+                    listener.onResponse(new KnnHitList(new long[] { 9L }, new float[] { 0.8f }, 1));
+                }
+            }
+        };
+        ExternalKnnService service = new ExternalKnnService(
+            REGISTRY,
+            Map.of("redis_fast", shardDriver),
+            "redis_fast",
+            () -> ClusterState.EMPTY_STATE,
+            null
+        );
+
+        // M2: SocketTimeoutException in shard mode degrades under fallback_on_error=true, throws "backend timeout" under false
+        releaseShard.countDown();
+        shardErr.set(new SocketTimeoutException("socket read timed out"));
+        ExternalKnnQueryBuilder fbShard = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            true,
+            ExecutionMode.SHARD,
+            null,
+            () -> service
+        );
+        SearchExecutionContext fbCtx = mockShardExecutionContext(0);
+        assertThat(fbShard.toQuery(fbCtx).rewrite(null), instanceOf(MatchNoDocsQuery.class));
+
+        ExternalKnnQueryBuilder strictShard = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            false,
+            ExecutionMode.SHARD,
+            null,
+            () -> service
+        );
+        SearchExecutionContext strictCtx = mockShardExecutionContext(0);
+        ElasticsearchException strictTimeout = expectThrows(ElasticsearchException.class, () -> strictShard.toQuery(strictCtx).rewrite(null));
+        assertThat(strictTimeout.getMessage(), containsString("backend timeout"));
+
+        // M2: Non-timeout InterruptedIOException in shard mode still throws TaskCancelledException even with fallback_on_error=true
+        shardErr.set(new InterruptedIOException("aborted"));
+        SearchExecutionContext cancelCtx = mockShardExecutionContext(0);
+        expectThrows(TaskCancelledException.class, () -> fbShard.toQuery(cancelCtx).rewrite(null));
+
+        // H10: Duplicate shard-mode clauses sharing SearchExecutionContext: owner failure propagates to waiter AND
+        // cleans up dedup slot; interrupted waiter throws TaskCancelledException without breaking owner
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        AtomicInteger dedupCalls = new AtomicInteger();
+        KnnDriver blockingDriver = new StubDriver(
+            "redis_fast",
+            "redis",
+            new DriverCapabilities(ScoreSemantics.DISTANCE, true, true, true),
+            false
+        ) {
+            @Override
+            public void searchShard(ShardContext shard, KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                int call = dedupCalls.incrementAndGet();
+                slowEntered.countDown();
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (call == 1) {
+                    listener.onFailure(new TaskCancelledException("cancelled shard search"));
+                } else {
+                    listener.onResponse(new KnnHitList(new long[] { 77L }, new float[] { 0.9f }, 1));
+                }
+            }
+        };
+        ExternalKnnService blockingService = new ExternalKnnService(
+            REGISTRY,
+            Map.of("redis_fast", blockingDriver),
+            "redis_fast",
+            () -> ClusterState.EMPTY_STATE,
+            null
+        );
+        ExternalKnnQueryBuilder dupClause = new ExternalKnnQueryBuilder(
+            "redis_fast",
+            "idx",
+            "emb",
+            new float[] { 1f },
+            "ext_id",
+            5,
+            null,
+            null,
+            null,
+            true,
+            ExecutionMode.SHARD,
+            null,
+            () -> blockingService
+        );
+        SearchExecutionContext sharedCtx = mockShardExecutionContext(0);
+        Query ownerQuery = dupClause.toQuery(sharedCtx);
+        Query waiterQuery = dupClause.toQuery(sharedCtx);
+        Query interruptWaiterQuery = dupClause.toQuery(sharedCtx);
+
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        try {
+            Future<Query> ownerFuture = pool.submit(() -> ownerQuery.rewrite(null));
+            assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+            // Interrupted waiter receives TaskCancelledException cleanly
+            CountDownLatch waiterStarted = new CountDownLatch(1);
+            AtomicReference<Thread> waiterThread = new AtomicReference<>();
+            Future<Throwable> interruptedWaiter = pool.submit(() -> {
+                waiterThread.set(Thread.currentThread());
+                waiterStarted.countDown();
+                try {
+                    interruptWaiterQuery.rewrite(null);
+                    return null;
+                } catch (Throwable t) {
+                    return t;
+                }
+            });
+            assertTrue(waiterStarted.await(5, TimeUnit.SECONDS));
+            Future<Throwable> failingWaiter = pool.submit(() -> {
+                try {
+                    waiterQuery.rewrite(null);
+                    return null;
+                } catch (Throwable t) {
+                    return t;
+                }
+            });
+            // Brief yield so both waiters enter slot.get()
+            Thread.sleep(30L);
+            waiterThread.get().interrupt();
+            assertThat(interruptedWaiter.get(5, TimeUnit.SECONDS), instanceOf(TaskCancelledException.class));
+
+            // Release owner -> both owner and non-interrupted waiter receive TaskCancelledException
+            releaseSlow.countDown();
+            Throwable ownerErr = expectThrows(Exception.class, () -> ownerFuture.get(5, TimeUnit.SECONDS)).getCause();
+            assertThat(ownerErr, instanceOf(TaskCancelledException.class));
+            assertThat(failingWaiter.get(5, TimeUnit.SECONDS), instanceOf(TaskCancelledException.class));
+            assertThat("duplicate clauses must share single backend call", dedupCalls.get(), equalTo(1));
+
+            // Slot was removed on cancellation so a fresh retry succeeds!
+            Query retryResult = dupClause.toQuery(sharedCtx).rewrite(null);
+            assertFalse(retryResult instanceof MatchNoDocsQuery);
+            assertThat(dedupCalls.get(), equalTo(2));
+        } finally {
+            releaseSlow.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static SearchExecutionContext mockShardExecutionContext(int shardId) {
+        IndexMetadata meta = IndexMetadata.builder("test-index")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "shard-err-test-uuid")
+            )
+            .build();
+        IndexSettings indexSettings = new IndexSettings(meta, Settings.EMPTY);
+        Map<String, MappedFieldType> fieldTypes = Map.of(
+            "ext_id",
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.LONG)
+        );
+        return new SearchExecutionContext(
+            shardId,
+            0,
+            indexSettings,
+            null,
+            null,
+            null,
+            MappingLookup.EMPTY,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            System::currentTimeMillis,
+            null,
+            s -> true,
+            () -> true,
+            null,
+            Collections.emptyMap(),
+            null,
+            MapperMetrics.NOOP
+        ) {
+            @Override
+            public MappedFieldType getFieldType(String name) {
+                return fieldTypes.get(name);
+            }
+        };
     }
 
     private static ExternalKnnQueryBuilder parseJson(String json) throws Exception {

@@ -159,5 +159,5 @@
   <rect x="1085" y="424" width="285.0" height="15" rx="4" fill="#059669"/>
   <text x="1378" y="435.5" class="val">134.3 s</text>
   <text x="870" y="494" class="footnote">*Vespa Proton allocated memory (excludes container/configserver JVM heap; +71s app deploy).</text>
-  <text x="740.0" y="531" text-anchor="middle" class="footnote">Production takeaway: 1% filter leader: Qdrant (780 QPS) · Lowest live-traffic p99: Redis (159 ms) · Lowest vector RAM: Qdrant (872 MiB) · ES offload: -97.4% ES disk, 8.2x faster ES indexing.</text>
+  <text x="740.0" y="531" text-anchor="middle" class="footnote">Production takeaway: 1% external filter leader: Qdrant (780 QPS) · Lowest live-traffic p99: Redis (159 ms) · Lowest vector RAM: Qdrant (872 MiB) · ES offload: -97.4% ES disk, 8.2x faster ES indexing.</text>
 </svg>

@@ -203,15 +203,19 @@ final class RedisEventLoop implements Closeable {
     private final Map<String, DnsLookupFlight> inFlightDnsByHost = new HashMap<>();
     private final ArrayDeque<DnsLookupFlight> pendingDnsQueue = new ArrayDeque<>();
     private int activeDnsLookups;
+    private long currentLoopEpoch;
+    private long lastAppliedEvictGen = -1L;
 
     private record DnsWaiter(MultiplexedConnection conn, long attemptId, int port) {}
 
     private static final class DnsLookupFlight {
         final String host;
+        final long loopEpoch;
         final List<DnsWaiter> waiters = new ArrayList<>(4);
 
-        DnsLookupFlight(String host) {
+        DnsLookupFlight(String host, long loopEpoch) {
             this.host = host;
+            this.loopEpoch = loopEpoch;
         }
 
         void addOrReplaceWaiter(MultiplexedConnection conn, long attemptId, int port) {
@@ -340,10 +344,15 @@ final class RedisEventLoop implements Closeable {
         Supplier<ThreadContext.StoredContext> restorableContext = threadContext != null ? threadContext.newRestorableContext(true) : null;
         PendingCommand cmd = new PendingCommand(commandBytes, decodeSpec, deadlineNanos, listener, executor, restorableContext);
         controlTasks.add(() -> enqueueCommandOnLoop(target, cmd));
-        if (lifecycle == LifecycleState.CLOSED) {
+        LifecycleState postState = lifecycle;
+        if (postState == LifecycleState.CLOSED) {
             // Never drain shared controlTasks off-loop while runLoop() may still be cleaning up;
             // failing cmd directly is idempotent via PendingCommand.completed AtomicBoolean.
             cmd.fail(new ClientClosedException("Redis KNN client is closed"));
+            return;
+        }
+        if (postState != LifecycleState.RUNNING) {
+            cmd.fail(new IOException("Redis event loop exited unexpectedly"));
             return;
         }
         wakeup();
@@ -365,12 +374,20 @@ final class RedisEventLoop implements Closeable {
             }
         };
         if (lifecycle != LifecycleState.RUNNING) {
-            runAfterOnce.run();
+            if (stoppedLatch.getCount() == 0) {
+                runAfterOnce.run();
+            } else {
+                // Selector thread is still unwinding; run afterReset once runLoop drains controlTasks.
+                controlTasks.add(runAfterOnce);
+                if (stoppedLatch.getCount() == 0) {
+                    runAfterOnce.run();
+                }
+            }
             return;
         }
         controlTasks.add(() -> {
             try {
-                if (lifecycle == LifecycleState.CLOSED) {
+                if (lifecycle != LifecycleState.RUNNING) {
                     return;
                 }
                 IOException cause = new IOException(reason);
@@ -391,7 +408,7 @@ final class RedisEventLoop implements Closeable {
                 runAfterOnce.run();
             }
         });
-        if (lifecycle == LifecycleState.CLOSED) {
+        if (lifecycle != LifecycleState.RUNNING && stoppedLatch.getCount() == 0) {
             runAfterOnce.run();
             return;
         }
@@ -414,12 +431,19 @@ final class RedisEventLoop implements Closeable {
             }
         };
         if (lifecycle != LifecycleState.RUNNING) {
-            runAfterOnce.run();
+            if (stoppedLatch.getCount() == 0) {
+                runAfterOnce.run();
+            } else {
+                controlTasks.add(runAfterOnce);
+                if (stoppedLatch.getCount() == 0) {
+                    runAfterOnce.run();
+                }
+            }
             return;
         }
         controlTasks.add(() -> {
             try {
-                if (lifecycle == LifecycleState.CLOSED) {
+                if (lifecycle != LifecycleState.RUNNING) {
                     return;
                 }
                 IOException cause = new IOException(reason);
@@ -440,7 +464,7 @@ final class RedisEventLoop implements Closeable {
                 runAfterOnce.run();
             }
         });
-        if (lifecycle == LifecycleState.CLOSED) {
+        if (lifecycle != LifecycleState.RUNNING && stoppedLatch.getCount() == 0) {
             runAfterOnce.run();
             return;
         }
@@ -452,13 +476,23 @@ final class RedisEventLoop implements Closeable {
      * Stripes with active in-flight requests drain gracefully until idle before closing.
      */
     void evictUnused(Set<PoolKey> activeKeys) {
+        evictUnused(Long.MAX_VALUE, activeKeys);
+    }
+
+    void evictUnused(long generation, Set<PoolKey> activeKeys) {
         if (lifecycle != LifecycleState.RUNNING) {
             return;
         }
         Set<PoolKey> keep = Set.copyOf(activeKeys);
         controlTasks.add(() -> {
-            if (lifecycle == LifecycleState.CLOSED) {
+            if (lifecycle != LifecycleState.RUNNING) {
                 return;
+            }
+            if (generation != Long.MAX_VALUE) {
+                if (generation < lastAppliedEvictGen) {
+                    return;
+                }
+                lastAppliedEvictGen = generation;
             }
             Iterator<Map.Entry<PoolKey, ConnectionStripe>> it = stripes.entrySet().iterator();
             while (it.hasNext()) {
@@ -549,8 +583,13 @@ final class RedisEventLoop implements Closeable {
     }
 
     private void enqueueCommandOnLoop(PoolKey target, PendingCommand cmd) {
-        if (lifecycle == LifecycleState.CLOSED) {
+        LifecycleState state = lifecycle;
+        if (state == LifecycleState.CLOSED) {
             cmd.fail(new ClientClosedException("Redis KNN client is closed"));
+            return;
+        }
+        if (state != LifecycleState.RUNNING) {
+            cmd.fail(new IOException("Redis event loop exited unexpectedly"));
             return;
         }
         if (isExpired(System.nanoTime(), cmd.deadlineNanos)) {
@@ -571,7 +610,7 @@ final class RedisEventLoop implements Closeable {
     }
 
     private void finishDnsFlight(DnsLookupFlight flight, @Nullable InetAddress resolved, @Nullable IOException dnsErr) {
-        if (lifecycle == LifecycleState.CLOSED) {
+        if (lifecycle != LifecycleState.RUNNING || flight.loopEpoch != currentLoopEpoch) {
             return;
         }
         if (activeDnsLookups > 0) {
@@ -676,6 +715,8 @@ final class RedisEventLoop implements Closeable {
         synchronized (lifecycleLock) {
             this.loopThread = Thread.currentThread();
             this.loopStarted = true;
+            this.currentLoopEpoch++;
+            this.lastAppliedEvictGen = -1L;
         }
         try {
             while (lifecycle == LifecycleState.RUNNING && Thread.currentThread().isInterrupted() == false) {
@@ -743,9 +784,6 @@ final class RedisEventLoop implements Closeable {
                 IOException closeErr = explicitClose
                     ? new ClientClosedException("Redis KNN client is closed")
                     : new IOException("Redis event loop exited unexpectedly");
-                if (explicitClose) {
-                    drainControlTasksOnClose();
-                }
                 for (ConnectionStripe stripe : stripes.values()) {
                     try {
                         stripe.closeAll(closeErr);
@@ -761,14 +799,16 @@ final class RedisEventLoop implements Closeable {
                 inFlightDnsByHost.clear();
                 pendingDnsQueue.clear();
                 activeDnsLookups = 0;
+                // Always drain controlTasks on exit (both explicit close and unexpected loop crash)
+                // AFTER tearing down sockets so queued commands fail cleanly and reset afterReset
+                // callbacks (such as credential zeroing) never leak or race AUTH encoding.
+                drainControlTasksOnClose();
             } finally {
                 closeQuietly(sel);
                 this.loopThread = null;
                 runLatch.countDown();
-                if (explicitClose) {
-                    // Final drain in case a racing send() enqueued just before lifecycle transitioned to CLOSED.
-                    drainControlTasksOnClose();
-                }
+                // Final drain in case a racing send()/reset() enqueued just before lifecycle transitioned.
+                drainControlTasksOnClose();
             }
         }
     }
@@ -1288,7 +1328,7 @@ final class RedisEventLoop implements Closeable {
                 return;
             }
 
-            DnsLookupFlight flight = new DnsLookupFlight(host);
+            DnsLookupFlight flight = new DnsLookupFlight(host, currentLoopEpoch);
             flight.addOrReplaceWaiter(this, attemptId, ep.port());
             inFlightDnsByHost.put(host, flight);
             this.state = ConnState.RESOLVING;

@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn.driver.milvus;
 
+import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
@@ -265,7 +266,54 @@ public class MilvusCodecTests extends ESTestCase {
         }
         try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, "{\"ef\": 64.5}")) {
             assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
-            expectThrows(Exception.class, () -> MilvusQueryOptions.fromXContent(p));
+            expectThrows(ParsingException.class, () -> MilvusQueryOptions.fromXContent(p));
+        }
+        try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, "{\"nprobe\": 16.0}")) {
+            assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            expectThrows(ParsingException.class, () -> MilvusQueryOptions.fromXContent(p));
+        }
+
+        // M9: {"code":0,"data":null} -> empty hit list, and excess hits beyond maxHits are cleanly skipped
+        KnnHitList nullDataHits = MilvusCodec.parseSearchResponse(
+            "{\"code\":0,\"data\":null}".getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            true,
+            DistanceMetric.COSINE
+        );
+        assertTrue(nullDataHits.isEmpty());
+
+        String excessHitsJson = "{\"code\":0,\"data\":[{\"id\":11,\"distance\":0.8},{\"id\":22,\"distance\":0.6},{\"id\":\"malformed-past-cap\",\"distance\":0.1}]}";
+        KnnHitList cappedHits = MilvusCodec.parseSearchResponse(
+            excessHitsJson.getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            2,
+            true,
+            DistanceMetric.COSINE
+        );
+        assertThat(cappedHits.size(), equalTo(2));
+        assertThat(cappedHits.ids()[0], equalTo(11L));
+        assertThat(cappedHits.ids()[1], equalTo(22L));
+
+        // M10: validateIdentifier strictly enforces ^[a-zA-Z_][a-zA-Z0-9_]{0,254}$
+        MilvusQueryOptions.validateIdentifier("field", "_valid_col_1");
+        for (String badIdent : List.of("1col", "meta.ext_id", "my-col")) {
+            expectThrows(IllegalArgumentException.class, () -> MilvusQueryOptions.validateIdentifier("field", badIdent));
+        }
+
+        // M15/L6: truncated JSON, empty body, missing code+data, float code rejected
+        for (String badJson : List.of("", "{bad", "{}", "{\"code\":0.0,\"data\":[]}")) {
+            expectThrows(
+                MilvusProtocolException.class,
+                () -> MilvusCodec.parseSearchResponse(badJson.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+            );
+        }
+
+        // L6: MilvusEndpoint redacts userinfo credentials in malformed/unsupported URLs
+        for (String badUrl : List.of("http://bob:p4ssw0rd@bad host:19530", "ftp://bob:p4ssw0rd@127.0.0.1:19530")) {
+            IllegalArgumentException urlEx = expectThrows(IllegalArgumentException.class, () -> MilvusEndpoint.parse(badUrl));
+            assertFalse("error must redact username: " + urlEx.getMessage(), urlEx.getMessage().contains("bob"));
+            assertFalse("error must redact password: " + urlEx.getMessage(), urlEx.getMessage().contains("p4ssw0rd"));
         }
 
         // M7: scatter_gather with max_concurrent_requests < endpoints.size() rejected at config validation

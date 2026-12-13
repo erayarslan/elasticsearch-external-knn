@@ -85,7 +85,7 @@ GET /catalog/_search
 
 ## Benchmarks (Sequential Isolated 5-Engine Production Suite)
 
-CPU-pinned, **sequentially isolated** benchmark (`250,000 × 768d FLOAT32`, multi-segment ES, `M=16`, `ef=100`, HTTPS/HTTP2 TLS, durable WAL/AOF, `1%` multi-predicate range filter, and `60 writes/s` live synchronous upserts — **`99.4–100.0%` Recall@10**, **`max |Δscore| ≤ 1.04e-7`**):
+CPU-pinned, **sequentially isolated** benchmark (`250,000 × 768d FLOAT32`, multi-segment ES, `M=16`, `ef=100`, HTTPS/HTTP2 TLS on Qdrant/Milvus/Vespa + plaintext TCP RESP2 on Redis, durable WAL/AOF, `1%` multi-predicate range filter, and `60 writes/s` live concurrent upserts — **`99.4–100.0%` Recall@10**, **`max |Δscore| ≤ 1.04e-7`**):
 
 ![Production Search Throughput Comparison — Coordinator vs. Shard Mode](benchmark/charts/throughput-comparison.svg)
 

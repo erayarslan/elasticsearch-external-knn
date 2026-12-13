@@ -546,7 +546,8 @@ public final class VespaCodec {
     ) throws IOException {
         String topId = null;
         String fieldsDocumentId = null;
-        double relevance = 0.0d;
+        boolean hasFieldsDocumentId = false;
+        double relevance = Double.NaN;
         boolean hasFieldId = false;
         long fieldId = -1L;
         boolean hasMatchFeatureId = false;
@@ -566,6 +567,7 @@ public final class VespaCodec {
                 } else if (token == XContentParser.Token.VALUE_STRING) {
                     relevance = parseRelevanceString(parser.text());
                 } else {
+                    relevance = Double.NaN;
                     parser.skipChildren();
                 }
             } else if ("fields".equals(field) && token == XContentParser.Token.START_OBJECT) {
@@ -598,12 +600,30 @@ public final class VespaCodec {
                                 parser.skipChildren();
                             }
                         }
-                    } else if (idFromDocumentId && "documentid".equals(innerField) && token == XContentParser.Token.VALUE_STRING) {
+                    } else if (idFromDocumentId && "documentid".equals(innerField)) {
+                        if (token != XContentParser.Token.VALUE_STRING) {
+                            parser.skipChildren();
+                            throw new VespaProtocolException(
+                                "Vespa field [documentid] must be a string, got [" + token + "]"
+                            );
+                        }
                         fieldsDocumentId = parser.text();
+                        hasFieldsDocumentId = true;
                     } else if (idFromDocumentId == false
                         && idFromMatchFeatures == false
                         && idField.equals(innerField)) {
                         if (token == XContentParser.Token.VALUE_NUMBER) {
+                            XContentParser.NumberType numType = parser.numberType();
+                            if (numType == XContentParser.NumberType.BIG_INTEGER) {
+                                throw new VespaProtocolException(
+                                    "Vespa field [" + idField + "] exceeds signed 64-bit long range"
+                                );
+                            }
+                            if (numType != XContentParser.NumberType.INT && numType != XContentParser.NumberType.LONG) {
+                                throw new VespaProtocolException(
+                                    "Vespa field [" + idField + "] must be an exact integer, got [" + numType + "]"
+                                );
+                            }
                             final long parsed;
                             try {
                                 parsed = parser.longValue(false);
@@ -645,16 +665,20 @@ public final class VespaCodec {
             }
             extId = matchFeatureId;
         } else if (idFromDocumentId) {
-            // Prefer explicit fields.documentid (populated by "select documentid") when present;
-            // fall back to top-level hit.id if it is a Vespa document URI ("id:<ns>:<doc>:<kv>:<user-id>").
-            String candidateUri = (fieldsDocumentId != null && fieldsDocumentId.isEmpty() == false)
-                ? fieldsDocumentId
-                : topId;
-            if (isVespaDocumentUri(candidateUri) == false) {
-                // Non-document child (e.g. group/metadata node or internal GID without documentid)
+            if (hasFieldsDocumentId) {
+                extId = extractNumericIdFromDocumentId(fieldsDocumentId);
+            } else if (topId != null && topId.startsWith("id:")) {
+                extId = extractNumericIdFromDocumentId(topId);
+            } else if (topId != null && topId.startsWith("index:")) {
+                throw new VespaProtocolException(
+                    "Vespa document hit ["
+                        + sanitizeErrorText(topId)
+                        + "] is missing [fields.documentid] required by id_from_document_id=true"
+                );
+            } else {
+                // Non-document child (e.g. group/metadata node such as "group:root:0")
                 return null;
             }
-            extId = extractNumericIdFromDocumentId(candidateUri);
         } else {
             if (hasFieldId == false) {
                 return null;
@@ -751,15 +775,22 @@ public final class VespaCodec {
         if (raw == null || raw.isEmpty()) {
             throw new VespaProtocolException("Missing numeric value in Vespa " + label);
         }
-        final long val;
+        // Strictly require canonical ASCII digits (rejects "-0", "+42", and surrounding whitespace).
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                throw new VespaProtocolException(
+                    "Invalid non-negative integer [" + sanitizeErrorText(raw) + "] in Vespa " + label
+                );
+            }
+        }
         try {
-            val = Long.parseLong(raw.trim());
+            return Long.parseLong(raw);
         } catch (NumberFormatException ex) {
-            throw new VespaProtocolException("Invalid long value [" + raw + "] in Vespa " + label, ex);
+            throw new VespaProtocolException(
+                "Out-of-range long value [" + sanitizeErrorText(raw) + "] in Vespa " + label,
+                ex
+            );
         }
-        if (val < 0L) {
-            throw new VespaProtocolException("Negative long value [" + val + "] in Vespa " + label);
-        }
-        return val;
     }
 }

@@ -354,7 +354,7 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
         assertThat(entries.get("services.xml"), containsString("<certificate-file>/certs/server.pem</certificate-file>"));
         assertThat(entries.get("services.xml"), containsString("<private-key-file>/certs/server.key</private-key-file>"));
         assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field in_stock type bool"));
-        assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field price type float"));
+        assertThat(entries.get("schemas/bench_doc_0.sd"), containsString("field price type double"));
     }
 
     public void testRedisHybridPolicyCustomEsLabelAndResponseHealthValidation() throws Exception {

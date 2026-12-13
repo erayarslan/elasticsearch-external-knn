@@ -178,7 +178,8 @@ public final class MilvusCodec {
                 if (token == XContentParser.Token.FIELD_NAME) {
                     topField = parser.currentName();
                 } else if ("code".equals(topField)) {
-                    if (token != XContentParser.Token.VALUE_NUMBER) {
+                    if (token != XContentParser.Token.VALUE_NUMBER
+                        || parser.numberType() != XContentParser.NumberType.INT) {
                         throw new MilvusProtocolException("Milvus response [code] must be an integer, got [" + token + "]");
                     }
                     sawCode = true;
@@ -193,6 +194,8 @@ public final class MilvusCodec {
                         ids = hb.ids;
                         scores = hb.scores;
                         hitCount = hb.count;
+                    } else if (token == XContentParser.Token.VALUE_NULL) {
+                        // Go's encoding/json emits "data": null for nil slices on zero-hit searches.
                     } else {
                         dataInvalidType = true;
                         parser.skipChildren();
@@ -246,6 +249,10 @@ public final class MilvusCodec {
         XContentParser.Token token;
         while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
             if (token == XContentParser.Token.START_OBJECT) {
+                if (hb.count >= maxHits) {
+                    parser.skipChildren();
+                    continue;
+                }
                 parseSingleHit(parser, idField, maxHits, idFromPrimaryKey, metric, hb);
             } else {
                 parser.skipChildren();

@@ -36,6 +36,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import javax.net.ssl.KeyManagerFactory;
@@ -98,27 +99,31 @@ public final class MockVespaServer implements Closeable {
     }
 
     private void handleExchange(HttpExchange exchange, Function<CapturedRequest, MockResponse> handler) throws IOException {
-        requestCount.incrementAndGet();
-        byte[] reqBytes;
-        try (InputStream in = exchange.getRequestBody()) {
-            reqBytes = in.readAllBytes();
-        }
-        Map<String, List<String>> headersCopy = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        exchange.getRequestHeaders().forEach((k, v) -> headersCopy.put(k, List.copyOf(v)));
-        CapturedRequest captured = new CapturedRequest(
-            exchange.getRequestMethod(),
-            exchange.getRequestURI().toString(),
-            headersCopy,
-            new String(reqBytes, StandardCharsets.UTF_8)
-        );
-        capturedRequests.add(captured);
+        try {
+            requestCount.incrementAndGet();
+            byte[] reqBytes;
+            try (InputStream in = exchange.getRequestBody()) {
+                reqBytes = in.readAllBytes();
+            }
+            Map<String, List<String>> headersCopy = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            exchange.getRequestHeaders().forEach((k, v) -> headersCopy.put(k, List.copyOf(v)));
+            CapturedRequest captured = new CapturedRequest(
+                exchange.getRequestMethod(),
+                exchange.getRequestURI().toString(),
+                headersCopy,
+                new String(reqBytes, StandardCharsets.UTF_8)
+            );
+            capturedRequests.add(captured);
 
-        MockResponse resp = handler.apply(captured);
-        byte[] respBytes = resp.body() != null ? resp.body() : new byte[0];
-        exchange.getResponseHeaders().set("Content-Type", resp.contentType());
-        exchange.sendResponseHeaders(resp.status(), respBytes.length);
-        try (OutputStream out = exchange.getResponseBody()) {
-            out.write(respBytes);
+            MockResponse resp = handler.apply(captured);
+            byte[] respBytes = resp.body() != null ? resp.body() : new byte[0];
+            exchange.getResponseHeaders().set("Content-Type", resp.contentType());
+            exchange.sendResponseHeaders(resp.status(), respBytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(respBytes);
+            }
+        } finally {
+            exchange.close();
         }
     }
 
@@ -269,5 +274,10 @@ public final class MockVespaServer implements Closeable {
     public void close() {
         server.stop(0);
         executor.shutdownNow();
+        try {
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

@@ -155,13 +155,22 @@ public final class QdrantQueryOptions implements DriverQueryOptions {
                 }
             } else if (token.isValue()) {
                 if (HNSW_EF_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    if (token != XContentParser.Token.VALUE_NUMBER) {
+                    if (token != XContentParser.Token.VALUE_NUMBER
+                        || parser.numberType() != XContentParser.NumberType.INT) {
                         throw new ParsingException(
                             parser.getTokenLocation(),
                             "[external_knn.qdrant] [hnsw_ef] must be an integer, got [" + token + "]"
                         );
                     }
-                    hnswEf = parser.intValue(false);
+                    try {
+                        hnswEf = parser.intValue(false);
+                    } catch (IllegalArgumentException | IOException ex) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[external_knn.qdrant] [hnsw_ef] must be an integer",
+                            ex
+                        );
+                    }
                 } else if (EXACT_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     exact = requireBoolean(parser, token, currentFieldName);
                 } else if (INDEXED_ONLY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {

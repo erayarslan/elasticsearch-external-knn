@@ -16,6 +16,8 @@
 
 package org.elasticsearch.plugin.externalknn.driver.vespa;
 
+import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
@@ -55,25 +57,29 @@ public final class VespaEndpoint {
                 throw new IllegalArgumentException("Vespa endpoint must not contain whitespace or control characters");
             }
         }
+        String safeUrl = HttpClientSupport.redactUrlForError(trimmed);
         final URI parsed;
         try {
             parsed = new URI(trimmed);
         } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Invalid Vespa endpoint URI [" + rawSpec + "]: " + ex.getMessage(), ex);
-        }
-        String scheme = parsed.getScheme() != null ? parsed.getScheme().toLowerCase(Locale.ROOT) : "";
-        if ("http".equals(scheme) == false && "https".equals(scheme) == false) {
-            throw new IllegalArgumentException("Vespa endpoint scheme must be [http] or [https], got [" + rawSpec + "]");
+            if (trimmed.indexOf('@') >= 0) {
+                throw new IllegalArgumentException("Invalid Vespa endpoint URI [" + safeUrl + "]: " + ex.getReason());
+            }
+            throw new IllegalArgumentException("Invalid Vespa endpoint URI [" + safeUrl + "]: " + ex.getReason(), ex);
         }
         if (parsed.getRawUserInfo() != null) {
             throw new IllegalArgumentException("Vespa endpoint must not embed credentials in URI; use api_key keystore setting");
         }
+        String scheme = parsed.getScheme() != null ? parsed.getScheme().toLowerCase(Locale.ROOT) : "";
+        if ("http".equals(scheme) == false && "https".equals(scheme) == false) {
+            throw new IllegalArgumentException("Vespa endpoint scheme must be [http] or [https], got [" + safeUrl + "]");
+        }
         if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
-            throw new IllegalArgumentException("Vespa endpoint must not contain query string or fragment: [" + rawSpec + "]");
+            throw new IllegalArgumentException("Vespa endpoint must not contain query string or fragment: [" + safeUrl + "]");
         }
         String rawHost = parsed.getHost();
         if (rawHost == null || rawHost.isBlank()) {
-            throw new IllegalArgumentException("Vespa endpoint missing host: [" + rawSpec + "]");
+            throw new IllegalArgumentException("Vespa endpoint missing host: [" + safeUrl + "]");
         }
         // Canonicalize host case and default scheme ports so equivalent URLs deduplicate reliably.
         String host = rawHost.toLowerCase(Locale.ROOT);
@@ -85,18 +91,21 @@ public final class VespaEndpoint {
         }
         int uriPort = effectivePort == defaultPort ? -1 : effectivePort;
 
-        // Use decoded getPath() before passing to the 7-arg URI constructor to avoid double-encoding '%'.
-        String decodedPath = parsed.getPath();
-        String basePath = (decodedPath == null || decodedPath.isEmpty()) ? "" : stripTrailingSlashes(decodedPath);
+        // Preserve raw percent-encoded path segments (e.g. %2F in proxy paths) without decoding.
+        String rawPath = parsed.getRawPath();
+        String basePath = (rawPath == null || rawPath.isEmpty()) ? "" : stripTrailingSlashes(rawPath);
         if (basePath.endsWith("/search")) {
-            basePath = basePath.substring(0, basePath.length() - "/search".length());
+            basePath = stripTrailingSlashes(basePath.substring(0, basePath.length() - "/search".length()));
         }
         try {
-            URI normalizedBase = new URI(scheme, null, host, uriPort, basePath.isEmpty() ? null : basePath, null, null);
-            URI searchUri = new URI(scheme, null, host, uriPort, basePath + "/search/", null, null);
+            String authorityHost = host.indexOf(':') >= 0 && host.startsWith("[") == false ? "[" + host + "]" : host;
+            String authority = uriPort > 0 ? authorityHost + ":" + uriPort : authorityHost;
+            String prefix = scheme + "://" + authority + basePath;
+            URI normalizedBase = new URI(prefix);
+            URI searchUri = new URI(prefix + "/search/");
             return new VespaEndpoint(normalizedBase, searchUri, scheme, host, effectivePort);
         } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Failed to normalize Vespa endpoint [" + rawSpec + "]: " + ex.getMessage(), ex);
+            throw new IllegalArgumentException("Failed to normalize Vespa endpoint [" + safeUrl + "]: " + ex.getReason(), ex);
         }
     }
 

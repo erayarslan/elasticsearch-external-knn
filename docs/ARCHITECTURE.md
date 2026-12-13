@@ -9,7 +9,8 @@ elasticsearch-external-knn/
 ├── core/            # ES query/Lucene engine + Driver SPI (zero backend driver imports)
 │   ├── spi/         #   KnnDriverFactory, KnnDriver, DriverCapabilities, DriverQueryOptions, DriverRegistry
 │   ├── model/       #   KnnSearchRequest, ShardContext, KnnHitList, ExecutionMode, DistanceMetric, ScoreNormalization
-│   ├── engine/      #   ExternalKnnService (named provider registry, dynamic settings, keystore reload, RFC 7234 headers)
+│   ├── engine/      #   ExternalKnnService (named provider registry, dynamic settings, keystore snapshot/reload, RFC 7234 headers)
+│   ├── http/        #   HttpClientSupport (ClientLease, graceful retirement, PEM TLS) + BoundedByteArraySubscriber
 │   ├── util/        #   HitGatherer (primitive top-k min-heap gatherer)
 │   └── es/          #   ExternalKnnQueryBuilder, ExternalScoreQueryBuilder (VLong delta transport),
 │                    #   ExternalSliceQuery (Lucene BKD PointValues + Block-Max WAND),

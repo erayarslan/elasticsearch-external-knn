@@ -59,7 +59,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
- * End-to-end single-node integration test verifying {@link RedisKnnPlugin} with a real
+ * End-to-end single-node integration test verifying {@link ExternalKnnPlugin} with a real
  * multi-shard Elasticsearch index, Murmur3 shard partitioning, alias targeting,
  * hybrid lexical + vector search, shard-level aggregations, rescore phase, and graceful
  * degradation when Redis is unavailable.

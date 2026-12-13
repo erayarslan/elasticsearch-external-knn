@@ -475,12 +475,15 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
 
     public void testShortDeadlineRetryDoesNotAbortCoQueuedHandshake() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(4);
+        CountDownLatch authEntered = new CountDownLatch(1);
+        CountDownLatch releaseAuth = new CountDownLatch(1);
         try (
             MockRedisServer server = new MockRedisServer((ctx, args) -> {
                 String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                 if ("AUTH".equals(cmd)) {
+                    authEntered.countDown();
                     try {
-                        Thread.sleep(120L);
+                        releaseAuth.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -498,7 +501,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                 List.of(),
                 null,
                 pass,
-                TimeValue.timeValueMillis(40),
+                TimeValue.timeValueMillis(250),
                 1,
                 1,
                 128,
@@ -514,7 +517,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                 null
             )
         ) {
-            // Request 1 starts TCP+AUTH with a tight 40ms timeout
+            // Request 1 starts TCP+AUTH with a 250ms timeout
             CountDownLatch shortDone = new CountDownLatch(1);
             AtomicReference<Exception> shortErr = new AtomicReference<>();
             client.searchKnn("idx", "emb", new float[] { 1.0f }, "ext_id", 1, "*", DistanceMetric.COSINE, ActionListener.wrap(
@@ -524,9 +527,9 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                     shortDone.countDown();
                 }
             ));
-            // 10ms later, Request 2 joins the same in-progress handshake with a generous 2s budget
-            Thread.sleep(10L);
-            client.updateTimeout(TimeValue.timeValueSeconds(2));
+            assertTrue("AUTH handshake must start before Request 2 joins", authEntered.await(3, TimeUnit.SECONDS));
+            // Request 2 joins the same in-progress handshake with a generous 3s budget
+            client.updateTimeout(TimeValue.timeValueSeconds(3));
             CountDownLatch longDone = new CountDownLatch(1);
             AtomicReference<KnnHitList> longHits = new AtomicReference<>();
             AtomicReference<Exception> longErr = new AtomicReference<>();
@@ -541,13 +544,15 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                 }
             ));
 
-            assertTrue(shortDone.await(3, TimeUnit.SECONDS));
+            assertTrue("tight-budget request must time out individually", shortDone.await(3, TimeUnit.SECONDS));
+            releaseAuth.countDown();
             assertTrue(longDone.await(3, TimeUnit.SECONDS));
             assertThat("tight-budget request must time out individually", shortErr.get(), instanceOf(TimeoutException.class));
             assertNull("co-queued normal-budget request must succeed without handshake abort: " + longErr.get(), longErr.get());
             assertThat(longHits.get().ids()[0], equalTo(777L));
             assertThat("handshake must not have been torn down prematurely", server.acceptedConnections(), equalTo(1));
         } finally {
+            releaseAuth.countDown();
             terminate(executor);
         }
     }

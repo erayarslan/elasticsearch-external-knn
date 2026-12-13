@@ -328,6 +328,7 @@ elif [[ "${HOST_CPUS}" -lt 2 ]]; then
 fi
 
 USE_CPUSET_PINNING=false
+PIN_DRIVER=false
 REQUIRED_DISJOINT_CPUS=$((CPUS_PER_NODE * CONTAINERS_DISJOINT + DRIVER_CPU_COUNT))
 if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
   if [[ "${DOCKER_CPUS}" -ge $((CPUS_PER_NODE * CONTAINERS_DISJOINT)) ]]; then
@@ -335,8 +336,10 @@ if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
   else
     echo "WARN: Available Docker CPUs (${DOCKER_CPUS}) fewer than $((CPUS_PER_NODE * CONTAINERS_DISJOINT)) needed for disjoint pinning; using CFS cpus quotas without cpuset pinning." >&2
   fi
-  if [[ "${HOST_CPUS}" -lt "${REQUIRED_DISJOINT_CPUS}" ]]; then
-    echo "WARN: Host CPUs (${HOST_CPUS}) fewer than ${REQUIRED_DISJOINT_CPUS} for fully disjoint driver + containers." >&2
+  if [[ "${HOST_CPUS}" -ge "${REQUIRED_DISJOINT_CPUS}" ]]; then
+    PIN_DRIVER=true
+  else
+    echo "WARN: Host CPUs (${HOST_CPUS}) fewer than ${REQUIRED_DISJOINT_CPUS} for fully disjoint driver + containers; leaving benchmark driver unpinned to avoid overlapping es-node-1." >&2
   fi
 fi
 
@@ -375,7 +378,9 @@ export VESPA3_CPUSET="${VESPA3_CPUSET:-${COMP3_CPUSET}}"
 export MILVUS1_CPUSET="${MILVUS1_CPUSET:-${COMP1_CPUSET}}"
 export MILVUS2_CPUSET="${MILVUS2_CPUSET:-${COMP2_CPUSET}}"
 export MILVUS3_CPUSET="${MILVUS3_CPUSET:-${COMP3_CPUSET}}"
-DRIVER_CPUSET="${DRIVER_CPUSET:-$(allocate_cpuset "${DRIVER_CPU_START}" "${DRIVER_CPU_COUNT}" "${HOST_CPUS}")}"
+if [[ "${PIN_DRIVER}" == "true" ]]; then
+  DRIVER_CPUSET="${DRIVER_CPUSET:-$(allocate_cpuset "${DRIVER_CPU_START}" "${DRIVER_CPU_COUNT}" "${HOST_CPUS}")}"
+fi
 
 if [[ "${EXTERNAL_CLUSTER}" == "true" ]]; then
   CPU_PIN_INFO="external-cluster"
@@ -385,7 +390,12 @@ elif [[ "${USE_CPUSET_PINNING}" == "true" ]]; then
   if [[ "${ENABLE_REDIS}" == "true" || "${ENABLE_QDRANT}" == "true" || "${ENABLE_MILVUS}" == "true" || "${ENABLE_VESPA}" == "true" ]]; then
     CPU_PIN_INFO+=" active_competitor=[${COMP1_CPUSET}|${COMP2_CPUSET}|${COMP3_CPUSET}]"
   fi
-  CPU_PIN_INFO+=" driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node)"
+  if [[ "${PIN_DRIVER}" == "true" ]]; then
+    CPU_PIN_INFO+=" driver=[${DRIVER_CPUSET}]"
+  else
+    CPU_PIN_INFO+=" driver=[unpinned]"
+  fi
+  CPU_PIN_INFO+=" (${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node)"
 else
   CPU_PIN_INFO="sequential-isolated-cfs: ${CPUS_PER_NODE} CPU/node; es_matched=${MATCHED_ES_CPUS} CPU/node (docker_cpus=${DOCKER_CPUS}, no cpuset pinning)"
 fi
@@ -446,9 +456,15 @@ for a in "${BENCH_ARGS[@]:-}"; do
   [[ "$a" == --milvus-urls* || "$a" == --milvus-url* ]] && HAS_MILVUS_URLS=true
   [[ "$a" == --milvus-metrics-urls* ]] && HAS_MILVUS_METRICS_URLS=true
   [[ "$a" == --shards* ]] && HAS_SHARDS=true
-  [[ "$a" == --es-processors* ]] && HAS_ES_PROCESSORS=true
+  if [[ "$a" == --es-processors=* ]]; then
+    HAS_ES_PROCESSORS=true
+    export ES_CPUS_PER_NODE="${a#--es-processors=}"
+  fi
   [[ "$a" == --cpu-pin-info* ]] && HAS_CPU_PIN_INFO=true
-  [[ "$a" == --channels-per-node* ]] && HAS_CHANNELS_PER_NODE=true
+  if [[ "$a" == --channels-per-node=* ]]; then
+    HAS_CHANNELS_PER_NODE=true
+    export REDIS_CHANNELS_PER_NODE="${a#--channels-per-node=}"
+  fi
   [[ "$a" == --tls-ca-cert* ]] && HAS_TLS_CA_CERT=true
 done
 
@@ -674,7 +690,7 @@ for (( idx = 0; idx < TOTAL_ENGINES; idx++ )); do
 
   printf '%s\n' "${CLEAN_STEP_ARGS[@]}" > "${args_file}"
 
-  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${USE_CPUSET_PINNING}" == "true" ]] && command -v taskset >/dev/null 2>&1; then
+  if [[ "${EXTERNAL_CLUSTER}" == "false" && "${USE_CPUSET_PINNING}" == "true" && "${PIN_DRIVER}" == "true" ]] && command -v taskset >/dev/null 2>&1; then
     taskset -c "${DRIVER_CPUSET}" ./gradlew --no-daemon runLocalBenchmark \
       -PbenchHeap="${BENCH_HEAP}" \
       -PbenchArgsFile="${args_file}"

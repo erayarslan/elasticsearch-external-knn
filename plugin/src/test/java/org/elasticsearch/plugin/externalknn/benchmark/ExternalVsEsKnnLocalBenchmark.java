@@ -1045,9 +1045,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
             if (cfg.enableCoordinator()) {
                 if (cfg.enableEs()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false));
-                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false));
-                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true));
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false, false));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false, false));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true, false));
                     p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, false));
                     if (s6 != null) {
@@ -1059,7 +1059,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, null, null, false));
                     p.put(s2, buildRedisKnnPayloads(data, highK, highEf, false, null, null, false));
-                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), true, redisFilter1Pct, cfg.redisHybridPolicy(), false));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, redisFilter1Pct, cfg.redisHybridPolicy(), false));
                     p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, false));
                     if (s6 != null) {
@@ -1077,7 +1077,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                             data,
                             lowK,
                             cfg.efSearch(),
-                            true,
+                            false,
                             vespaFilter1Pct,
                             cfg.vespaVectorEncoding(),
                             vespaCoordIndex,
@@ -1095,7 +1095,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, null, false));
                     p.put(s2, buildQdrantKnnPayloads(data, highK, highEf, false, null, false));
-                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), true, qdrantFilter1Pct, false));
+                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, qdrantFilter1Pct, false));
                     p.put(s4, buildQdrantHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildQdrantHybridPayloads(data, highK, highEf, true, false));
                     if (s6 != null) {
@@ -1107,7 +1107,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, null, false));
                     p.put(s2, buildMilvusKnnPayloads(data, highK, highEf, false, null, false));
-                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), true, milvusFilter1Pct, false));
+                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, milvusFilter1Pct, false));
                     p.put(s4, buildMilvusHybridPayloads(data, highK, highEf, false, false));
                     p.put(s5, buildMilvusHybridPayloads(data, highK, highEf, true, false));
                     if (s6 != null) {
@@ -1119,9 +1119,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
             if (cfg.enableShard()) {
                 if (cfg.enableEs()) {
                     Map<String, String[]> p = new LinkedHashMap<>();
-                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false));
-                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false));
-                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true));
+                    p.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), false, true));
+                    p.put(s2, buildEsKnnPayloads(data, highK, highEf, false, true));
+                    p.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), true, true));
                     p.put(s4, buildEsHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildEsHybridPayloads(data, highK, highEf, true, true));
                     if (s6 != null) {
@@ -1133,7 +1133,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, null, null, true));
                     p.put(s2, buildRedisKnnPayloads(data, highK, highEf, false, null, null, true));
-                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), true, redisFilter1Pct, cfg.redisHybridPolicy(), true));
+                    p.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), false, redisFilter1Pct, cfg.redisHybridPolicy(), true));
                     p.put(s4, buildRedisHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildRedisHybridPayloads(data, highK, highEf, true, true));
                     if (s6 != null) {
@@ -1151,7 +1151,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                             data,
                             lowK,
                             cfg.efSearch(),
-                            true,
+                            false,
                             vespaFilter1Pct,
                             cfg.vespaVectorEncoding(),
                             vespaShardIndex,
@@ -1169,7 +1169,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, null, true));
                     p.put(s2, buildQdrantKnnPayloads(data, highK, highEf, false, null, true));
-                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), true, qdrantFilter1Pct, true));
+                    p.put(s3, buildQdrantKnnPayloads(data, lowK, cfg.efSearch(), false, qdrantFilter1Pct, true));
                     p.put(s4, buildQdrantHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildQdrantHybridPayloads(data, highK, highEf, true, true));
                     if (s6 != null) {
@@ -1181,7 +1181,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     Map<String, String[]> p = new LinkedHashMap<>();
                     p.put(s1, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, null, true));
                     p.put(s2, buildMilvusKnnPayloads(data, highK, highEf, false, null, true));
-                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), true, milvusFilter1Pct, true));
+                    p.put(s3, buildMilvusKnnPayloads(data, lowK, cfg.efSearch(), false, milvusFilter1Pct, true));
                     p.put(s4, buildMilvusHybridPayloads(data, highK, highEf, false, true));
                     p.put(s5, buildMilvusHybridPayloads(data, highK, highEf, true, true));
                     if (s6 != null) {
@@ -2028,7 +2028,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                         indexing: attribute
                         attribute: fast-search
                     }
-                    field price type float {
+                    field price type double {
                         indexing: attribute
                         attribute: fast-search
                     }
@@ -2781,7 +2781,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                   { "fieldName": "ext_id", "dataType": "Int64", "isPrimary": true },
                   { "fieldName": "category", "dataType": "VarChar", "elementTypeParams": { "max_length": "32" } },
                   { "fieldName": "in_stock", "dataType": "Bool" },
-                  { "fieldName": "price", "dataType": "Float" },
+                  { "fieldName": "price", "dataType": "Double" },
                   { "fieldName": "embedding", "dataType": "FloatVector", "elementTypeParams": { "dim": "%d" } }
                 ]
               },
@@ -3558,7 +3558,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         List<RecallTarget> targets = new ArrayList<>(6);
         if (cfg.enableCoordinator()) {
             if (cfg.enableEs()) {
-                targets.add(new RecallTarget(cfg.label("es", false), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false), true));
+                targets.add(
+                    new RecallTarget(cfg.label("es", false), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false, false), true)
+                );
             }
             if (cfg.enableRedis()) {
                 targets.add(
@@ -3603,7 +3605,9 @@ public final class ExternalVsEsKnnLocalBenchmark {
         }
         if (cfg.enableShard()) {
             if (cfg.enableEs()) {
-                targets.add(new RecallTarget(cfg.label("es", true), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false), true));
+                targets.add(
+                    new RecallTarget(cfg.label("es", true), ES_KNN_INDEX, buildEsKnnPayloads(data, k, cfg.efSearch(), false, true), true)
+                );
             }
             if (cfg.enableRedis()) {
                 targets.add(
@@ -3909,12 +3913,19 @@ public final class ExternalVsEsKnnLocalBenchmark {
             .append("}}}]");
     }
 
-    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, boolean applyOnePctFilter) {
+    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, boolean applyOnePctFilter, boolean shardMode) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":{\"knn\":{");
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],");
+            if (shardMode) {
+                // Shard mode (1-hop local top-k per shard via Lucene KnnVectorQuery)
+                sb.append("\"query\":{\"knn\":{");
+            } else {
+                // Coordinator mode (2-hop global top-k via top-level KnnSearchPhase)
+                sb.append("\"knn\":{");
+            }
             sb.append("\"field\":\"embedding\",\"query_vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"k\":").append(k);
@@ -3923,7 +3934,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 sb.append(",\"filter\":");
                 appendEsOnePctFilterClauses(sb);
             }
-            sb.append("}}}");
+            sb.append(shardMode ? "}}}" : "}}");
             payloads[q] = sb.toString();
         }
         return payloads;
@@ -4713,18 +4724,22 @@ public final class ExternalVsEsKnnLocalBenchmark {
                                     .append(batchPrices[b])
                                     .append("}}");
                             }
+                            List<CompletableFuture<Void>> qFuts = new ArrayList<>(qn);
                             for (int n = 0; n < qn; n++) {
                                 if (perNode[n] != null) {
                                     perNode[n].append("]}");
-                                    httpRequest(
-                                        http,
-                                        "PUT",
-                                        cfg.qdrantUrls().get(n) + "/collections/" + QDRANT_COLLECTION + "/points?wait=true",
-                                        perNode[n].toString(),
-                                        false
-                                    );
+                                    final String url = cfg.qdrantUrls().get(n) + "/collections/" + QDRANT_COLLECTION + "/points?wait=true";
+                                    final String body = perNode[n].toString();
+                                    qFuts.add(CompletableFuture.runAsync(() -> {
+                                        try {
+                                            httpRequest(http, "PUT", url, body, false);
+                                        } catch (Exception ex) {
+                                            throw new java.util.concurrent.CompletionException(ex);
+                                        }
+                                    }));
                                 }
                             }
+                            CompletableFuture.allOf(qFuts.toArray(new CompletableFuture<?>[0])).join();
                         }
                         if (cfg.enableMilvus()) {
                             int mn = cfg.milvusUrls().size();
@@ -4752,12 +4767,22 @@ public final class ExternalVsEsKnnLocalBenchmark {
                                 appendFloatArrayJson(perNode[shard], batchVecs[b]);
                                 perNode[shard].append('}');
                             }
+                            List<CompletableFuture<Void>> mFuts = new ArrayList<>(mn);
                             for (int n = 0; n < mn; n++) {
                                 if (perNode[n] != null) {
                                     perNode[n].append("]}");
-                                    milvusPostJson(http, cfg.milvusUrls().get(n) + "/v2/vectordb/entities/upsert", perNode[n].toString());
+                                    final String url = cfg.milvusUrls().get(n) + "/v2/vectordb/entities/upsert";
+                                    final String body = perNode[n].toString();
+                                    mFuts.add(CompletableFuture.runAsync(() -> {
+                                        try {
+                                            milvusPostJson(http, url, body);
+                                        } catch (Exception ex) {
+                                            throw new java.util.concurrent.CompletionException(ex);
+                                        }
+                                    }));
                                 }
                             }
+                            CompletableFuture.allOf(mFuts.toArray(new CompletableFuture<?>[0])).join();
                         }
                         if (cfg.enableVespa()) {
                             boolean shardAligned = cfg.vespaShardAligned() && docEsShard != null;

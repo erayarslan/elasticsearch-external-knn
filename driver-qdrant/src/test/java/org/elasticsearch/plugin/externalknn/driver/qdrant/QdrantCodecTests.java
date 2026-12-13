@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn.driver.qdrant;
 
+import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
@@ -235,10 +236,57 @@ public class QdrantCodecTests extends ESTestCase {
         // M8: overflowing number literal in filter JSON rejected at validation time
         expectThrows(IllegalArgumentException.class, () -> QdrantQueryOptions.validateFilterJson("{\"range\":{\"gte\":1e309}}"));
 
-        // L6: float hnsw_ef rejected by strict intValue(false)
-        try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, "{\"hnsw_ef\": 64.5}")) {
-            assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
-            expectThrows(Exception.class, () -> QdrantQueryOptions.fromXContent(p));
+        // L6: float hnsw_ef rejected by strict INT check as ParsingException
+        for (String badEf : List.of("{\"hnsw_ef\": 64.5}", "{\"hnsw_ef\": 64.0}", "{\"hnsw_ef\": 999999999999}")) {
+            try (XContentParser p = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, badEf)) {
+                assertThat(p.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+                expectThrows(ParsingException.class, () -> QdrantQueryOptions.fromXContent(p));
+            }
+        }
+
+        // H3: float/overflow/negative point and payload IDs must throw QdrantProtocolException (never silently corrupt)
+        for (String badId : List.of("42.0", "9007199254740993.5", "9223372036854775808.0", "9223372036854775808", "-1")) {
+            String badPoint = "{\"status\":\"ok\",\"result\":{\"points\":[{\"id\":" + badId + ",\"score\":0.9}]}}";
+            expectThrows(
+                QdrantProtocolException.class,
+                () -> QdrantCodec.parseQueryResponse(badPoint.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+            );
+            String badPayload = "{\"status\":\"ok\",\"result\":{\"points\":[{\"id\":\"u1\",\"score\":0.9,\"payload\":{\"ext_id\":" + badId + "}}]}}";
+            expectThrows(
+                QdrantProtocolException.class,
+                () -> QdrantCodec.parseQueryResponse(badPayload.getBytes(StandardCharsets.UTF_8), "ext_id", 10, false, DistanceMetric.COSINE)
+            );
+        }
+
+        // M15: flat-array /points/search response compatibility parses cleanly
+        KnnHitList flatHits = QdrantCodec.parseQueryResponse(
+            "{\"status\":\"ok\",\"result\":[{\"id\":1,\"score\":0.9}]}".getBytes(StandardCharsets.UTF_8),
+            "ext_id",
+            10,
+            true,
+            DistanceMetric.COSINE
+        );
+        assertThat(flatHits.size(), equalTo(1));
+        assertThat(flatHits.ids()[0], equalTo(1L));
+
+        // M15: truncated JSON, empty body, missing result, and result object missing points rejected
+        for (String badResp : List.of(
+            "",
+            "{bad",
+            "{\"status\":\"ok\"}",
+            "{\"status\":\"ok\",\"result\":{}}"
+        )) {
+            expectThrows(
+                QdrantProtocolException.class,
+                () -> QdrantCodec.parseQueryResponse(badResp.getBytes(StandardCharsets.UTF_8), "ext_id", 10, true, DistanceMetric.COSINE)
+            );
+        }
+
+        // L6: endpoint parsing redacts userinfo credentials in malformed/unsupported URLs
+        for (String badUrl : List.of("http://alice:s3cr3t@bad host:6333", "ftp://alice:s3cr3t@127.0.0.1:6333")) {
+            IllegalArgumentException urlEx = expectThrows(IllegalArgumentException.class, () -> QdrantEndpoint.parse(badUrl));
+            assertFalse("error must redact username: " + urlEx.getMessage(), urlEx.getMessage().contains("alice"));
+            assertFalse("error must redact password: " + urlEx.getMessage(), urlEx.getMessage().contains("s3cr3t"));
         }
 
         // L6: QdrantEndpoint.queryUri rejects "." / ".."

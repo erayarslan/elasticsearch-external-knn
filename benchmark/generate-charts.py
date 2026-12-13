@@ -133,19 +133,40 @@ def pick_high_concurrency(results: dict) -> int:
 
 
 def format_recall_summary(rec: dict) -> str:
+    by_engine = rec.get("by_engine")
     vals = []
-    if rec.get("es_recall_at_10", 0) > 0:
-        vals.append(rec["es_recall_at_10"])
-    for ek in ("redis", "qdrant", "milvus", "vespa"):
-        v = rec.get(f"{ek}_recall_at_10", 0)
-        if v > 0:
-            vals.append(v)
+    if isinstance(by_engine, dict) and by_engine:
+        for v in by_engine.values():
+            r = v.get("recall_at_10", 0)
+            if r > 0:
+                vals.append(r)
+    if not vals:
+        if rec.get("es_recall_at_10", 0) > 0:
+            vals.append(rec["es_recall_at_10"])
+        for ek in ("redis", "qdrant", "milvus", "vespa"):
+            v = rec.get(f"{ek}_recall_at_10", 0)
+            if v > 0:
+                vals.append(v)
     if not vals:
         return "n/a"
     lo, hi = min(vals) * 100.0, max(vals) * 100.0
     if abs(hi - lo) < 0.05:
         return f"{hi:.1f}%" if abs(hi - round(hi)) >= 0.05 else f"{hi:.0f}%"
     return f"{lo:.1f}-{hi:.1f}%"
+
+
+def max_score_delta(rec: dict) -> float:
+    by_engine = rec.get("by_engine")
+    if isinstance(by_engine, dict) and by_engine:
+        deltas = [float(v.get("max_score_delta", 0.0)) for v in by_engine.values()]
+        if deltas:
+            return max(deltas)
+    return max(
+        rec.get("redis_max_score_delta", 0.0),
+        rec.get("qdrant_max_score_delta", 0.0),
+        rec.get("milvus_max_score_delta", 0.0),
+        rec.get("vespa_max_score_delta", 0.0),
+    )
 
 
 def svg_header(width: int, height: int, title: str) -> list[str]:
@@ -266,15 +287,23 @@ def draw_grouped_bar_panel(
 
 def build_subtitle_parts(cfg: dict, rec: dict) -> str:
     seg_mode = "1-seg force-merged ES" if cfg.get("force_merge") else "Multi-segment ES"
-    tls_str = "HTTPS/HTTP2 TLS" if cfg.get("tls_enabled") else "Plaintext HTTP"
+    has_redis = cfg.get("redis_masters", 0) > 0
+    has_http_ext = (cfg.get("qdrant_nodes", 0) > 0) or (cfg.get("milvus_nodes", 0) > 0) or (cfg.get("vespa_nodes", 0) > 0)
+    if cfg.get("tls_enabled") and has_http_ext:
+        tls_str = "HTTPS/HTTP2 TLS (Redis: TCP)" if has_redis else "HTTPS/HTTP2 TLS"
+    elif has_http_ext:
+        tls_str = "Plaintext HTTP"
+    else:
+        tls_str = "TCP RESP2" if has_redis else "Local HTTP"
     live_rate = int(cfg.get("live_write_rate", 0) or 0)
     parts = [
         f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32",
         f"M={cfg['hnsw_m']}, ef_construction={cfg['ef_construction']}, ef_search={cfg['ef_search']}",
         seg_mode,
         tls_str,
-        "Redis AOF everysec",
     ]
+    if has_redis:
+        parts.append("Redis AOF everysec")
     if live_rate > 0:
         parts.append(f"{live_rate} live writes/s")
     parts.append(f"Recall@10={format_recall_summary(rec)}")
@@ -383,18 +412,18 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             "{:.0f}",
         )
 
-    max_delta = max(
-        rec.get("redis_max_score_delta", 0.0),
-        rec.get("qdrant_max_score_delta", 0.0),
-        rec.get("milvus_max_score_delta", 0.0),
-        rec.get("vespa_max_score_delta", 0.0),
-    )
-    policy_str = cfg.get("redis_hybrid_policy", "auto")
-    foot = (
-        f"Sequential isolated runs (1 active competitor at a time). "
-        f"Redis filtered policy={policy_str}. "
-        f"Exact ES cosine parity: max |Δscore| ≤ {max_delta:.2e}, 0 degradation headers, 0 live-write errors."
-    )
+    max_delta = max_score_delta(rec)
+    foot_parts = ["Sequential isolated runs (1 active competitor at a time)."]
+    if cfg.get("redis_masters", 0) > 0:
+        policy_str = cfg.get("redis_hybrid_policy", "auto")
+        foot_parts.append(f"Redis filtered policy={policy_str}.")
+    parity_tail = f"Exact ES cosine parity: max |Δscore| ≤ {max_delta:.2e}, 0 degradation headers"
+    if int(cfg.get("live_write_rate", 0) or 0) > 0:
+        parity_tail += ", 0 live-write errors."
+    else:
+        parity_tail += "."
+    foot_parts.append(parity_tail)
+    foot = " ".join(foot_parts)
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
     out_path.write_text("\n".join(out), encoding="utf-8")
@@ -449,12 +478,22 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
         f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Latency (p50 &amp; p99 ms at Concurrency {hi_c}) — Lower is Better</text>'
     )
     seg_mode = "1-seg ES" if cfg.get("force_merge") else "Multi-segment ES"
+    has_redis = cfg.get("redis_masters", 0) > 0
+    has_http_ext = (cfg.get("qdrant_nodes", 0) > 0) or (cfg.get("milvus_nodes", 0) > 0) or (cfg.get("vespa_nodes", 0) > 0)
     tls_str = "HTTPS/HTTP2" if cfg.get("tls_enabled") else "HTTP"
-    live_str = f" · {live_rate} live writes/s" if live_rate > 0 else ""
-    subtitle = (
-        f"Top: Median latency (p50 ms) · Bottom: Tail latency (p99 ms) · "
-        f"{cfg['docs']:,} × {cfg['dims']}d FLOAT32 · {seg_mode} · Redis AOF · {tls_str}{live_str}"
-    )
+    sub_parts = [
+        "Top: Median latency (p50 ms)",
+        "Bottom: Tail latency (p99 ms)",
+        f"{cfg['docs']:,} × {cfg['dims']}d FLOAT32",
+        seg_mode,
+    ]
+    if has_redis:
+        sub_parts.append("Redis AOF (TCP)")
+    if has_http_ext:
+        sub_parts.append(tls_str)
+    if live_rate > 0:
+        sub_parts.append(f"{live_rate} live writes/s")
+    subtitle = " · ".join(sub_parts)
     out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
 
     draw_legend(out, w / 2.0, 78, [(labels[ek], COLORS[ek]) for ek in present_all])
@@ -554,10 +593,20 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
             "{:.0f}",
         )
 
-    foot = (
-        "All external_knn runs use zero-cache Lucene BKD intersection, binary/$vec (Redis AOF), u64 point IDs (Qdrant HTTPS/H2), "
-        "Int64 PK + Eventually (Milvus HTTPS), Phase-1 match-features + hex tensors (Vespa HTTPS/H2), and sequential isolated runs."
-    )
+    proto_lbl = "HTTPS/H2" if cfg.get("tls_enabled") else "HTTP"
+    milvus_proto_lbl = "HTTPS" if cfg.get("tls_enabled") else "HTTP"
+    vespa_enc = cfg.get("vespa_vector_encoding", "hex")
+    foot_items = ["zero-cache Lucene BKD intersection"]
+    if cfg.get("redis_masters", 0) > 0:
+        foot_items.append("binary/$vec (Redis AOF TCP)")
+    if cfg.get("qdrant_nodes", 0) > 0:
+        foot_items.append(f"u64 point IDs (Qdrant {proto_lbl})")
+    if cfg.get("milvus_nodes", 0) > 0:
+        foot_items.append(f"Int64 PK + Eventually (Milvus {milvus_proto_lbl})")
+    if cfg.get("vespa_nodes", 0) > 0:
+        foot_items.append(f"Phase-1 match-features + {vespa_enc} tensors (Vespa {proto_lbl})")
+    foot_items.append("sequential isolated runs")
+    foot = "All external_knn runs use " + ", ".join(foot_items[:-1]) + ", and " + foot_items[-1] + "."
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
     out_path.write_text("\n".join(out), encoding="utf-8")
@@ -774,7 +823,7 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     if s_filt and ext_in_data:
         f_best = max(ext_in_data, key=lambda ek: lookup_result(results, s_filt, hi_c, ek, mode_pref)["qps"])
         f_qps = lookup_result(results, s_filt, hi_c, f_best, mode_pref)["qps"]
-        takeaway_parts.append(f"1% filter leader: {short_names[f_best]} ({f_qps:.0f} QPS)")
+        takeaway_parts.append(f"1% external filter leader: {short_names[f_best]} ({f_qps:.0f} QPS)")
     if s_live and present:
         l_best = min(present, key=lambda ek: lookup_result(results, s_live, hi_c, ek, mode_pref)["p99_ms"])
         l_p99 = lookup_result(results, s_live, hi_c, l_best, mode_pref)["p99_ms"]

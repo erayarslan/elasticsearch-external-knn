@@ -45,7 +45,7 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * End-to-end single-node Elasticsearch integration test verifying Redis Sentinel mode
- * ({@code redis_knn.sentinel.enabled=true}) with separate Sentinel and Redis data-node keystore
+ * ({@code external_knn.providers.<name>.sentinel.enabled=true}) with separate Sentinel and Redis data-node keystore
  * credentials and {@code replica_preferred} routing (without sending cluster {@code READONLY}).
  */
 public class ExternalKnnRedisSentinelSingleNodeTests extends ESSingleNodeTestCase {

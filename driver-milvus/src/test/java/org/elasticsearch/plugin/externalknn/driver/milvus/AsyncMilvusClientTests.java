@@ -24,6 +24,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.OutputStream;
@@ -38,6 +39,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -138,8 +140,8 @@ public class AsyncMilvusClientTests extends ESTestCase {
             assertThat(s1.lastRequest().body(), containsString("\"partitionNames\":[\"shard_1\"]"));
             assertThat(s1.lastRequest().body(), containsString("\"ef\":64"));
         } finally {
-            exec.shutdownNow();
-            sched.shutdownNow();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
         }
     }
 
@@ -194,28 +196,35 @@ public class AsyncMilvusClientTests extends ESTestCase {
             assertThat(bad.requestCount(), equalTo(1));
             assertThat(good.requestCount(), equalTo(1));
         } finally {
-            exec.shutdownNow();
-            sched.shutdownNow();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
         }
     }
 
     public void testTimeoutAndSaturation() throws Exception {
         ExecutorService exec = Executors.newFixedThreadPool(2);
         ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
         try (
-            MockMilvusServer slow = MockMilvusServer.http(
-                req -> MockMilvusServer.MockResponse.delayedOkJson(
-                    MockMilvusServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5 }),
-                    500L
-                )
-            );
+            MockMilvusServer slow = MockMilvusServer.http(req -> {
+                slowEntered.countDown();
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockMilvusServer.MockResponse.okJson(
+                    MockMilvusServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5 })
+                );
+            });
             AsyncMilvusClient client = new AsyncMilvusClient(
                 exec,
                 null,
                 sched,
                 List.of(slow.baseUrl()),
                 MilvusHttpVersion.HTTP1_1,
-                TimeValue.timeValueMillis(80),
+                TimeValue.timeValueMillis(250),
                 TimeValue.timeValueSeconds(2),
                 1,
                 false,
@@ -243,6 +252,7 @@ public class AsyncMilvusClientTests extends ESTestCase {
                 MilvusQueryOptions.EMPTY,
                 ActionListener.wrap(f1::complete, f1::completeExceptionally)
             );
+            assertTrue("First request must enter server handler before issuing second", slowEntered.await(3, TimeUnit.SECONDS));
             client.searchGlobal(
                 "bench_milvus",
                 "embedding",
@@ -254,14 +264,16 @@ public class AsyncMilvusClientTests extends ESTestCase {
                 MilvusQueryOptions.EMPTY,
                 ActionListener.wrap(f2::complete, f2::completeExceptionally)
             );
-            Throwable satErr = expectThrows(Exception.class, () -> f2.get(2, TimeUnit.SECONDS)).getCause();
+            Throwable satErr = expectThrows(Exception.class, () -> f2.get(3, TimeUnit.SECONDS)).getCause();
             assertTrue("Expected MilvusSaturatedException, got " + satErr, satErr instanceof AsyncMilvusClient.MilvusSaturatedException);
 
             Throwable timeoutErr = expectThrows(Exception.class, () -> f1.get(3, TimeUnit.SECONDS)).getCause();
             assertTrue("Expected TimeoutException, got " + timeoutErr, timeoutErr instanceof TimeoutException);
+            assertThat(client.inFlightRequests(), equalTo(0));
         } finally {
-            exec.shutdownNow();
-            sched.shutdownNow();
+            releaseSlow.countDown();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
         }
     }
 
@@ -349,8 +361,8 @@ public class AsyncMilvusClientTests extends ESTestCase {
             assertThat(f2.get(5, TimeUnit.SECONDS).ids()[0], equalTo(22L));
             assertThat(client.inFlightRequests(), equalTo(0));
         } finally {
-            exec.shutdownNow();
-            sched.shutdownNow();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
         }
     }
 
@@ -509,8 +521,275 @@ public class AsyncMilvusClientTests extends ESTestCase {
             }
         } finally {
             releaseStall.countDown();
-            exec.shutdownNow();
-            sched.shutdownNow();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
+        }
+    }
+
+    public void testCloseDuringInFlightFailFastScatterRejectedSchedulerNullSchedulerAndHttpsCaRotation() throws Exception {
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        CountDownLatch releaseSibling = new CountDownLatch(1);
+        CountDownLatch releaseNullSchedStall = new CountDownLatch(1);
+        try {
+            // 1. H2/H10: close() during in-flight request + post-close ClientClosedException
+            CountDownLatch slowEntered = new CountDownLatch(1);
+            try (
+                MockMilvusServer slow = MockMilvusServer.http(req -> {
+                    slowEntered.countDown();
+                    try {
+                        releaseSlow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5 }));
+                })
+            ) {
+                AsyncMilvusClient client = new AsyncMilvusClient(
+                    exec,
+                    null,
+                    sched,
+                    List.of(slow.baseUrl()),
+                    MilvusHttpVersion.HTTP1_1,
+                    TimeValue.timeValueSeconds(5),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    null,
+                    0,
+                    null,
+                    true,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    null
+                );
+                CompletableFuture<KnnHitList> inflight = new CompletableFuture<>();
+                client.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(inflight::complete, inflight::completeExceptionally));
+                assertTrue(slowEntered.await(3, TimeUnit.SECONDS));
+
+                client.close();
+                releaseSlow.countDown();
+                expectThrows(ExecutionException.class, () -> inflight.get(5, TimeUnit.SECONDS));
+                assertThat(client.inFlightRequests(), equalTo(0));
+
+                CompletableFuture<KnnHitList> afterClose = new CompletableFuture<>();
+                client.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(afterClose::complete, afterClose::completeExceptionally));
+                ExecutionException closedEx = expectThrows(ExecutionException.class, () -> afterClose.get(3, TimeUnit.SECONDS));
+                assertThat(closedEx.getCause(), instanceOf(ClientClosedException.class));
+                assertThat(client.inFlightRequests(), equalTo(0));
+            }
+
+            // 2. M8: scatter-gather allow_partial_results=false fails fast and cancels stalled sibling
+            try (
+                MockMilvusServer stalled = MockMilvusServer.http(req -> {
+                    try {
+                        releaseSibling.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5 }));
+                });
+                MockMilvusServer fast400 = MockMilvusServer.http(req -> MockMilvusServer.MockResponse.statusJson(400, "{\"code\":400,\"message\":\"bad\"}"));
+                AsyncMilvusClient failFast = new AsyncMilvusClient(
+                    exec,
+                    null,
+                    sched,
+                    List.of(stalled.baseUrl(), fast400.baseUrl()),
+                    MilvusHttpVersion.HTTP1_1,
+                    TimeValue.timeValueSeconds(10),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    true,
+                    false,
+                    null,
+                    0,
+                    null,
+                    true,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    null
+                )
+            ) {
+                long startNanos = System.nanoTime();
+                CompletableFuture<KnnHitList> f = new CompletableFuture<>();
+                failFast.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(f::complete, f::completeExceptionally));
+                ExecutionException ex = expectThrows(ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+                assertThat(ex.getCause(), instanceOf(MilvusProtocolException.class));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                assertTrue("Expected fail-fast cancellation well below 10s timeout, took " + elapsedMs + "ms", elapsedMs < 3000L);
+                releaseSibling.countDown();
+                assertThat(failFast.inFlightRequests(), equalTo(0));
+            }
+
+            // 3. M15/L6: rejected deadline scheduler fails non-retryably without backup failover
+            ScheduledExecutorService deadSched = Executors.newSingleThreadScheduledExecutor();
+            deadSched.shutdownNow();
+            assertTrue(deadSched.awaitTermination(5, TimeUnit.SECONDS));
+            try (
+                MockMilvusServer s0 = MockMilvusServer.http(req -> MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 1L }, new double[] { 0.5 })));
+                MockMilvusServer s1 = MockMilvusServer.http(req -> MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 2L }, new double[] { 0.5 })));
+                AsyncMilvusClient deadClient = new AsyncMilvusClient(
+                    exec,
+                    null,
+                    deadSched,
+                    List.of(s0.baseUrl(), s1.baseUrl()),
+                    MilvusHttpVersion.HTTP1_1,
+                    TimeValue.timeValueSeconds(2),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    null,
+                    0,
+                    null,
+                    true,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    null
+                )
+            ) {
+                CompletableFuture<KnnHitList> f = new CompletableFuture<>();
+                deadClient.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(f::complete, f::completeExceptionally));
+                ExecutionException ex = expectThrows(ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+                assertThat(ex.getCause(), instanceOf(RejectedExecutionException.class));
+                assertThat(s1.requestCount(), equalTo(0));
+                assertThat(deadClient.inFlightRequests(), equalTo(0));
+            }
+
+            // 4. M11: null scheduler still times out mid-body stalls cleanly via delayedExecutor fallback
+            try (ServerSocket rawServer = new ServerSocket()) {
+                rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
+                Thread stallThread = new Thread(() -> {
+                    try (Socket sock = rawServer.accept()) {
+                        sock.getInputStream().read(new byte[1024]);
+                        OutputStream out = sock.getOutputStream();
+                        out.write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n{\"code\":0,\"data\":["
+                                .getBytes(StandardCharsets.US_ASCII)
+                        );
+                        out.flush();
+                        releaseNullSchedStall.await(5, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {}
+                }, "milvus-null-sched-stall");
+                stallThread.setDaemon(true);
+                stallThread.start();
+                try (
+                    AsyncMilvusClient nullSchedClient = new AsyncMilvusClient(
+                        exec,
+                        null,
+                        null,
+                        List.of("http://127.0.0.1:" + rawServer.getLocalPort()),
+                        MilvusHttpVersion.HTTP1_1,
+                        TimeValue.timeValueMillis(250),
+                        TimeValue.timeValueSeconds(2),
+                        8,
+                        false,
+                        false,
+                        null,
+                        0,
+                        null,
+                        true,
+                        "Authorization",
+                        "Bearer",
+                        null,
+                        null
+                    )
+                ) {
+                    CompletableFuture<KnnHitList> f = new CompletableFuture<>();
+                    nullSchedClient.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(f::complete, f::completeExceptionally));
+                    ExecutionException ex = expectThrows(ExecutionException.class, () -> f.get(5, TimeUnit.SECONDS));
+                    assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                    assertThat(nullSchedClient.inFlightRequests(), equalTo(0));
+                } finally {
+                    releaseNullSchedStall.countDown();
+                    stallThread.join(2000);
+                }
+            }
+
+            // 5. H10: live HTTPS CA1 -> CA2 certificate rotation
+            MockMilvusServer.TlsMaterial tls1 = MockMilvusServer.generateSelfSignedTls(createTempDir("milvus-ca1"));
+            MockMilvusServer.TlsMaterial tls2 = MockMilvusServer.generateSelfSignedTls(createTempDir("milvus-ca2"));
+            try (
+                MockMilvusServer srv1 = MockMilvusServer.https(
+                    tls1.serverSslContext(),
+                    req -> MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 111L }, new double[] { 0.8 }))
+                );
+                MockMilvusServer srv2 = MockMilvusServer.https(
+                    tls2.serverSslContext(),
+                    req -> MockMilvusServer.MockResponse.okJson(MockMilvusServer.searchResponseJson(new long[] { 222L }, new double[] { 0.9 }))
+                );
+                SecureString ca1 = new SecureString(tls1.caCertPem().toCharArray());
+                SecureString ca2 = new SecureString(tls2.caCertPem().toCharArray());
+                AsyncMilvusClient tlsClient = new AsyncMilvusClient(
+                    exec,
+                    null,
+                    sched,
+                    List.of(srv1.baseUrl()),
+                    MilvusHttpVersion.HTTP1_1,
+                    TimeValue.timeValueSeconds(3),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    null,
+                    0,
+                    null,
+                    true,
+                    "Authorization",
+                    "Bearer",
+                    null,
+                    ca1
+                )
+            ) {
+                CompletableFuture<KnnHitList> f1 = new CompletableFuture<>();
+                tlsClient.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(f1::complete, f1::completeExceptionally));
+                assertThat(f1.get(5, TimeUnit.SECONDS).ids()[0], equalTo(111L));
+
+                tlsClient.updateSettings(
+                    List.of(srv2.baseUrl()),
+                    MilvusHttpVersion.HTTP1_1,
+                    TimeValue.timeValueSeconds(3),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    null,
+                    0,
+                    null,
+                    true,
+                    "Authorization",
+                    "Bearer"
+                );
+                CompletableFuture<KnnHitList> failCa1 = new CompletableFuture<>();
+                tlsClient.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(failCa1::complete, failCa1::completeExceptionally));
+                expectThrows(ExecutionException.class, () -> failCa1.get(5, TimeUnit.SECONDS));
+
+                tlsClient.reloadCredentials(null, ca2);
+                CompletableFuture<KnnHitList> okCa2 = new CompletableFuture<>();
+                tlsClient.searchGlobal("c", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, MilvusQueryOptions.EMPTY, ActionListener.wrap(okCa2::complete, okCa2::completeExceptionally));
+                assertThat(okCa2.get(5, TimeUnit.SECONDS).ids()[0], equalTo(222L));
+                assertThat(tlsClient.inFlightRequests(), equalTo(0));
+            }
+        } finally {
+            releaseSlow.countDown();
+            releaseSibling.countDown();
+            releaseNullSchedStall.countDown();
+            terminateQuietly(exec);
+            terminateQuietly(sched);
+        }
+    }
+
+    private static void terminateQuietly(ExecutorService service) {
+        service.shutdownNow();
+        try {
+            service.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 }

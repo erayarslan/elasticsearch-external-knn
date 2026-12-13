@@ -231,13 +231,21 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
     }
 
     private static int requireInt(XContentParser parser, XContentParser.Token token, String field) throws IOException {
-        if (token != XContentParser.Token.VALUE_NUMBER) {
+        if (token != XContentParser.Token.VALUE_NUMBER || parser.numberType() != XContentParser.NumberType.INT) {
             throw new ParsingException(
                 parser.getTokenLocation(),
                 "[external_knn.milvus] [" + field + "] must be an integer, got [" + token + "]"
             );
         }
-        return parser.intValue(false);
+        try {
+            return parser.intValue(false);
+        } catch (IllegalArgumentException | IOException ex) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[external_knn.milvus] [" + field + "] must be an integer",
+                ex
+            );
+        }
     }
 
     private static float requireFloat(XContentParser parser, XContentParser.Token token, String field) throws IOException {
@@ -277,14 +285,19 @@ public final class MilvusQueryOptions implements DriverQueryOptions {
         if (value.length() > 255) {
             throw new IllegalArgumentException("[" + fieldName + "] exceeds max length [255]");
         }
-        for (int i = 0; i < value.length(); i++) {
+        char first = value.charAt(0);
+        boolean firstOk = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_';
+        if (firstOk == false) {
+            throw new IllegalArgumentException(
+                "[" + fieldName + "] must start with an ASCII letter or underscore, got [" + first + "]"
+            );
+        }
+        for (int i = 1; i < value.length(); i++) {
             char c = value.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z')
                 || (c >= 'A' && c <= 'Z')
                 || (c >= '0' && c <= '9')
-                || c == '_'
-                || c == '-'
-                || c == '.';
+                || c == '_';
             if (ok == false) {
                 throw new IllegalArgumentException("[" + fieldName + "] contains invalid Milvus identifier character [" + c + "]");
             }

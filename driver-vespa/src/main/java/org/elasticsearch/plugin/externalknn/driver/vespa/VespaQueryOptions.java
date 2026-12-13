@@ -230,13 +230,22 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                 } else if (QUERY_TENSOR_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     queryTensor = requireString(parser, token, currentFieldName);
                 } else if (EXPLORE_ADDITIONAL_HITS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    if (token != XContentParser.Token.VALUE_NUMBER) {
+                    if (token != XContentParser.Token.VALUE_NUMBER
+                        || parser.numberType() != XContentParser.NumberType.INT) {
                         throw new ParsingException(
                             parser.getTokenLocation(),
                             "[external_knn.vespa] [explore_additional_hits] must be an integer, got [" + token + "]"
                         );
                     }
-                    exploreAdditionalHits = parser.intValue(false);
+                    try {
+                        exploreAdditionalHits = parser.intValue(false);
+                    } catch (IllegalArgumentException | IOException ex) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[external_knn.vespa] [explore_additional_hits] must be an integer",
+                            ex
+                        );
+                    }
                 } else if (APPROXIMATE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     approximate = requireBoolean(parser, token, currentFieldName);
                 } else if (SUMMARY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -488,14 +497,27 @@ public final class VespaQueryOptions implements DriverQueryOptions {
                 while (end < len && isAsciiIdentPart(filter.charAt(end))) {
                     end++;
                 }
-                String word = filter.substring(i, end).toLowerCase(Locale.ROOT);
-                if ("nearestneighbor".equals(word)
-                    || "userinput".equals(word)
-                    || "userquery".equals(word)
-                    || "select".equals(word)) {
-                    throw new IllegalArgumentException(
-                        "[external_knn] Vespa [filter] must not embed disallowed operator [" + filter.substring(i, end) + "]"
-                    );
+                // Identifiers immediately following '.' are Vespa struct subfield accesses (e.g. meta.select,
+                // log.userQuery), never top-level YQL statements or operators.
+                boolean isMemberAccess = i > 0 && filter.charAt(i - 1) == '.';
+                if (isMemberAccess == false) {
+                    String word = filter.substring(i, end).toLowerCase(Locale.ROOT);
+                    if ("select".equals(word)) {
+                        throw new IllegalArgumentException(
+                            "[external_knn] Vespa [filter] must not embed disallowed operator [" + filter.substring(i, end) + "]"
+                        );
+                    }
+                    if ("nearestneighbor".equals(word) || "userinput".equals(word) || "userquery".equals(word)) {
+                        int lookahead = end;
+                        while (lookahead < len && Character.isWhitespace(filter.charAt(lookahead))) {
+                            lookahead++;
+                        }
+                        if (lookahead < len && filter.charAt(lookahead) == '(') {
+                            throw new IllegalArgumentException(
+                                "[external_knn] Vespa [filter] must not embed disallowed operator [" + filter.substring(i, end) + "]"
+                            );
+                        }
+                    }
                 }
             }
         }

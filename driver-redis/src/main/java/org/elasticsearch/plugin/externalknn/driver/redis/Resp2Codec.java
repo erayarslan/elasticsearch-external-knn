@@ -722,7 +722,7 @@ public final class Resp2Codec {
         return false;
     }
 
-    private static String normalizeReportedHost(String host, String fallbackHost) {
+    static String normalizeReportedHost(String host, String fallbackHost) {
         if (host == null) {
             return fallbackHost;
         }
@@ -744,11 +744,23 @@ public final class Resp2Codec {
     }
 
     /**
+     * Parsed {@code CLUSTER SLOTS} result including slot-range coverage gap count across {@code 0..16383}.
+     */
+    public record ClusterSlotsResult(List<ClusterShard> shards, int uncoveredRangeCount) {}
+
+    /**
      * Parses a RESP2 {@code CLUSTER SLOTS} reply into deduplicated {@link ClusterShard} entries
      * (one per unique master, with all replicas belonging to that master merged and deduplicated).
      * Per Redis Cluster specification, an empty host string or {@code 0.0.0.0} falls back to {@code seedHost}.
      */
     public static List<ClusterShard> parseClusterSlotsResponse(Object resp, String seedHost) throws RedisProtocolException {
+        return parseClusterSlotsWithCoverage(resp, seedHost).shards();
+    }
+
+    /**
+     * Parses a RESP2 {@code CLUSTER SLOTS} reply and validates slot-range coverage across {@code 0..16383}.
+     */
+    public static ClusterSlotsResult parseClusterSlotsWithCoverage(Object resp, String seedHost) throws RedisProtocolException {
         if (resp instanceof RespError error) {
             throw new RedisProtocolException("Redis CLUSTER SLOTS error: " + error.message());
         }
@@ -757,14 +769,26 @@ public final class Resp2Codec {
         }
         LinkedHashMap<RedisEndpoint, LinkedHashSet<RedisEndpoint>> shardMap = new LinkedHashMap<>();
         LinkedHashMap<RedisEndpoint, Long> minSlotByMaster = new LinkedHashMap<>();
+        List<int[]> slotRanges = new ArrayList<>(slotEntries.size());
         for (Object entryObj : slotEntries) {
             if (!(entryObj instanceof List<?> entry) || entry.size() < 3) {
                 throw new RedisProtocolException("Malformed CLUSTER SLOTS entry: expected array of length >= 3");
             }
-            long startSlot = entry.get(0) instanceof Long l ? l : Long.MAX_VALUE;
+            if (!(entry.get(0) instanceof Long startSlotLong) || !(entry.get(1) instanceof Long endSlotLong)) {
+                throw new RedisProtocolException("Malformed CLUSTER SLOTS slot bounds: expected integers");
+            }
+            if (startSlotLong < 0L || endSlotLong > 16383L || startSlotLong > endSlotLong) {
+                throw new RedisProtocolException(
+                    "Invalid CLUSTER SLOTS range [" + startSlotLong + ".." + endSlotLong + "] (expected 0..16383)"
+                );
+            }
+            int startSlot = (int) startSlotLong.longValue();
+            int endSlot = (int) endSlotLong.longValue();
+            slotRanges.add(new int[] { startSlot, endSlot });
+
             RedisEndpoint master = parseSlotNodeEndpoint(entry.get(2), seedHost, "master");
             LinkedHashSet<RedisEndpoint> replicas = shardMap.computeIfAbsent(master, k -> new LinkedHashSet<>());
-            minSlotByMaster.merge(master, startSlot, Math::min);
+            minSlotByMaster.merge(master, startSlotLong, Math::min);
             for (int i = 3; i < entry.size(); i++) {
                 try {
                     RedisEndpoint replica = parseSlotNodeEndpoint(entry.get(i), seedHost, "replica");
@@ -779,6 +803,23 @@ public final class Resp2Codec {
         if (shardMap.isEmpty()) {
             throw new RedisProtocolException("CLUSTER SLOTS returned no master nodes");
         }
+
+        // Count uncovered slot gaps across 0..16383
+        slotRanges.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));
+        int uncoveredRanges = 0;
+        int cursor = 0;
+        for (int[] range : slotRanges) {
+            if (range[0] > cursor) {
+                uncoveredRanges++;
+            }
+            if (range[1] + 1 > cursor) {
+                cursor = range[1] + 1;
+            }
+        }
+        if (cursor <= 16383) {
+            uncoveredRanges++;
+        }
+
         List<Map.Entry<RedisEndpoint, LinkedHashSet<RedisEndpoint>>> entries = new ArrayList<>(shardMap.entrySet());
         entries.sort((a, b) -> {
             int cmp = Long.compare(
@@ -791,7 +832,7 @@ public final class Resp2Codec {
         for (Map.Entry<RedisEndpoint, LinkedHashSet<RedisEndpoint>> e : entries) {
             shards.add(new ClusterShard(e.getKey(), new ArrayList<>(e.getValue())));
         }
-        return List.copyOf(shards);
+        return new ClusterSlotsResult(List.copyOf(shards), uncoveredRanges);
     }
 
     private static RedisEndpoint parseSlotNodeEndpoint(Object nodeObj, String seedHost, String role) throws RedisProtocolException {

@@ -54,6 +54,8 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -718,7 +720,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                 } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     queryName = null;
                 } else if (driverRegistry.factoryForQueryField(currentFieldName) != null) {
-                    if (driverOptions != null && driverOptions.queryOptionFieldName().equals(currentFieldName)) {
+                    if (driverOptions != null && driverOptions.queryOptionFieldName().equalsIgnoreCase(currentFieldName)) {
                         driverOptions = null;
                     }
                 } else {
@@ -929,7 +931,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                 try {
                     execProvider = service.resolveProvider(resolvedProviderName);
                     validateProviderAndRequest(execProvider, baseRequest, false);
-                } catch (DriverQueryValidationException ex) {
+                } catch (DriverQueryValidationException | TaskCancelledException ex) {
                     if (completed.compareAndSet(false, true)) {
                         listener.onFailure(ex);
                     }
@@ -985,8 +987,16 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                             @Override
                             public void onFailure(Exception ex) {
                                 if (completed.compareAndSet(false, true)) {
-                                    if (ex instanceof DriverQueryValidationException) {
+                                    if (ex instanceof DriverQueryValidationException || ex instanceof TaskCancelledException) {
                                         listener.onFailure(ex);
+                                        return;
+                                    }
+                                    if (ex instanceof InterruptedIOException && (ex instanceof SocketTimeoutException) == false) {
+                                        listener.onFailure(
+                                            new TaskCancelledException(
+                                                "Interrupted waiting for external_knn provider [" + execProvider.name() + "] search"
+                                            )
+                                        );
                                         return;
                                     }
                                     handleError(holder, listener, allowFallback, execProvider.name(), ex);
@@ -994,7 +1004,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                             }
                         }
                     );
-                } catch (DriverQueryValidationException ex) {
+                } catch (DriverQueryValidationException | TaskCancelledException ex) {
                     if (completed.compareAndSet(false, true)) {
                         listener.onFailure(ex);
                     }
@@ -1135,7 +1145,9 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
     }
 
     private static String classifySanitizedError(Exception cause) {
-        if (cause instanceof TimeoutException) {
+        if (cause instanceof TimeoutException
+            || cause instanceof SocketTimeoutException
+            || cause instanceof HttpTimeoutException) {
             return "backend timeout";
         }
         if (cause instanceof BackendProtocolException) {
@@ -1299,6 +1311,18 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                 } catch (DriverQueryValidationException | TaskCancelledException ex) {
                     removeSlotOnFailure = true;
                     throw ex;
+                } catch (SocketTimeoutException ex) {
+                    Query fallbackQuery = handleShardError(
+                        service,
+                        execProvider.name(),
+                        shardRequest.index(),
+                        shardContext.shardId(),
+                        allowFallback,
+                        ex
+                    );
+                    computed = ShardPartitioner.PartitionedHits.EMPTY;
+                    slot.complete(computed);
+                    return fallbackQuery;
                 } catch (InterruptedIOException ex) {
                     removeSlotOnFailure = true;
                     throw new TaskCancelledException(

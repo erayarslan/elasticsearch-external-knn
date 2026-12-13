@@ -17,6 +17,7 @@
 package org.elasticsearch.plugin.externalknn.spi;
 
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xcontent.XContentParser;
@@ -50,9 +51,17 @@ public interface KnnDriverFactory {
 
     /**
      * Subset of {@link #registerSettings()} that are dynamic affix settings watched via
-     * {@code ClusterSettings.addAffixGroupUpdateConsumer}.
+     * {@code ClusterSettings}.
      */
     List<Setting.AffixSetting<?>> dynamicAffixSettings();
+
+    /**
+     * Subset of {@link #registerSettings()} that are keystore {@link SecureString} affix settings
+     * snapshotted by {@code ExternalKnnService} before Elasticsearch closes its {@code KeyStoreWrapper}.
+     */
+    default List<Setting.AffixSetting<SecureString>> secureAffixSettings() {
+        return List.of();
+    }
 
     /**
      * Validates cross-setting invariants for a provider namespace before startup or dynamic update.

@@ -20,7 +20,7 @@ bin/elasticsearch-keystore add external_knn.providers.redis_coord.sentinel.usern
 bin/elasticsearch-keystore add external_knn.providers.redis_coord.sentinel.password
 ```
 
-- When `password` is set without `username`, the driver authenticates with legacy `AUTH <password>`; when both `username` and `password` are set, it sends Redis 6+ ACL `AUTH <username> <password>`.
+- When `password` is set without `username`, the driver authenticates with legacy `AUTH <password>`; when both `username` and `password` are set, it sends Redis 6+ ACL `AUTH <username> <password>`. Setting `username` (or `sentinel.username`) without a `password` is rejected with `IllegalArgumentException`.
 - `sentinel.username` / `sentinel.password` apply only to Sentinel discovery connections when Sentinels use separate credentials from Redis data nodes.
 - The built-in Redis NIO client speaks RESP2 over TCP; run Redis on a trusted private network or behind a local TLS tunnel/proxy if transport encryption is required.
 
@@ -257,7 +257,7 @@ GET /catalog/_search
 | `redis.hybrid_policy` | `string` | *(auto)* | Optional RediSearch filtered-KNN override: `adhoc_bf` or `batches`. Omit to let RediSearch automatically select brute-force vs. batched HNSW based on filter selectivity. |
 | `redis.key_id_prefix` | `string` | `null` | Strips prefix from Redis document keys to parse `ext_id` directly (`RETURN 1 __vec_dist`). |
 
-RediSearch `filter` validation (max length `4096`, max nesting depth `16`) enforces balanced double-quoted phrases (`"..."`), parentheses, braces, and brackets—supporting apostrophes and DIALECT 2 `w'...'` tag wildcards while forbidding unescaped grouping breakouts (`(`/`)`/`]`/`}`), control characters, `$vec`, and `=>` injection attempts (HTTP 400). Index, vector field, and ID field identifiers must not contain `*`, whitespace, or control characters (`<= 256` chars).
+RediSearch `filter` validation (max length `4096`, max parenthesis nesting depth `16`; `{...}` tag blocks and `[...]` numeric range blocks do not allow nested unescaped braces/brackets and trailing `\` is rejected) enforces balanced double-quoted phrases (`"..."`), parentheses, braces, and brackets—supporting apostrophes and DIALECT 2 `w'...'` tag wildcards while forbidding unescaped grouping breakouts (`(`/`)`/`]`/`}`), control characters, `$vec`, and `=>` injection attempts (HTTP 400). Index, vector field, and ID field identifiers must match `[a-zA-Z0-9_.:-]+` (`<= 256` chars; `*` is disallowed and `id_field` must not be the reserved `__vec_dist` alias).
 
 ---
 

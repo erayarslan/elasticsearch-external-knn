@@ -421,4 +421,14 @@ public final class ExternalKnnSettings {
         }
         return List.copyOf(dynamic);
     }
+
+    public static List<AffixSetting<SecureString>> getSecureProviderAffixSettings(DriverRegistry registry) {
+        List<AffixSetting<SecureString>> secure = new ArrayList<>();
+        secure.add(PROVIDER_API_KEY);
+        secure.add(PROVIDER_TLS_CA_CERT);
+        for (KnnDriverFactory factory : registry.allFactories()) {
+            secure.addAll(factory.secureAffixSettings());
+        }
+        return List.copyOf(secure);
+    }
 }

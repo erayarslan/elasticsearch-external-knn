@@ -24,6 +24,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.OutputStream;
@@ -38,6 +39,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -66,6 +68,8 @@ public class AsyncQdrantClientTests extends ESTestCase {
     public void tearDown() throws Exception {
         scheduler.shutdownNow();
         executor.shutdownNow();
+        scheduler.awaitTermination(5, TimeUnit.SECONDS);
+        executor.awaitTermination(5, TimeUnit.SECONDS);
         super.tearDown();
     }
 
@@ -239,6 +243,7 @@ public class AsyncQdrantClientTests extends ESTestCase {
             }
         } finally {
             tinyPool.shutdownNow();
+            tinyPool.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -519,6 +524,266 @@ public class AsyncQdrantClientTests extends ESTestCase {
             }
         } finally {
             releaseSlow.countDown();
+        }
+    }
+
+    public void testCloseDuringInFlightFailFastScatterRejectedSchedulerNullSchedulerAndHttpsCaRotation() throws Exception {
+        // 1. H2/H10: close() while request is in flight + post-close ClientClosedException, zero leaked permits
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        try (
+            MockQdrantServer slow = MockQdrantServer.http(req -> {
+                slowEntered.countDown();
+                try {
+                    releaseSlow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.5d }));
+            })
+        ) {
+            AsyncQdrantClient client = new AsyncQdrantClient(
+                executor,
+                null,
+                scheduler,
+                List.of(slow.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(5),
+                TimeValue.timeValueSeconds(2),
+                8,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                "",
+                null,
+                null
+            );
+            CompletableFuture<KnnHitList> inflight = new CompletableFuture<>();
+            client.searchGlobal("p", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, QdrantQueryOptions.EMPTY, futureListener(inflight));
+            assertTrue(slowEntered.await(3, TimeUnit.SECONDS));
+
+            client.close();
+            releaseSlow.countDown();
+            expectThrows(ExecutionException.class, () -> inflight.get(5, TimeUnit.SECONDS));
+            assertThat(client.inFlightRequests(), equalTo(0));
+
+            ExecutionException afterClose = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(client, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+            );
+            assertThat(afterClose.getCause(), instanceOf(ClientClosedException.class));
+            assertThat(client.inFlightRequests(), equalTo(0));
+        } finally {
+            releaseSlow.countDown();
+        }
+
+        // 2. M8: scatter-gather with allow_partial_results=false fails fast and cancels stalled sibling
+        CountDownLatch releaseSibling = new CountDownLatch(1);
+        try (
+            MockQdrantServer stalled = MockQdrantServer.http(req -> {
+                try {
+                    releaseSibling.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.5d }));
+            });
+            MockQdrantServer fast400 = MockQdrantServer.http(req -> MockQdrantServer.MockResponse.statusJson(400, "{\"status\":{\"error\":\"bad\"}}"));
+            AsyncQdrantClient failFastClient = new AsyncQdrantClient(
+                executor,
+                null,
+                scheduler,
+                List.of(stalled.baseUrl(), fast400.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(10),
+                TimeValue.timeValueSeconds(2),
+                8,
+                true,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                "",
+                null,
+                null
+            )
+        ) {
+            long startNanos = System.nanoTime();
+            CompletableFuture<KnnHitList> f = new CompletableFuture<>();
+            failFastClient.searchGlobal("p", "v", new float[] { 1f }, "ext_id", 5, null, DistanceMetric.COSINE, QdrantQueryOptions.EMPTY, futureListener(f));
+            ExecutionException ex = expectThrows(ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+            assertThat(ex.getCause(), instanceOf(QdrantProtocolException.class));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue("Expected fail-fast cancellation well below 10s timeout, took " + elapsedMs + "ms", elapsedMs < 3000L);
+            releaseSibling.countDown();
+            assertThat(failFastClient.inFlightRequests(), equalTo(0));
+        } finally {
+            releaseSibling.countDown();
+        }
+
+        // 3. M15/L6: rejected deadline scheduler fails non-retryably with RejectedExecutionException & zero permit leak
+        ScheduledExecutorService deadSched = Executors.newSingleThreadScheduledExecutor();
+        deadSched.shutdownNow();
+        assertTrue(deadSched.awaitTermination(5, TimeUnit.SECONDS));
+        try (
+            MockQdrantServer s0 = MockQdrantServer.http(req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 1L }, new double[] { 0.5d })));
+            MockQdrantServer s1 = MockQdrantServer.http(req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 2L }, new double[] { 0.5d })));
+            AsyncQdrantClient deadSchedClient = new AsyncQdrantClient(
+                executor,
+                null,
+                deadSched,
+                List.of(s0.baseUrl(), s1.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(2),
+                TimeValue.timeValueSeconds(2),
+                8,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                "",
+                null,
+                null
+            )
+        ) {
+            ExecutionException ex = expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(deadSchedClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+            );
+            assertThat(ex.getCause(), instanceOf(RejectedExecutionException.class));
+            assertThat("Rejected scheduler must not fail over to backup endpoint", s1.requestCount(), equalTo(0));
+            assertThat(deadSchedClient.inFlightRequests(), equalTo(0));
+        }
+
+        // 4. M11: null scheduler still times out mid-body stalls cleanly via delayedExecutor fallback
+        CountDownLatch releaseNullSchedStall = new CountDownLatch(1);
+        try (ServerSocket rawServer = new ServerSocket()) {
+            rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            Thread stallThread = new Thread(() -> {
+                try (Socket sock = rawServer.accept()) {
+                    sock.getInputStream().read(new byte[1024]);
+                    OutputStream out = sock.getOutputStream();
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{\"result\":{")
+                            .getBytes(StandardCharsets.US_ASCII)
+                    );
+                    out.flush();
+                    releaseNullSchedStall.await(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            }, "qdrant-null-sched-stall");
+            stallThread.setDaemon(true);
+            stallThread.start();
+            try (
+                AsyncQdrantClient nullSchedClient = new AsyncQdrantClient(
+                    executor,
+                    null,
+                    null,
+                    List.of("http://127.0.0.1:" + rawServer.getLocalPort()),
+                    QdrantHttpVersion.HTTP_1_1,
+                    TimeValue.timeValueMillis(250),
+                    TimeValue.timeValueSeconds(2),
+                    8,
+                    false,
+                    false,
+                    0,
+                    false,
+                    false,
+                    true,
+                    null,
+                    "api-key",
+                    "",
+                    null,
+                    null
+                )
+            ) {
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> searchGlobalSync(nullSchedClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+                );
+                assertThat(ex.getCause(), instanceOf(TimeoutException.class));
+                assertThat(nullSchedClient.inFlightRequests(), equalTo(0));
+            } finally {
+                releaseNullSchedStall.countDown();
+                stallThread.join(2000);
+            }
+        }
+
+        // 5. H10: live HTTPS CA1 -> CA2 certificate rotation via reloadCredentials
+        MockQdrantServer.TlsMaterial tls1 = MockQdrantServer.generateSelfSignedTls(createTempDir("qdrant-ca1"));
+        MockQdrantServer.TlsMaterial tls2 = MockQdrantServer.generateSelfSignedTls(createTempDir("qdrant-ca2"));
+        try (
+            MockQdrantServer srv1 = MockQdrantServer.https(
+                tls1.serverSslContext(),
+                req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 101L }, new double[] { 0.8d }))
+            );
+            MockQdrantServer srv2 = MockQdrantServer.https(
+                tls2.serverSslContext(),
+                req -> MockQdrantServer.MockResponse.okJson(MockQdrantServer.queryResponseJson(new long[] { 202L }, new double[] { 0.9d }))
+            );
+            SecureString ca1 = new SecureString(tls1.caCertPem().toCharArray());
+            SecureString ca2 = new SecureString(tls2.caCertPem().toCharArray());
+            AsyncQdrantClient tlsClient = new AsyncQdrantClient(
+                executor,
+                null,
+                scheduler,
+                List.of(srv1.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                8,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                "",
+                null,
+                ca1
+            )
+        ) {
+            assertThat(searchGlobalSync(tlsClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY).ids()[0], equalTo(101L));
+
+            // Point client at srv2 while still trusting only CA1 -> TLS handshake must fail
+            tlsClient.updateSettings(
+                List.of(srv2.baseUrl()),
+                QdrantHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(3),
+                TimeValue.timeValueSeconds(2),
+                8,
+                false,
+                false,
+                0,
+                false,
+                false,
+                true,
+                null,
+                "api-key",
+                ""
+            );
+            expectThrows(
+                ExecutionException.class,
+                () -> searchGlobalSync(tlsClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY)
+            );
+
+            // Rotate truststore to CA2 -> query against srv2 succeeds cleanly
+            tlsClient.reloadCredentials(null, ca2);
+            assertThat(searchGlobalSync(tlsClient, "p", "v", new float[] { 1f }, 5, null, QdrantQueryOptions.EMPTY).ids()[0], equalTo(202L));
+            assertThat(tlsClient.inFlightRequests(), equalTo(0));
         }
     }
 

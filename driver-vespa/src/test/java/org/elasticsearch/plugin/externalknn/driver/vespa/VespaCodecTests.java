@@ -474,6 +474,12 @@ public class VespaCodecTests extends ESTestCase {
 
         // Comment-like sequences inside quoted string literals remain valid
         VespaQueryOptions.validateYqlFilter("url contains \"https://example.com/a#frag\" and note contains '/*ok*/'");
+
+        // M14: struct subfield accesses and regular non-call fields named userQuery/userInput remain valid
+        VespaQueryOptions.validateYqlFilter("meta.select = true and log.userQuery contains 'shoes'");
+        VespaQueryOptions.validateYqlFilter("userQuery = 'abc' and userInput contains 'ok'");
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("userQuery ( )"));
+        expectThrows(IllegalArgumentException.class, () -> VespaQueryOptions.validateYqlFilter("userInput(@q)"));
     }
 
     public void testIdentifierValidationStrictSegmentsAndVectorHexNonFinite() {
@@ -492,12 +498,19 @@ public class VespaCodecTests extends ESTestCase {
     }
 
     public void testExploreAdditionalHitsRejectsFloat() throws Exception {
-        // M9 / L6: strict int parsing rejects fractional values
-        String json = "{\"explore_additional_hits\": 10.5}";
-        try (
-            XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)
-        ) {
-            expectThrows(ParsingException.class, () -> VespaQueryOptions.fromXContent(parser));
+        // M12: position parser at START_OBJECT so fromXContent actually reaches explore_additional_hits
+        for (String json : List.of(
+            "{\"explore_additional_hits\": 10.5}",
+            "{\"explore_additional_hits\": 10.0}",
+            "{\"explore_additional_hits\": 999999999999}"
+        )) {
+            try (
+                XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)
+            ) {
+                assertThat(parser.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+                ParsingException ex = expectThrows(ParsingException.class, () -> VespaQueryOptions.fromXContent(parser));
+                assertThat(ex.getMessage(), containsString("explore_additional_hits"));
+            }
         }
     }
 
@@ -595,8 +608,8 @@ public class VespaCodecTests extends ESTestCase {
             );
         }
 
-        // M9 / L8: summary idField rejects fractional numbers and non-scalar values
-        for (String badFieldVal : List.of("42.9", "[42]", "{\"id\":42}")) {
+        // H3 / M9 / L8: summary idField rejects floats (even whole floats and >=2^53), overflow, and non-scalar values
+        for (String badFieldVal : List.of("42.0", "42.9", "9007199254740993.0", "9223372036854775808.0", "9223372036854775808", "\"-0\"", "\"+42\"", "\" 42 \"", "[42]", "{\"id\":42}")) {
             String badSummaryJson = "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":["
                 + "{\"id\":\"id:ns:doc::1\",\"relevance\":0.9,\"fields\":{\"ext_id\":" + badFieldVal + "}}"
                 + "]}}";
@@ -611,6 +624,68 @@ public class VespaCodecTests extends ESTestCase {
                     false
                 )
             );
+        }
+
+        // M13: id_from_document_id fails loudly on malformed id: URIs, non-string fields.documentid, and index: hits missing fields.documentid
+        for (String badDocIdJson : List.of(
+            "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":[{\"id\":\"id:ns:doc:42\",\"relevance\":0.9,\"fields\":{}}]}}",
+            "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":[{\"id\":\"index:p/0/a\",\"relevance\":0.9,\"fields\":{\"documentid\":123}}]}}",
+            "{\"root\":{\"coverage\":{\"coverage\":100,\"full\":true},\"children\":[{\"id\":\"index:p/0/a\",\"relevance\":0.9,\"fields\":{}}]}}"
+        )) {
+            expectThrows(
+                VespaProtocolException.class,
+                () -> VespaCodec.parseSearchResponse(
+                    badDocIdJson.getBytes(StandardCharsets.UTF_8),
+                    "ext_id",
+                    10,
+                    true,
+                    ScoreNormalization.CLAMP_ZERO,
+                    false
+                )
+            );
+        }
+
+        // L5: missing or null relevance normalizes to 0.0f under sigmoid and positive_shift (not 0.5f / 1.0f)
+        String missingAndNullRelJson = """
+            {
+              "root": {
+                "coverage": { "coverage": 100, "full": true },
+                "children": [
+                  { "id": "id:ns:doc::1", "relevance": null, "fields": { "ext_id": 1 } },
+                  { "id": "id:ns:doc::2", "fields": { "ext_id": 2 } }
+                ]
+              }
+            }
+            """;
+        for (ScoreNormalization norm : List.of(ScoreNormalization.SIGMOID, ScoreNormalization.POSITIVE_SHIFT)) {
+            KnnHitList relHits = VespaCodec.parseSearchResponse(
+                missingAndNullRelJson.getBytes(StandardCharsets.UTF_8),
+                "ext_id",
+                10,
+                false,
+                norm,
+                false
+            );
+            assertThat(relHits.size(), equalTo(2));
+            assertThat(relHits.scores()[0], equalTo(0.0f));
+            assertThat(relHits.scores()[1], equalTo(0.0f));
+        }
+
+        // M15: truncated JSON and empty body throw VespaProtocolException
+        for (String badResp : List.of("", "{bad")) {
+            expectThrows(
+                VespaProtocolException.class,
+                () -> VespaCodec.parseSearchResponse(badResp.getBytes(StandardCharsets.UTF_8), "ext_id", 10, false, ScoreNormalization.CLAMP_ZERO, false)
+            );
+        }
+
+        // L6: VespaEndpoint preserves %2F in proxy paths and redacts userinfo credentials in malformed/unsupported URLs
+        VespaEndpoint encodedPathEp = VespaEndpoint.parse("https://vespa.example.com/proxy%2Fv1/");
+        assertThat(encodedPathEp.searchUri().toString(), equalTo("https://vespa.example.com/proxy%2Fv1/search/"));
+        for (String badUrl : List.of("http://carol:s3cr3t@bad host:8080", "ftp://carol:s3cr3t@127.0.0.1:8080")) {
+            IllegalArgumentException urlEx = expectThrows(IllegalArgumentException.class, () -> VespaEndpoint.parse(badUrl));
+            assertFalse("error must redact username: " + urlEx.getMessage(), urlEx.getMessage().contains("carol"));
+            assertFalse("error must redact password: " + urlEx.getMessage(), urlEx.getMessage().contains("s3cr3t"));
         }
     }
 

@@ -75,7 +75,7 @@ public class RedisSentinelTests extends ESTestCase {
                     }
                     return "*-1\r\n".getBytes(StandardCharsets.US_ASCII);
                 }
-                return MockRedisServer.errorReply("ERR unexpected command");
+                return MockRedisServer.errorReply("ERR unknown subcommand");
             });
             servers.add(sentinel);
 
@@ -622,7 +622,7 @@ public class RedisSentinelTests extends ESTestCase {
                         List.of(new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("127.0.0.1", replicaPorts[idx]), "slave", "ok"))
                     );
                 }
-                return MockRedisServer.errorReply("ERR unexpected command");
+                return MockRedisServer.errorReply("ERR unknown subcommand");
             });
             servers.add(sentinel);
 

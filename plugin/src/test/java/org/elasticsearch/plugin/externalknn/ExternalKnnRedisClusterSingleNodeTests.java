@@ -58,11 +58,11 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * End-to-end single-node Elasticsearch integration test exercising an 8-shard (8 masters + 8 replicas)
- * open-source Redis Cluster with {@code redis_knn.cluster.enabled=true} and
- * {@code redis_knn.cluster.read_from=replica_preferred}:
+ * open-source Redis Cluster with {@code external_knn.providers.<name>.cluster.enabled=true} and
+ * {@code external_knn.providers.<name>.cluster.read_from=replica_preferred}:
  * {@code CLUSTER SLOTS} discovery -&gt; {@code READONLY} handshake -&gt; parallel NIO scatter to 8 Redis
  * replicas -&gt; global top-k gather -&gt; Murmur3 ES shard partitioning -&gt; Lucene BKD
- * {@link RedisSliceQuery} alongside aggregations.
+ * {@link org.elasticsearch.plugin.externalknn.es.ExternalSliceQuery} alongside aggregations.
  */
 public class ExternalKnnRedisClusterSingleNodeTests extends ESSingleNodeTestCase {
 

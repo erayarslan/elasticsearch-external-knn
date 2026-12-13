@@ -19,7 +19,7 @@
   </defs>
   <rect x="0.5" y="0.5" width="1479" height="844" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
   <text x="740.0" y="34" text-anchor="middle" class="title">Production Latency (p50 &amp; p99 ms at Concurrency 32) — Lower is Better</text>
-  <text x="740.0" y="54" text-anchor="middle" class="subtitle">Top: Median latency (p50 ms) · Bottom: Tail latency (p99 ms) · 250,000 × 768d FLOAT32 · Multi-segment ES · Redis AOF · HTTPS/HTTP2 · 60 live writes/s</text>
+  <text x="740.0" y="54" text-anchor="middle" class="subtitle">Top: Median latency (p50 ms) · Bottom: Tail latency (p99 ms) · 250,000 × 768d FLOAT32 · Multi-segment ES · Redis AOF (TCP) · HTTPS/HTTP2 · 60 live writes/s</text>
   <rect x="399.8" y="69.0" width="12" height="12" rx="3" fill="#1e293b"/>
   <text x="416.8" y="79.0" class="legend">ES Native (6c)</text>
   <rect x="529.6" y="69.0" width="12" height="12" rx="3" fill="#64748b"/>
@@ -424,5 +424,5 @@
   <text x="1419.2" y="547.8" text-anchor="middle" class="val">862</text>
   <rect x="1428.5" y="684.7" width="14.7" height="65.3" rx="2" fill="#059669"/>
   <text x="1435.8" y="680.7" text-anchor="middle" class="val">284</text>
-  <text x="740.0" y="831" text-anchor="middle" class="footnote">All external_knn runs use zero-cache Lucene BKD intersection, binary/$vec (Redis AOF), u64 point IDs (Qdrant HTTPS/H2), Int64 PK + Eventually (Milvus HTTPS), Phase-1 match-features + hex tensors (Vespa HTTPS/H2), and sequential isolated runs.</text>
+  <text x="740.0" y="831" text-anchor="middle" class="footnote">All external_knn runs use zero-cache Lucene BKD intersection, binary/$vec (Redis AOF TCP), u64 point IDs (Qdrant HTTPS/H2), Int64 PK + Eventually (Milvus HTTPS), Phase-1 match-features + hex tensors (Vespa HTTPS/H2), and sequential isolated runs.</text>
 </svg>

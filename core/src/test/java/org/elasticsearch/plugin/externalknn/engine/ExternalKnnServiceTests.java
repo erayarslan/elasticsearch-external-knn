@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.MockSecureSettings;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -49,6 +50,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -254,10 +256,15 @@ public class ExternalKnnServiceTests extends ESTestCase {
                 .build();
             ClusterService cs = mockClusterService(registry, nodeSettings);
             try (ExternalKnnService service = new ExternalKnnService(nodeSettings, cs, pool, registry)) {
+                // Simulate Elasticsearch 9.2.1 closing its KeyStoreWrapper immediately after node bootstrap.
+                initialSecure.close();
+
                 StubDriver driverA = created.get("a");
                 StubDriver driverB = created.get("b");
                 assertNotNull(driverA);
                 assertNotNull(driverB);
+                assertThat(driverA.lastApiKey.get(), equalTo("old-a"));
+                assertThat(driverB.lastApiKey.get(), equalTo("old-b"));
 
                 // Make whichever driver is called second fail in phase 2
                 AtomicInteger callCount = new AtomicInteger();
@@ -272,10 +279,192 @@ public class ExternalKnnServiceTests extends ESTestCase {
                 Settings nextSettings = Settings.builder().setSecureSettings(newSecure).build();
 
                 expectThrows(IllegalStateException.class, () -> service.reloadCredentials(nextSettings));
+                newSecure.close();
 
-                // Both providers must end up on the previous secure settings (rolled back cleanly)
-                assertThat(driverA.lastReloadedSettings.get(), equalTo(nodeSettings));
-                assertThat(driverB.lastReloadedSettings.get(), equalTo(nodeSettings));
+                // Both providers must end up on the previous secure settings (rolled back cleanly
+                // even though ES already closed initialSecure after bootstrap).
+                assertThat(driverA.lastApiKey.get(), equalTo("old-a"));
+                assertThat(driverB.lastApiKey.get(), equalTo("old-b"));
+            }
+        } finally {
+            ThreadPool.terminate(pool, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testClosedStartupKeystoreStillSupportsDynamicProviderUpdatesAndAdditions() throws Exception {
+        Map<String, StubDriver> created = new ConcurrentHashMap<>();
+        DriverRegistry registry = new DriverRegistry(List.of(new StubDriverFactory("stub", null, created)));
+        TestThreadPool pool = new TestThreadPool(
+            "external-knn-closed-ks-test",
+            new ScalingExecutorBuilder(ExternalKnnService.EXECUTOR_NAME, 1, 8, org.elasticsearch.core.TimeValue.timeValueSeconds(30), false)
+        );
+        try {
+            MockSecureSettings startupSecure = new MockSecureSettings();
+            startupSecure.setString("external_knn.providers.p1.api_key", "secret-p1");
+            startupSecure.setString("external_knn.providers.p2.api_key", "secret-p2");
+            Settings nodeSettings = Settings.builder()
+                .setSecureSettings(startupSecure)
+                .put("external_knn.providers.p1.type", "stub")
+                .build();
+            ClusterSettings clusterSettings = new ClusterSettings(nodeSettings, Set.copyOf(ExternalKnnSettings.getSettings(registry)));
+            ClusterService cs = mock(ClusterService.class);
+            when(cs.getClusterSettings()).thenReturn(clusterSettings);
+            when(cs.state()).thenReturn(ClusterState.EMPTY_STATE);
+
+            try (ExternalKnnService service = new ExternalKnnService(nodeSettings, cs, pool, registry)) {
+                // Close startup keystore immediately (mirrors ES 9.2.1 Bootstrap.close()).
+                startupSecure.close();
+
+                // 1. Dynamic update on existing keystore-backed provider must not fail with "Keystore is closed".
+                Settings updateTimeout = Settings.builder()
+                    .put("external_knn.providers.p1.type", "stub")
+                    .put("external_knn.providers.p1.timeout", "120ms")
+                    .build();
+                clusterSettings.applySettings(updateTimeout);
+                assertThat(created.get("p1").lastApiKey.get(), equalTo("secret-p1"));
+
+                // 2. Dynamically adding p2 using pre-staged keystore secret must read the owned snapshot cleanly.
+                Settings addP2 = Settings.builder()
+                    .put("external_knn.providers.p1.type", "stub")
+                    .put("external_knn.providers.p1.timeout", "120ms")
+                    .put("external_knn.providers.p2.type", "stub")
+                    .build();
+                clusterSettings.applySettings(addP2);
+                assertThat(service.resolveProvider("p2").type(), equalTo("stub"));
+                assertThat(created.get("p2").lastApiKey.get(), equalTo("secret-p2"));
+
+                // 3. Reloading credentials and immediately closing reload keystore still permits later dynamic updates.
+                MockSecureSettings reloadSecure = new MockSecureSettings();
+                reloadSecure.setString("external_knn.providers.p1.api_key", "rotated-p1");
+                reloadSecure.setString("external_knn.providers.p2.api_key", "rotated-p2");
+                service.reloadCredentials(Settings.builder().setSecureSettings(reloadSecure).build());
+                reloadSecure.close();
+                assertThat(created.get("p1").lastApiKey.get(), equalTo("rotated-p1"));
+                assertThat(created.get("p2").lastApiKey.get(), equalTo("rotated-p2"));
+
+                Settings updateP2 = Settings.builder()
+                    .put("external_knn.providers.p1.type", "stub")
+                    .put("external_knn.providers.p2.type", "stub")
+                    .put("external_knn.providers.p2.timeout", "200ms")
+                    .build();
+                clusterSettings.applySettings(updateP2);
+            }
+        } finally {
+            ThreadPool.terminate(pool, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testBatchReplacementAtRedisLimitSucceedsRegardlessOfHashOrder() throws Exception {
+        Map<String, StubDriver> created = new ConcurrentHashMap<>();
+        DriverRegistry registry = new DriverRegistry(
+            List.of(new StubDriverFactory("redis", null, created), new StubDriverFactory("qdrant", null, created))
+        );
+        // Pool max=4 => maxRedisProviders = 4 - 3 = 1.
+        TestThreadPool pool = new TestThreadPool(
+            "external-knn-batch-limit-test",
+            new ScalingExecutorBuilder(ExternalKnnService.EXECUTOR_NAME, 1, 4, org.elasticsearch.core.TimeValue.timeValueSeconds(30), false)
+        );
+        try {
+            Settings nodeSettings = Settings.builder().put("external_knn.max_worker_threads", 4).build();
+            ClusterSettings clusterSettings = new ClusterSettings(nodeSettings, Set.copyOf(ExternalKnnSettings.getSettings(registry)));
+            ClusterService cs = mock(ClusterService.class);
+            when(cs.getClusterSettings()).thenReturn(clusterSettings);
+            when(cs.state()).thenReturn(ClusterState.EMPTY_STATE);
+
+            try (ExternalKnnService service = new ExternalKnnService(nodeSettings, cs, pool, registry)) {
+                // Start with active Redis provider "p1" (at maxRedisProviders=1).
+                clusterSettings.applySettings(Settings.builder().put("external_knn.providers.p1.type", "redis").build());
+                assertThat(service.resolveProvider("p1").type(), equalTo("redis"));
+
+                // Exceeding the limit (p0 + p1 both redis) must be rejected by batch validation.
+                expectThrows(
+                    IllegalArgumentException.class,
+                    () -> clusterSettings.applySettings(
+                        Settings.builder()
+                            .put("external_knn.providers.p1.type", "redis")
+                            .put("external_knn.providers.p0.type", "redis")
+                            .build()
+                    )
+                );
+
+                // Single batch removing "p1" and adding "p0" (hash("p0") iterates before hash("p1") in HashMap)
+                // must reconcile removals first and leave "p0" live.
+                clusterSettings.applySettings(Settings.builder().put("external_knn.providers.p0.type", "redis").build());
+                assertThat(service.resolveProvider("p0").type(), equalTo("redis"));
+                expectThrows(DriverQueryValidationException.class, () -> service.resolveProvider("p1"));
+
+                // Single batch downgrading "p0" to qdrant and adding "p2" as redis must also succeed.
+                clusterSettings.applySettings(
+                    Settings.builder()
+                        .put("external_knn.providers.p0.type", "qdrant")
+                        .put("external_knn.providers.p2.type", "redis")
+                        .build()
+                );
+                assertThat(service.resolveProvider("p0").type(), equalTo("qdrant"));
+                assertThat(service.resolveProvider("p2").type(), equalTo("redis"));
+            }
+        } finally {
+            ThreadPool.terminate(pool, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testProviderSwapWaitsForInFlightSearchBeforeClosingOldDriver() throws Exception {
+        CountDownLatch inFlightEntered = new CountDownLatch(1);
+        AtomicReference<ActionListener<KnnHitList>> pendingListener = new AtomicReference<>();
+        Map<String, StubDriver> created = new ConcurrentHashMap<>();
+        StubDriverFactory qdrantFactory = new StubDriverFactory("qdrant", null, created) {
+            @Override
+            public KnnDriver create(
+                String providerName,
+                Settings nodeSettings,
+                Settings providerSettings,
+                Settings secureSettings,
+                DriverContext context
+            ) {
+                StubDriver d = new StubDriver(providerName, "qdrant") {
+                    @Override
+                    public void searchGlobal(KnnSearchRequest request, ActionListener<KnnHitList> listener) {
+                        pendingListener.set(listener);
+                        inFlightEntered.countDown();
+                    }
+                };
+                created.put(providerName, d);
+                return d;
+            }
+        };
+        DriverRegistry registry = new DriverRegistry(List.of(qdrantFactory, new StubDriverFactory("milvus", null, created)));
+        TestThreadPool pool = new TestThreadPool(
+            "external-knn-drain-test",
+            new ScalingExecutorBuilder(ExternalKnnService.EXECUTOR_NAME, 1, 8, org.elasticsearch.core.TimeValue.timeValueSeconds(30), false)
+        );
+        try {
+            ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, Set.copyOf(ExternalKnnSettings.getSettings(registry)));
+            ClusterService cs = mock(ClusterService.class);
+            when(cs.getClusterSettings()).thenReturn(clusterSettings);
+            when(cs.state()).thenReturn(ClusterState.EMPTY_STATE);
+
+            try (ExternalKnnService service = new ExternalKnnService(Settings.EMPTY, cs, pool, registry)) {
+                clusterSettings.applySettings(Settings.builder().put("external_knn.providers.vec.type", "qdrant").build());
+                StubDriver oldDriver = created.get("vec");
+                ExternalKnnService.ManagedProvider mp = service.resolveProvider("vec");
+
+                CompletableFuture<ExternalKnnService.PartitionResult> searchFuture = new CompletableFuture<>();
+                service.searchAndPartitionWithDiagnostics(
+                    mp,
+                    new KnnSearchRequest("idx", "vec", new float[] { 1.0f }, "ext_id", 5, null, null, null),
+                    null,
+                    ActionListener.wrap(searchFuture::complete, searchFuture::completeExceptionally)
+                );
+                assertTrue(inFlightEntered.await(5, TimeUnit.SECONDS));
+
+                // Hot-swap provider while search is in flight: old driver must NOT close immediately.
+                clusterSettings.applySettings(Settings.builder().put("external_knn.providers.vec.type", "milvus").build());
+                assertFalse("Old driver must wait for active in-flight search", oldDriver.closedLatch.await(150, TimeUnit.MILLISECONDS));
+
+                // Complete in-flight search -> old driver must close promptly and search must succeed.
+                pendingListener.get().onResponse(KnnHitList.EMPTY);
+                assertNotNull(searchFuture.get(5, TimeUnit.SECONDS));
+                assertTrue("Old driver must close once in-flight search completes", oldDriver.closedLatch.await(5, TimeUnit.SECONDS));
             }
         } finally {
             ThreadPool.terminate(pool, 5, TimeUnit.SECONDS);
@@ -358,7 +547,7 @@ public class ExternalKnnServiceTests extends ESTestCase {
         return cs;
     }
 
-    private static final class StubDriverFactory implements KnnDriverFactory {
+    private static class StubDriverFactory implements KnnDriverFactory {
         private final String type;
         @Nullable
         private final AtomicReference<DriverContext> capturedContext;
@@ -405,7 +594,7 @@ public class ExternalKnnServiceTests extends ESTestCase {
                 capturedContext.set(context);
             }
             StubDriver driver = new StubDriver(providerName, type);
-            driver.lastReloadedSettings.set(secureSettings);
+            driver.recordSecureSettings(secureSettings);
             if (created != null) {
                 created.put(providerName, driver);
             }
@@ -428,6 +617,7 @@ public class ExternalKnnServiceTests extends ESTestCase {
         private final String type;
         final CountDownLatch closedLatch = new CountDownLatch(1);
         final AtomicReference<Settings> lastReloadedSettings = new AtomicReference<>(Settings.EMPTY);
+        final AtomicReference<String> lastApiKey = new AtomicReference<>("");
         final List<Settings> reloadHistory = new ArrayList<>();
         int failOnReloadCallNumber = -1;
         AtomicInteger sharedReloadCounter;
@@ -435,6 +625,17 @@ public class ExternalKnnServiceTests extends ESTestCase {
         StubDriver(String providerName, String type) {
             this.providerName = providerName;
             this.type = type;
+        }
+
+        void recordSecureSettings(Settings secureSettings) {
+            lastReloadedSettings.set(secureSettings);
+            try (
+                SecureString key = ExternalKnnSettings.PROVIDER_API_KEY
+                    .getConcreteSettingForNamespace(providerName)
+                    .get(secureSettings)
+            ) {
+                lastApiKey.set(key != null ? key.toString() : "");
+            }
         }
 
         @Override
@@ -482,7 +683,7 @@ public class ExternalKnnServiceTests extends ESTestCase {
                 }
             }
             reloadHistory.add(secureSettings);
-            lastReloadedSettings.set(secureSettings);
+            recordSecureSettings(secureSettings);
         }
 
         @Override

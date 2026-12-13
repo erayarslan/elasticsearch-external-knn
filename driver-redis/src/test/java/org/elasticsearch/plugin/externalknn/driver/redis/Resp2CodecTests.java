@@ -442,6 +442,53 @@ public class Resp2CodecTests extends ESTestCase {
             }
         }
         assertThat(trickledResults, equalTo(List.of("PONG_TRICKLED_LINE", 42L)));
+
+        // 10. M15: invalid negative bulk/array lengths, non-numeric/overflow integers, and bulk/array size caps
+        for (String malformed : List.of(
+            "$-2\r\n",
+            "*-2\r\n",
+            ":abc\r\n",
+            ":999999999999999999999\r\n",
+            "$16777217\r\n",
+            "*1000001\r\n"
+        )) {
+            dec.reset();
+            byte[] bad = malformed.getBytes(StandardCharsets.UTF_8);
+            dec.append(bad, 0, bad.length);
+            expectThrows(Resp2Codec.RedisProtocolException.class, dec::tryDecode);
+        }
+
+        // 11. M7: parseClusterSlotsWithCoverage detects uncovered slot ranges and rejects invalid slot bounds
+        String fullSlots = "*2\r\n*3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n*3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n10.0.0.20\r\n:7002\r\n";
+        dec.reset();
+        dec.append(fullSlots.getBytes(StandardCharsets.UTF_8), 0, fullSlots.length());
+        Resp2Codec.ClusterSlotsResult fullRes = Resp2Codec.parseClusterSlotsWithCoverage(dec.tryDecode(), "127.0.0.1");
+        assertThat(fullRes.shards().size(), equalTo(2));
+        assertThat(fullRes.uncoveredRangeCount(), equalTo(0));
+
+        String partialTrailingGap = "*1\r\n*3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n";
+        dec.reset();
+        dec.append(partialTrailingGap.getBytes(StandardCharsets.UTF_8), 0, partialTrailingGap.length());
+        Resp2Codec.ClusterSlotsResult partialRes = Resp2Codec.parseClusterSlotsWithCoverage(dec.tryDecode(), "127.0.0.1");
+        assertThat(partialRes.shards().size(), equalTo(1));
+        assertThat(partialRes.uncoveredRangeCount(), equalTo(1));
+
+        String middleGap = "*2\r\n*3\r\n:0\r\n:5460\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n*3\r\n:10923\r\n:16383\r\n*2\r\n$9\r\n10.0.0.20\r\n:7002\r\n";
+        dec.reset();
+        dec.append(middleGap.getBytes(StandardCharsets.UTF_8), 0, middleGap.length());
+        Resp2Codec.ClusterSlotsResult gapRes = Resp2Codec.parseClusterSlotsWithCoverage(dec.tryDecode(), "127.0.0.1");
+        assertThat(gapRes.uncoveredRangeCount(), equalTo(1));
+
+        for (String badRange : List.of(
+            "*1\r\n*3\r\n:100\r\n:50\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n",
+            "*1\r\n*3\r\n:0\r\n:16384\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n",
+            "*1\r\n*3\r\n:-1\r\n:100\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n"
+        )) {
+            dec.reset();
+            dec.append(badRange.getBytes(StandardCharsets.UTF_8), 0, badRange.length());
+            Object parsed = dec.tryDecode();
+            expectThrows(Resp2Codec.RedisProtocolException.class, () -> Resp2Codec.parseClusterSlotsWithCoverage(parsed, "127.0.0.1"));
+        }
     }
 
     public void testEncodeFtSearchWithKeyIdPrefixEfRuntimeAndHybridPolicy() throws Exception {

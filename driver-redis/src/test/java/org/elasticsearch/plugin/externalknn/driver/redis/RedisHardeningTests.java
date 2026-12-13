@@ -129,23 +129,26 @@ public class RedisHardeningTests extends ESTestCase {
                 () -> driver.validateRequest(new KnnSearchRequest("idx", "vec", new float[] { 1.0f }, "id*", 5, null, null, null), false)
             );
         } finally {
-            exec.shutdownNow();
+            terminate(exec);
         }
     }
 
     public void testConnectHandshakeSlowerThanSingleRequestTimeoutDoesNotLivelock() throws Exception {
-        // H10: AUTH handshake takes 120ms while each request has an 80ms timeout.
-        // Request 1 arrives at T=0 (deadline T+80ms); Request 2 arrives at T+50ms (deadline T+130ms).
-        // connectDeadlineNanos must advance to T+130ms so handshake succeeds and Request 2 completes!
+        // H10: Request 1 starts AUTH with a 400ms timeout; Request 2 joins ~220ms later (deadline ~620ms),
+        // advancing connectDeadlineNanos past Request 1's timeout. Once Request 1 times out individually,
+        // AUTH completes cleanly on the same connection so Request 2 succeeds with generous margin!
         ExecutorService exec = Executors.newFixedThreadPool(4);
         AtomicInteger authAttempts = new AtomicInteger();
+        CountDownLatch authEntered = new CountDownLatch(1);
+        CountDownLatch releaseAuth = new CountDownLatch(1);
         try (
             MockRedisServer server = new MockRedisServer(args -> {
                 String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                 if ("AUTH".equals(cmd)) {
                     authAttempts.incrementAndGet();
+                    authEntered.countDown();
                     try {
-                        Thread.sleep(110L);
+                        releaseAuth.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
@@ -160,7 +163,7 @@ public class RedisHardeningTests extends ESTestCase {
                 server.port(),
                 null,
                 pass,
-                TimeValue.timeValueMillis(80),
+                TimeValue.timeValueMillis(400),
                 1
             )
         ) {
@@ -173,7 +176,8 @@ public class RedisHardeningTests extends ESTestCase {
                 h -> r1Done.countDown(),
                 e -> r1Done.countDown()
             ));
-            Thread.sleep(55L);
+            assertTrue("AUTH handshake must start before Request 2 joins", authEntered.await(3, TimeUnit.SECONDS));
+            Thread.sleep(200L);
             client.searchKnn("idx", "vec", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, ActionListener.wrap(
                 h -> {
                     r2Hits.set(h);
@@ -185,13 +189,15 @@ public class RedisHardeningTests extends ESTestCase {
                 }
             ));
 
-            assertTrue(r1Done.await(5, TimeUnit.SECONDS));
+            assertTrue("Request 1 must time out individually while AUTH is held", r1Done.await(3, TimeUnit.SECONDS));
+            releaseAuth.countDown();
             assertTrue(r2Done.await(5, TimeUnit.SECONDS));
             assertNull("Expected Request 2 to succeed without connect livelock, got: " + r2Err.get(), r2Err.get());
             assertThat(r2Hits.get().ids()[0], equalTo(77L));
             assertThat(authAttempts.get(), equalTo(1));
         } finally {
-            exec.shutdownNow();
+            releaseAuth.countDown();
+            terminate(exec);
         }
     }
 
@@ -272,7 +278,7 @@ public class RedisHardeningTests extends ESTestCase {
                 assertThat(afterTransientReplicaErr.ids()[0], equalTo(2L));
             }
         } finally {
-            exec.shutdownNow();
+            terminate(exec);
         }
     }
 
@@ -369,7 +375,7 @@ public class RedisHardeningTests extends ESTestCase {
                 assertNotNull("Coordinator mode must reject partial Sentinel topology when allow_partial_results=false", coordErr.get());
             }
         } finally {
-            exec.shutdownNow();
+            terminate(exec);
         }
     }
 
@@ -428,7 +434,7 @@ public class RedisHardeningTests extends ESTestCase {
                 assertThat(hits.ids()[0], equalTo(888L));
             }
         } finally {
-            exec.shutdownNow();
+            terminate(exec);
         }
     }
 
@@ -506,8 +512,8 @@ public class RedisHardeningTests extends ESTestCase {
             assertThat(timeoutCount.get(), greaterThanOrEqualTo(1));
         } finally {
             releaseBlackhole.countDown();
-            sched.shutdownNow();
-            exec.shutdownNow();
+            terminate(sched);
+            terminate(exec);
         }
     }
 
@@ -571,7 +577,7 @@ public class RedisHardeningTests extends ESTestCase {
             assertThat(resetCallbackCount.get(), equalTo(1));
         } finally {
             releaseDns.countDown();
-            exec.shutdownNow();
+            terminate(exec);
         }
     }
 
