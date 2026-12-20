@@ -86,7 +86,7 @@ GET /catalog/_search
 
 ## Benchmarks (Sequential Isolated 5-Engine Production Suite)
 
-CPU-pinned, **sequentially isolated** benchmark (`250,000 × 768d FLOAT32`, multi-segment ES, `M=16`, `ef=100`, HTTPS/HTTP2 TLS on Qdrant/Milvus/Vespa + plaintext TCP RESP2 on Redis, durable WAL/AOF, `1%` multi-predicate range filter, and `60 writes/s` live concurrent upserts — **`99.4–100.0%` Recall@10**, **`max |Δscore| ≤ 1.04e-7`**):
+We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32** vectors with three shards, `M=16` and `ef=100`. Both modes in all six configurations achieved **100% Recall@10** on 50 unseen queries. The largest reported absolute score difference on overlapping hits was `1.04e-07`.
 
 ![Production Search Throughput Comparison — Coordinator vs. Shard Mode](benchmark/charts/throughput-comparison.svg)
 
@@ -99,13 +99,22 @@ CPU-pinned, **sequentially isolated** benchmark (`250,000 × 768d FLOAT32`, mult
 
 </details>
 
-- **ES Offload Relief:** `-97.4%` ES disk (`765.2 → 20.2 MiB`) and `8.2×` / `6.5×` faster ES bulk indexing (`76.2s` 6c / `60.6s` 12c → `9.3s`).
-- **Qdrant (HTTPS/H2):** #1 external backend on tight `1%` multi-predicate range filters (`780` QPS — `2.0×` Redis) and lowest external RAM (`872 MiB` RSS — `54%` less than Redis/Milvus).
-- **Vespa (HTTPS/H2):** Outperforms compute-matched 12-CPU ES in `coordinator` mode on Pure KNN (`694` vs `681` QPS), High-K (`689` vs `659`), Hybrid (`686` vs `616`), and Live Traffic (`371` vs `308` QPS, `p99 169 ms` vs `382 ms`).
-- **Redis (AOF `everysec`):** Fastest on unfiltered KNN (`1,065` QPS), Hybrid (`865` QPS), and Live Traffic (`421` QPS, `p99 159 ms`), at `1.86 GiB` RAM and lower `1%` filtered QPS (`393` QPS).
-- **Milvus (HTTPS TLS):** Beats Redis `1.48×` on `1%` filtered search (`581` QPS via `INVERTED` + `STL_SORT`), with higher live-write overhead from uncompacted growing segments (`188` QPS).
+**Coordinator throughput at concurrency 32** (queries per second, higher is better)
 
-See [benchmark/README.md](benchmark/README.md) for full `c=32 / 16 / 1` tables, compute disclosure, and reproduction commands.
+| Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ES 6c | 293.2 | 307.7 | 468.3 | 265.0 | 206.6 | 174.6 |
+| ES 12c | 245.0 | 279.8 | 652.0 | 284.9 | 252.5 | 227.3 |
+| Redis | 906.9 | 966.3 | 331.4 | 822.2 | 582.4 | 344.8 |
+| Qdrant | 419.2 | 575.3 | 744.5 | 476.8 | 395.4 | 225.2 |
+| Milvus | 362.9 | 422.8 | 474.7 | 446.1 | 347.4 | 159.5 |
+| Vespa | 517.6 | 543.4 | 475.8 | 567.5 | 432.2 | 277.5 |
+
+At concurrency 32, **Redis** had the highest throughput in five of six workloads in both modes. On the **1% filter**, Qdrant led in coordinator mode (744.5 QPS) and native 12-CPU Elasticsearch led in shard mode (799.1 QPS).
+
+Moving vectors out of Elasticsearch reduced its index size from **765.4 MiB to 20.2 MiB** on average, a **97.4%** reduction. This excludes backend storage. The live workload targeted 60 upserts/s and achieved 57.75–60.20 upserts/s across configurations.
+
+See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 
 ---
 

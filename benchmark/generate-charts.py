@@ -106,15 +106,13 @@ def detect_modes(results: dict, scenarios: list[str], conc: int) -> tuple[bool, 
 
 def active_scenarios(scenarios: list[str], cfg: dict) -> tuple[list[tuple[str, str]], list[str]]:
     ef = int(cfg.get("ef_search", 100) or 100)
-    live_rate = int(cfg.get("live_write_rate", 0) or 0)
-    live_lbl = f"Live {live_rate}w/s" if live_rate > 0 else "Live Traffic"
     spec = [
         ("1. Pure KNN", "Pure KNN", f"k=10, ef={ef}"),
         ("2. High-K KNN", "High-K", f"k=100, ef={max(100, ef)}"),
         ("3. Filtered", "Filtered 1%", "cat+stock+price"),
         ("4. Hybrid (", "Hybrid", "BM25+KNN"),
         ("5. Hybrid Full", "Hybrid Full", "+Aggs+Rescore"),
-        ("6. Live Traffic", live_lbl, "Hybrid+Writes"),
+        ("6. Live Traffic", "Live Traffic", "Full+Writes"),
     ]
     cats = []
     keys = []
@@ -290,7 +288,7 @@ def build_subtitle_parts(cfg: dict, rec: dict) -> str:
     has_redis = cfg.get("redis_masters", 0) > 0
     has_http_ext = (cfg.get("qdrant_nodes", 0) > 0) or (cfg.get("milvus_nodes", 0) > 0) or (cfg.get("vespa_nodes", 0) > 0)
     if cfg.get("tls_enabled") and has_http_ext:
-        tls_str = "HTTPS/HTTP2 TLS (Redis: TCP)" if has_redis else "HTTPS/HTTP2 TLS"
+        tls_str = "HTTP/2 over TLS (Redis over TCP)" if has_redis else "HTTP/2 over TLS"
     elif has_http_ext:
         tls_str = "Plaintext HTTP"
     else:
@@ -305,7 +303,7 @@ def build_subtitle_parts(cfg: dict, rec: dict) -> str:
     if has_redis:
         parts.append("Redis AOF everysec")
     if live_rate > 0:
-        parts.append(f"{live_rate} live writes/s")
+        parts.append(f"Target {live_rate} writes/s")
     parts.append(f"Recall@10={format_recall_summary(rec)}")
     return " · ".join(parts)
 
@@ -355,7 +353,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             96,
             710,
             382,
-            "Coordinator Mode (2-Hop Global Top-k; Vespa 3-Hop)",
+            "Coordinator Mode (Global Top-k)",
             f"ES Base={base_total}c vs ES Matched={matched_total}c vs External={base_total}c ES + {base_total}c Vector ({base_total * 2}c total)",
             "Throughput (QPS) — Higher is Better",
             cats,
@@ -371,7 +369,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             710,
             382,
             "Shard Mode (1-Hop Shard-Local)",
-            "Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard",
+            "Each ES shard calls its aligned backend directly",
             "Throughput (QPS) — Higher is Better",
             cats,
             shard_series,
@@ -403,7 +401,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             w - 40,
             382,
             "Shard Mode (1-Hop Shard-Local)",
-            "Zero coordinator backend I/O; 1:1 Murmur3 shard-aligned RPC per ES shard",
+            "Each ES shard calls its aligned backend directly",
             "Throughput (QPS) — Higher is Better",
             cats,
             shard_series,
@@ -417,7 +415,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
     if cfg.get("redis_masters", 0) > 0:
         policy_str = cfg.get("redis_hybrid_policy", "auto")
         foot_parts.append(f"Redis filtered policy={policy_str}.")
-    parity_tail = f"Exact ES cosine parity: max |Δscore| ≤ {max_delta:.2e}, 0 degradation headers"
+    parity_tail = f"Max reported |Δscore| = {max_delta:.2e}, 0 degradation headers"
     if int(cfg.get("live_write_rate", 0) or 0) > 0:
         parity_tail += ", 0 live-write errors."
     else:
@@ -468,7 +466,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
         best = " & ".join(f"{name} ({val:.0f}ms)" for val, name in stress_pairs[:2])
         worst = stress_pairs[-1]
         stress_name = cats[-1][0] if cats else stress_scen
-        coord_p99_sub = f"Lowest {stress_name} p99: {best} vs highest {worst[1]} ({worst[0]:.0f}ms)"
+        coord_p99_sub = f"{stress_name} p99 — {best} vs highest {worst[1]} ({worst[0]:.0f}ms)"
 
     dual_mode = bool(p50_coord and p50_shard)
     w = 1480 if dual_mode else 780
@@ -480,10 +478,10 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     seg_mode = "1-seg ES" if cfg.get("force_merge") else "Multi-segment ES"
     has_redis = cfg.get("redis_masters", 0) > 0
     has_http_ext = (cfg.get("qdrant_nodes", 0) > 0) or (cfg.get("milvus_nodes", 0) > 0) or (cfg.get("vespa_nodes", 0) > 0)
-    tls_str = "HTTPS/HTTP2" if cfg.get("tls_enabled") else "HTTP"
+    tls_str = "HTTP/2 over TLS" if cfg.get("tls_enabled") else "HTTP"
     sub_parts = [
-        "Top: Median latency (p50 ms)",
-        "Bottom: Tail latency (p99 ms)",
+        "Top row — median latency (p50 ms)",
+        "Bottom row — tail latency (p99 ms)",
         f"{cfg['docs']:,} × {cfg['dims']}d FLOAT32",
         seg_mode,
     ]
@@ -492,7 +490,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     if has_http_ext:
         sub_parts.append(tls_str)
     if live_rate > 0:
-        sub_parts.append(f"{live_rate} live writes/s")
+        sub_parts.append(f"Target {live_rate} writes/s")
     subtitle = " · ".join(sub_parts)
     out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
 
@@ -551,7 +549,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
             710,
             342,
             f"Shard Mode — Tail Latency p99 (Concurrency {hi_c})",
-            f"1-hop local shard execution at concurrency {hi_c}; external drivers benefit from async coordinator mode",
+            "Each shard queries its aligned backend for up to k local hits",
             "p99 Latency (ms) — Lower is Better",
             cats,
             p99_shard,
@@ -596,7 +594,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     proto_lbl = "HTTPS/H2" if cfg.get("tls_enabled") else "HTTP"
     milvus_proto_lbl = "HTTPS" if cfg.get("tls_enabled") else "HTTP"
     vespa_enc = cfg.get("vespa_vector_encoding", "hex")
-    foot_items = ["zero-cache Lucene BKD intersection"]
+    foot_items = ["Lucene segment ID lookups"]
     if cfg.get("redis_masters", 0) > 0:
         foot_items.append("binary/$vec (Redis AOF TCP)")
     if cfg.get("qdrant_nodes", 0) > 0:
@@ -605,8 +603,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
         foot_items.append(f"Int64 PK + Eventually (Milvus {milvus_proto_lbl})")
     if cfg.get("vespa_nodes", 0) > 0:
         foot_items.append(f"Phase-1 match-features + {vespa_enc} tensors (Vespa {proto_lbl})")
-    foot_items.append("sequential isolated runs")
-    foot = "All external_knn runs use " + ", ".join(foot_items[:-1]) + ", and " + foot_items[-1] + "."
+    foot = " · ".join(foot_items)
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
     out_path.write_text("\n".join(out), encoding="utf-8")
@@ -627,7 +624,7 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     highlight_specs: list[tuple[str, str]] = []
     for pref, lbl in [
         ("3. Filtered", "Filtered 1%"),
-        ("6. Live Traffic", f"Live {live_rate}w/s" if live_rate > 0 else "Live"),
+        ("6. Live Traffic", "Live Traffic"),
     ]:
         match = next((s for s in scenarios if s.startswith(pref)), None)
         if match:
@@ -674,16 +671,18 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     y_max = nice_axis_max((max(all_mode_vals) if all_mode_vals else 100.0) * 1.15, 4)
 
     # Dynamic panel subtitle from actual highlight QPS values
+    mode_pref = "coord" if has_coord else "shard"
+    mode_label = "Coordinator" if has_coord else "Shard"
+    ext_in_data = [ek for ek in present if ek not in ("es", "es_matched")]
+    pool = ext_in_data or present
     panel_sub_parts = []
     for s_key, s_lbl in highlight_specs:
-        mode_pref = "coord" if has_coord else "shard"
-        ext_present = [ek for ek in present if ek not in ("es", "es_matched")]
-        pool = ext_present if ext_present else present
         if pool:
             best_ek = max(pool, key=lambda ek: lookup_result(results, s_key, hi_c, ek, mode_pref)["qps"])
             best_qps = lookup_result(results, s_key, hi_c, best_ek, mode_pref)["qps"]
-            panel_sub_parts.append(f"{s_lbl} external leader: {short_names[best_ek]} ({best_qps:.0f} QPS)")
-    left_sub = " · ".join(panel_sub_parts) if panel_sub_parts else "Throughput comparison across execution modes"
+            panel_sub_parts.append(f"{s_lbl} — {short_names[best_ek]} ({best_qps:.0f} QPS)")
+    scope = "external " if ext_in_data else ""
+    left_sub = " · ".join([f"{mode_label} mode {scope}leaders", *panel_sub_parts])
 
     es_disk_mb = idx.get("es_knn_store_bytes", 0) / (1024 * 1024)
     ext_disk_mb = idx.get("es_ext_store_bytes", 0) / (1024 * 1024)
@@ -715,6 +714,8 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
         f"{cfg['docs']:,} docs × {cfg['dims']}d FLOAT32 · {seg_mode} · {cfg['shards']} shards · "
         f"ES vector offload eliminates dense_vector from Lucene segments"
     )
+    if live_rate > 0:
+        subtitle += f" · Target {live_rate} writes/s"
     out.append(f'  <text x="{w/2:.1f}" y="54" text-anchor="middle" class="subtitle">{esc(subtitle)}</text>')
 
     draw_legend(out, 420, 78, legend_items)
@@ -739,7 +740,7 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     out.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="10" fill="{COLORS["panel_bg"]}" stroke="{COLORS["border"]}" stroke-width="1"/>')
     out.append(f'  <text x="{px + 18}" y="{py + 26}" class="panel-title">Elasticsearch Offload Savings &amp; External Tier Footprint</text>')
     offload_sub = (
-        f"Vector-less ES index ({ext_disk_mb:.1f} MiB) shared identically across external_knn drivers"
+        f"Mean ES index size without vectors across external runs ({ext_disk_mb:.1f} MiB)"
         if ext_disk_mb > 0
         else "Elasticsearch index storage and external vector tier memory footprint"
     )
@@ -789,17 +790,17 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
 
     ext_tier_candidates = []
     if redis_idx_s > 0:
-        ext_tier_candidates.append(("redis", f"Redis AOF ({redis_rss_mb/1024:.2f} GiB RSS)", redis_idx_s, redis_rss_mb))
+        ext_tier_candidates.append(("redis", f"Redis AOF ({redis_rss_mb/1024:.2f} GiB RSS)", redis_idx_s))
     if qdrant_idx_s > 0:
-        ext_tier_candidates.append(("qdrant", f"Qdrant ({qdrant_rss_mb:.0f} MiB RSS)", qdrant_idx_s, qdrant_rss_mb))
+        ext_tier_candidates.append(("qdrant", f"Qdrant ({qdrant_rss_mb:.0f} MiB resident)", qdrant_idx_s))
     if milvus_idx_s > 0:
-        ext_tier_candidates.append(("milvus", f"Milvus ({milvus_rss_mb/1024:.2f} GiB RSS)", milvus_idx_s, milvus_rss_mb))
+        ext_tier_candidates.append(("milvus", f"Milvus ({milvus_rss_mb/1024:.2f} GiB RSS)", milvus_idx_s))
     if vespa_idx_s > 0:
-        ext_tier_candidates.append(("vespa", f"Vespa ({vespa_alloc_mb/1024:.2f} GiB alloc*)", vespa_idx_s, vespa_alloc_mb))
+        ext_tier_candidates.append(("vespa", f"Vespa ({vespa_alloc_mb/1024:.2f} GiB alloc*)", vespa_idx_s))
 
     if ext_tier_candidates:
         max_ext_s = max(v[2] for v in ext_tier_candidates)
-        ext_rows = [(lbl, sec, max_ext_s, COLORS[ek], f"{sec:.1f} s") for ek, lbl, sec, _ in ext_tier_candidates]
+        ext_rows = [(lbl, sec, max_ext_s, COLORS[ek], f"{sec:.1f} s") for ek, lbl, sec in ext_tier_candidates]
         hbar_section(
             py + 248,
             f"External Tier Ingest & RAM ({cfg['shards']} Shards, {cfg['dims']}d)",
@@ -809,33 +810,26 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
         )
 
     if vespa_idx_s > 0:
-        deploy_note = f"; +{vespa_deploy_s:.0f}s app deploy" if vespa_deploy_s > 0 else ""
+        deploy_note = f" Deployment adds {vespa_deploy_s:.0f} s." if vespa_deploy_s > 0 else ""
         out.append(
-            f'  <text x="{px + 20}" y="{py + ph - 12}" class="footnote">*Vespa Proton allocated memory (excludes container/configserver JVM heap{deploy_note}).</text>'
+            f'  <text x="{px + 20}" y="{py + ph - 12}" class="footnote">*Vespa reports Proton allocation only, excluding JVM heaps.{deploy_note}</text>'
         )
 
     # Dynamic takeaway footnote computed strictly from JSON
     takeaway_parts = []
-    mode_pref = "coord" if has_coord else "shard"
     s_filt = next((s for s in scenarios if s.startswith("3. Filtered")), None)
     s_live = next((s for s in scenarios if s.startswith("6. Live Traffic")), None)
-    ext_in_data = [ek for ek in present if ek not in ("es", "es_matched")]
     if s_filt and ext_in_data:
         f_best = max(ext_in_data, key=lambda ek: lookup_result(results, s_filt, hi_c, ek, mode_pref)["qps"])
         f_qps = lookup_result(results, s_filt, hi_c, f_best, mode_pref)["qps"]
-        takeaway_parts.append(f"1% external filter leader: {short_names[f_best]} ({f_qps:.0f} QPS)")
+        takeaway_parts.append(f"{mode_label} mode, fastest external 1% filter — {short_names[f_best]} ({f_qps:.0f} QPS)")
     if s_live and present:
         l_best = min(present, key=lambda ek: lookup_result(results, s_live, hi_c, ek, mode_pref)["p99_ms"])
         l_p99 = lookup_result(results, s_live, hi_c, l_best, mode_pref)["p99_ms"]
-        takeaway_parts.append(f"Lowest live-traffic p99: {short_names[l_best]} ({l_p99:.0f} ms)")
-    if ext_tier_candidates:
-        low_ram = min((c for c in ext_tier_candidates if c[3] > 0), key=lambda c: c[3], default=None)
-        if low_ram:
-            ram_str = f"{low_ram[3]:.0f} MiB" if low_ram[3] < 1024 else f"{low_ram[3]/1024:.2f} GiB"
-            takeaway_parts.append(f"Lowest vector RAM: {short_names[low_ram[0]]} ({ram_str})")
+        takeaway_parts.append(f"Lowest live {mode_label.lower()} p99 — {short_names[l_best]} ({l_p99:.0f} ms)")
     if disk_saved_pct > 0 and idx_speedup > 0:
-        takeaway_parts.append(f"ES offload: -{disk_saved_pct:.1f}% ES disk, {idx_speedup:.1f}x faster ES indexing")
-    foot = "Production takeaway: " + " · ".join(takeaway_parts) + "." if takeaway_parts else "Production offload & execution mode comparison."
+        takeaway_parts.append(f"{disk_saved_pct:.1f}% less ES disk, {idx_speedup:.1f}× faster ES indexing")
+    foot = " · ".join(takeaway_parts)
     out.append(f'  <text x="{w/2:.1f}" y="{h - 14}" text-anchor="middle" class="footnote">{esc(foot)}</text>')
     out.append("</svg>\n")
     out_path.write_text("\n".join(out), encoding="utf-8")
