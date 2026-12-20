@@ -103,16 +103,16 @@ We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32*
 
 | Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 293.2 | 307.7 | 468.3 | 265.0 | 206.6 | 174.6 |
-| ES 12c | 245.0 | 279.8 | 652.0 | 284.9 | 252.5 | 227.3 |
-| Redis | 906.9 | 966.3 | 331.4 | 822.2 | 582.4 | 344.8 |
-| Qdrant | 419.2 | 575.3 | 744.5 | 476.8 | 395.4 | 225.2 |
-| Milvus | 362.9 | 422.8 | 474.7 | 446.1 | 347.4 | 159.5 |
-| Vespa | 517.6 | 543.4 | 475.8 | 567.5 | 432.2 | 277.5 |
+| ES 6c | 301.9 | 343.1 | 559.1 | 290.6 | 216.3 | 174.3 |
+| ES 12c | 332.6 | 342.4 | 985.2 | 336.6 | 271.4 | 238.8 |
+| Redis | 634.9 | 995.2 | 313.3 | 856.6 | 480.7 | 302.3 |
+| Qdrant | 422.1 | 501.8 | 770.6 | 486.3 | 375.6 | 170.9 |
+| Milvus | 306.5 | 384.0 | 441.7 | 356.6 | 179.5 | 158.0 |
+| Vespa | 518.8 | 561.9 | 546.7 | 565.2 | 422.1 | 293.6 |
 
-At concurrency 32, **Redis** had the highest throughput in five of six workloads in both modes. On the **1% filter**, Qdrant led in coordinator mode (744.5 QPS) and native 12-CPU Elasticsearch led in shard mode (799.1 QPS).
+At concurrency 32, **Redis** led five of six workloads in both modes. **Native 12-CPU Elasticsearch** led the 1% filter at 985.2 QPS in coordinator mode and 939.4 QPS in shard mode.
 
-Moving vectors out of Elasticsearch reduced its index size from **765.4 MiB to 20.2 MiB** on average, a **97.4%** reduction. This excludes backend storage. The live workload targeted 60 upserts/s and achieved 57.75–60.20 upserts/s across configurations.
+Moving vectors out of Elasticsearch reduced its index size from **765.7 MiB to 20.2 MiB** on average, a **97.4%** reduction. This excludes backend storage. The live workload targeted 60 upserts/s and achieved 55.31–59.92 upserts/s across configurations.
 
 See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 
