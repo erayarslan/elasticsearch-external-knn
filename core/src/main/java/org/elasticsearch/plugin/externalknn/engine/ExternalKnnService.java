@@ -68,6 +68,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
@@ -89,8 +90,15 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
 
     public static final String EXECUTOR_NAME = "external_knn";
 
-    /** Minimum non-selector worker threads reserved in {@code external_knn} for callbacks, DNS, and HTTP/2. */
+    public static final String SELECTOR_EXECUTOR_NAME = "external_knn_selector";
+
+    // Keep the existing limit on configured Redis providers. A full replacement can temporarily
+    // double the number of live selectors while requests on the previous providers finish.
     private static final int RESERVED_CALLBACK_THREADS = 3;
+
+    public static int selectorPoolSize(int workerThreads) {
+        return 2 * Math.min(ExternalKnnSettings.MAX_PROVIDERS, Math.max(1, workerThreads - RESERVED_CALLBACK_THREADS));
+    }
 
     /** Minimum grace window before forcing close on a retired provider with active in-flight searches. */
     private static final long MIN_PROVIDER_RETIRE_GRACE_MS = 5_000L;
@@ -349,9 +357,11 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
     private final List<AffixSetting<SecureString>> secureAffixSettings;
     private final Settings nodeSettings;
     private final int maxWorkerThreads;
+    private final int maxRedisProviders;
     private final AtomicReference<SecureSettingsSnapshot> latestSecureSnapshot;
     @Nullable
     private final DriverContext driverContext;
+    private final Executor retirementExecutor;
     private final Supplier<ClusterState> clusterStateSupplier;
     @Nullable
     private final ThreadContext threadContext;
@@ -379,18 +389,22 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         this.nodeSettings = settings;
         this.maxWorkerThreads = resolveMaxWorkerThreads(threadPool, settings);
         this.latestSecureSnapshot = new AtomicReference<>(snapshotSecureSettings(settings));
-        int maxPossibleSelectors = Math.min(
-            ExternalKnnSettings.MAX_PROVIDERS,
-            Math.max(0, this.maxWorkerThreads - RESERVED_CALLBACK_THREADS)
-        );
-        int guaranteedNonSelectorThreads = Math.max(1, this.maxWorkerThreads - maxPossibleSelectors);
-        int sharedDnsPermits = Math.max(1, Math.min(8, guaranteedNonSelectorThreads - 2));
+        // Leave at least two workers for callbacks even when DNS lookups block.
+        int sharedDnsPermits = Math.max(1, Math.min(8, this.maxWorkerThreads - 2));
+        this.retirementExecutor = threadPool.generic();
+        ThreadPool.Info selectorPool = threadPool.info(SELECTOR_EXECUTOR_NAME);
+        // Embedders with only the original pool must also isolate long-running selectors.
+        Executor workers = selectorPool == null ? threadPool.generic() : threadPool.executor(EXECUTOR_NAME);
+        Executor selectors = threadPool.executor(selectorPool == null ? EXECUTOR_NAME : SELECTOR_EXECUTOR_NAME);
+        int selectorLimit = selectorPool == null ? maxWorkerThreads : selectorPool.getMax();
+        this.maxRedisProviders = Math.min(selectorLimit, Math.max(0, maxWorkerThreads - RESERVED_CALLBACK_THREADS));
         this.driverContext = new DriverContext(
-            threadPool.executor(EXECUTOR_NAME),
+            workers,
             threadPool.getThreadContext(),
             threadPool.scheduler(),
             this.maxWorkerThreads,
-            new Semaphore(sharedDnsPermits)
+            new Semaphore(sharedDnsPermits),
+            boundedSelectorExecutor(selectors, selectorLimit)
         );
         this.clusterStateSupplier = clusterService::state;
         this.threadContext = threadPool.getThreadContext();
@@ -434,9 +448,11 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         this.dynamicAffixSettings = ExternalKnnSettings.getDynamicProviderAffixSettings(driverRegistry);
         this.secureAffixSettings = ExternalKnnSettings.getSecureProviderAffixSettings(driverRegistry);
         this.nodeSettings = Settings.EMPTY;
-        this.maxWorkerThreads = 64;
+        this.maxWorkerThreads = DriverContext.DEFAULT_MAX_WORKER_THREADS;
+        this.maxRedisProviders = ExternalKnnSettings.MAX_PROVIDERS;
         this.latestSecureSnapshot = new AtomicReference<>(SecureSettingsSnapshot.empty());
         this.driverContext = null;
+        this.retirementExecutor = Runnable::run;
         this.clusterStateSupplier = Objects.requireNonNull(clusterStateSupplier, "clusterStateSupplier must not be null");
         this.threadContext = threadContext;
         this.defaultProvider = new AtomicReference<>(defaultProvider != null ? defaultProvider : "");
@@ -617,13 +633,38 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         return ExternalKnnSettings.MAX_WORKER_THREADS.get(settings);
     }
 
+    /**
+     * A scaling executor queues tasks when full. A selector can run for the provider's lifetime,
+     * so a queued start might never run, even to enforce its own request timeout. Hold a permit
+     * until the loop actually exits, including during graceful retirement.
+     */
+    private static Executor boundedSelectorExecutor(Executor selectors, int capacity) {
+        Semaphore slots = new Semaphore(capacity);
+        return loop -> {
+            if (slots.tryAcquire() == false) {
+                throw new RejectedExecutionException("All external_knn selector slots are in use");
+            }
+            try {
+                selectors.execute(() -> {
+                    try {
+                        loop.run();
+                    } finally {
+                        slots.release();
+                    }
+                });
+            } catch (RuntimeException | Error e) {
+                slots.release();
+                throw e;
+            }
+        };
+    }
+
     private void enforceProviderLimits(int activeCount, int redisCount) {
         if (activeCount > ExternalKnnSettings.MAX_PROVIDERS) {
             throw new IllegalArgumentException(
                 "Configured external_knn providers [" + activeCount + "] exceed maximum [" + ExternalKnnSettings.MAX_PROVIDERS + "]"
             );
         }
-        int maxRedisProviders = Math.max(0, maxWorkerThreads - RESERVED_CALLBACK_THREADS);
         if (redisCount > maxRedisProviders) {
             throw new IllegalArgumentException(
                 "Configured Redis providers ["
@@ -632,7 +673,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                     + maxRedisProviders
                     + "] for external_knn thread pool max ["
                     + maxWorkerThreads
-                    + "] (each Redis provider pins 1 selector thread; increase external_knn.max_worker_threads)"
+                    + "] (check external_knn.max_worker_threads and thread_pool.external_knn_selector.max)"
             );
         }
     }
@@ -741,7 +782,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             SecureSettingsSnapshot snap = retainLatestSecureSnapshot();
             Settings secureView = snap != null ? snap.asSettings() : Settings.EMPTY;
             try {
-                // Phase 1: removals (frees provider count + Redis selector slots first)
+                // Phase 1: remove logical providers. Their selectors retain slots until fully stopped.
                 for (String name : phase1Removals) {
                     ManagedProvider removed = providers.remove(name);
                     if (removed != null) {
@@ -749,7 +790,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                         providersToRetire.add(removed);
                     }
                 }
-                // Phase 2: in-place updates and redis -> non-redis type swaps (frees Redis selector slots)
+                // Phase 2: in-place updates and Redis to non-Redis type swaps
                 for (String name : phase2UpdatesAndRedisDowngrades) {
                     applySingleProviderLocked(name, mergedByName.get(name), desiredTypeByName.get(name), secureView, providersToRetire);
                 }
@@ -1146,7 +1187,9 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                                 result = new PartitionResult(ExternalScoreQueryBuilder.empty(request.idField()), partialMsg);
                             } else {
                                 ClusterState state = clusterStateSupplier.get();
-                                ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
+                                ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(
+                                    hits, state, targetIndex, request.idField()
+                                );
                                 result = new PartitionResult(
                                     ExternalScoreQueryBuilder.fromPartitionedHits(request.idField(), partitioned),
                                     partialMsg
@@ -1279,15 +1322,11 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                 }
             }
         };
-        if (driverContext != null) {
-            try {
-                driverContext.executor().execute(task);
-                return;
-            } catch (RejectedExecutionException ignored) {
-                // Fall back to synchronous close if executor is shutting down
-            }
+        try {
+            retirementExecutor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            task.run();
         }
-        task.run();
     }
 
     private static void closeQuietly(KnnDriver driver) {

@@ -134,7 +134,7 @@ FT.CREATE idx:products ON HASH PREFIX 1 doc:
     in_stock TAG
     embedding VECTOR HNSW 6
       TYPE FLOAT32
-      DIM 384
+      DIM 3
       DISTANCE_METRIC COSINE
 ```
 
@@ -276,7 +276,7 @@ RediSearch returns raw vector distances (`__vec_dist`). The Redis driver convert
 
 ## 8. Driver-Specific Operational Notes
 
-- **Thread Pool Reservation:** Each active Redis provider pins 1 thread from `external_knn.max_worker_threads` for its NIO `Selector` loop; the plugin enforces `activeRedisProviders <= max_worker_threads - 3` so callbacks, DNS, and HTTP/2 drivers always keep dedicated worker headroom.
+- **Provider replacement** uses a [separate selector pool](CONFIGURATION.md#operational-notes). Each active Redis provider uses one selector thread while callbacks and DNS run on the worker pool. Retiring selectors keep their slots until they exit. When all slots are occupied, new selector starts fail promptly and can be retried after retirement.
 - **Backpressure:** `channels_per_node * max_in_flight_per_channel` bounds queued commands per Redis node before failing fast with `PipelineSaturatedException`.
 - **Partial Shard Degradation:** With `cluster.allow_partial_results: true` (default), if a subset of Redis shards time out or fail during scatter-gather, responsive shard hits are gathered into top-`k` and coordinator degradation headers are emitted (`partial backend coverage`). Set `cluster.allow_partial_results: false` to treat partial shard failures as total clause failure.
 - **Lowest-Overhead ID Extraction:** Pass `redis.key_id_prefix: "doc:"` so RediSearch returns only `__vec_dist` (`RETURN 1 __vec_dist`) instead of fetching hash fields for every candidate.

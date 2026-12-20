@@ -106,7 +106,7 @@ curl -X PUT "http://127.0.0.1:6333/collections/products" \
   -H "Content-Type: application/json" \
   -d '{
     "vectors": {
-      "embedding": { "size": 384, "distance": "Cosine", "on_disk": false }
+      "embedding": { "size": 3, "distance": "Cosine", "on_disk": false }
     },
     "hnsw_config": { "m": 16, "ef_construct": 200, "on_disk": false },
     "optimizers_config": { "default_segment_number": 1 },

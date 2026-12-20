@@ -27,6 +27,7 @@ import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.es.ExternalKnnQueryBuilder;
 import org.elasticsearch.plugin.externalknn.es.ExternalScoreQueryBuilder;
+import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.ReloadablePlugin;
@@ -34,6 +35,7 @@ import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -69,13 +71,21 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, Reloadabl
 
     @Override
     public List<Setting<?>> getSettings() {
-        return ExternalKnnSettings.getSettings(driverRegistry);
+        List<Setting<?>> settings = new ArrayList<>(ExternalKnnSettings.getSettings(driverRegistry));
+        settings.add(ShardPartitioner.ROUTING_ID_FIELD);
+        return List.copyOf(settings);
     }
 
     @Override
     public List<ExecutorBuilder<?>> getExecutorBuilders(Settings settings) {
         int maxThreads = ExternalKnnSettings.MAX_WORKER_THREADS.get(settings);
-        return List.of(new ScalingExecutorBuilder(EXECUTOR_NAME, 0, maxThreads, TimeValue.timeValueSeconds(30), false));
+        TimeValue keepAlive = TimeValue.timeValueSeconds(30);
+        return List.of(
+            new ScalingExecutorBuilder(EXECUTOR_NAME, 0, maxThreads, keepAlive, false),
+            new ScalingExecutorBuilder(
+                ExternalKnnService.SELECTOR_EXECUTOR_NAME, 0, ExternalKnnService.selectorPoolSize(maxThreads), keepAlive, true
+            )
+        );
     }
 
     @Override

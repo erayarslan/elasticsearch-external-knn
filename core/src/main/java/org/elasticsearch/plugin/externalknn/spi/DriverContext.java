@@ -26,21 +26,35 @@ import java.util.concurrent.Semaphore;
 
 /**
  * Runtime execution context supplied by {@code ExternalKnnService} when instantiating a {@link KnnDriver}.
+ * Use {@code executor} for short tasks such as callbacks and DNS lookups. The plugin provides
+ * a separate bounded {@code selectorExecutor} for long-running Redis event loops.
  */
 public record DriverContext(
     Executor executor,
     @Nullable ThreadContext threadContext,
     @Nullable ScheduledExecutorService scheduler,
     int maxWorkerThreads,
-    @Nullable Semaphore dnsPermits
+    @Nullable Semaphore dnsPermits,
+    Executor selectorExecutor
 ) {
     public static final int DEFAULT_MAX_WORKER_THREADS = 64;
 
     public DriverContext {
         Objects.requireNonNull(executor, "executor must not be null");
+        Objects.requireNonNull(selectorExecutor, "selectorExecutor must not be null");
         if (maxWorkerThreads < 1) {
             throw new IllegalArgumentException("maxWorkerThreads must be >= 1, got [" + maxWorkerThreads + "]");
         }
+    }
+
+    public DriverContext(
+        Executor executor,
+        @Nullable ThreadContext threadContext,
+        @Nullable ScheduledExecutorService scheduler,
+        int maxWorkerThreads,
+        @Nullable Semaphore dnsPermits
+    ) {
+        this(executor, threadContext, scheduler, maxWorkerThreads, dnsPermits, executor);
     }
 
     public DriverContext(Executor executor, @Nullable ThreadContext threadContext) {

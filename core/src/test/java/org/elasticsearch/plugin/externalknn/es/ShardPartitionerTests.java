@@ -54,6 +54,7 @@ public class ShardPartitionerTests extends ESTestCase {
                         .put(IndexMetadata.SETTING_VERSION_CREATED, legacyVersion)
                         .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                        .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                         .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-" + numShards + "-" + routingNumShards)
                 )
                 .setRoutingNumShards(routingNumShards)
@@ -72,6 +73,7 @@ public class ShardPartitionerTests extends ESTestCase {
                         .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
                         .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                        .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                         .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-modern-" + numShards)
                 )
                 .build();
@@ -132,6 +134,25 @@ public class ShardPartitionerTests extends ESTestCase {
         assertThat(seenTotal, equalTo(expectedBestScore.size()));
     }
 
+    public void testPartitioningRequiresDeclaredCustomIdField() {
+        IndexMetadata meta = IndexMetadata.builder("catalog")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-catalog")
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "product_id")
+            )
+            .build();
+        ClusterState state = ClusterState.builder(new ClusterName("test"))
+            .metadata(Metadata.builder().put(ProjectMetadata.builder(ProjectId.DEFAULT).put(meta, false)))
+            .build();
+        KnnHitList hits = new KnnHitList(new long[] { 42L }, new float[] { 0.5f }, 1);
+        assertTrue(ShardPartitioner.partition(hits, state, "catalog", "product_id").isPartitioned());
+        assertFalse(ShardPartitioner.partition(hits, state, "catalog").isPartitioned());
+    }
+
     public void testClusterStateTargetIndexResolution() {
         IndexMetadata idx1 = IndexMetadata.builder("products-v1")
             .settings(
@@ -139,6 +160,7 @@ public class ShardPartitionerTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                     .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-v1")
             )
             .putAlias(AliasMetadata.builder("products_live").build())
@@ -163,6 +185,7 @@ public class ShardPartitionerTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                     .put(IndexMetadata.SETTING_ROUTING_PARTITION_SIZE, 2)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                     .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-rp")
             )
             .build();
@@ -187,6 +210,10 @@ public class ShardPartitionerTests extends ESTestCase {
         assertTrue(singleAlias.isPartitioned());
         assertThat(singleAlias.indexUuid(), equalTo("uuid-v1"));
         assertThat(singleAlias.ids().length, equalTo(3));
+
+        // No opt-in or a query on a different field must use all hits on each shard.
+        assertFalse(ShardPartitioner.partition(hits, state, "products-v2").isPartitioned());
+        assertFalse(ShardPartitioner.partition(hits, state, "products_live", "other_id").isPartitioned());
 
         // 3. Multi-target alias -> unpartitioned, globally sorted & deduped
         ShardPartitioner.PartitionedHits multiAlias = ShardPartitioner.partition(hits, state, "products_all");
@@ -220,6 +247,7 @@ public class ShardPartitionerTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                     .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-tenant")
             )
             .putAlias(AliasMetadata.builder("tenant_a").routing("tenant_a_key").build())
@@ -231,6 +259,7 @@ public class ShardPartitionerTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
                     .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-search-routed")
             )
             .putAlias(AliasMetadata.builder("search_only_routed").searchRouting("shard_key").build())

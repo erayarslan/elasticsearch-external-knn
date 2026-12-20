@@ -60,8 +60,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
@@ -191,15 +189,15 @@ public class ExternalKnnServiceTests extends ESTestCase {
             );
             assertThat(ex.getMessage(), containsString("exceed safe limit [1]"));
 
-            // One redis provider fits on pool max=4 and receives bounded shared DNS permits (>= 1, <= 1 for 4-thread pool)
+            // With selectors isolated, two of four workers can perform DNS lookups.
             Settings oneRedis = Settings.builder().put("external_knn.providers.r1.type", "redis").build();
             ClusterService csOne = mockClusterService(registry, oneRedis);
             try (ExternalKnnService service = new ExternalKnnService(oneRedis, csOne, pool, registry)) {
                 assertThat(capturedContext.get(), notNullValue());
                 assertThat(capturedContext.get().maxWorkerThreads(), equalTo(4));
                 assertThat(capturedContext.get().dnsPermits(), notNullValue());
-                assertThat(capturedContext.get().dnsPermits().availablePermits(), greaterThanOrEqualTo(1));
-                assertThat(capturedContext.get().dnsPermits().availablePermits(), lessThanOrEqualTo(2));
+                assertThat(capturedContext.get().dnsPermits().availablePermits(), equalTo(2));
+                assertNotSame(capturedContext.get().executor(), capturedContext.get().selectorExecutor());
             }
 
             // 33 non-redis providers exceeds MAX_PROVIDERS=32

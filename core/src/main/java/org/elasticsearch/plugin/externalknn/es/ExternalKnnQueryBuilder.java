@@ -739,8 +739,10 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                 } else if (ID_FIELD_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     idField = requireStringToken(parser, token, currentFieldName);
                 } else if (K_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    requireNumberToken(parser, token, currentFieldName);
-                    k = parser.intValue();
+                    if (token != XContentParser.Token.VALUE_NUMBER || parser.numberType() != XContentParser.NumberType.INT) {
+                        throw new ParsingException(parser.getTokenLocation(), "[" + NAME + "] [k] must be an integer");
+                    }
+                    k = parser.intValue(false);
                 } else if (TARGET_INDEX_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     targetIndex = requireStringToken(parser, token, currentFieldName);
                 } else if (FILTER_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {

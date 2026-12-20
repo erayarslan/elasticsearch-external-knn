@@ -343,6 +343,7 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
         Query aliased = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", aliasedTarget)));
         assertThat(aliased, instanceOf(ExternalSliceQuery.class));
         assertThat(((ExternalSliceQuery) aliased).idField(), equalTo("real_ext_id"));
+        assertArrayEquals(new long[] { 5L, 50L, 100L }, ((ExternalSliceQuery) aliased).ids());
 
         // Same UUID but different local shard count (in-place split) -> falls back to full sorted scan!
         Query reshardFallback = qb.toQuery(mockExecutionContext("target-uuid", 0, 4, defaultLongFieldMap()));
@@ -374,6 +375,7 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                     .put(IndexMetadata.SETTING_INDEX_UUID, indexUuid)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
             )
             .build();
         IndexSettings indexSettings = new IndexSettings(meta, Settings.EMPTY);

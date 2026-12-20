@@ -114,7 +114,7 @@ curl -X POST "http://127.0.0.1:19530/v2/vectordb/collections/create" \
       "fields": [
         { "fieldName": "ext_id", "dataType": "Int64", "isPrimary": true },
         { "fieldName": "category", "dataType": "VarChar", "elementTypeParams": { "max_length": "32" } },
-        { "fieldName": "embedding", "dataType": "FloatVector", "elementTypeParams": { "dim": "384" } }
+        { "fieldName": "embedding", "dataType": "FloatVector", "elementTypeParams": { "dim": "3" } }
       ]
     },
     "params": { "shardsNum": 1, "consistencyLevel": "Eventually" }

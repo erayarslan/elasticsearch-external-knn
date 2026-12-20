@@ -10,8 +10,14 @@ Configure in `elasticsearch.yml` or dynamically via `PUT /_cluster/settings`:
 |---|---|---|---|
 | `external_knn.default_provider` | `""` | Yes | Default provider when a query omits `provider`. When blank and exactly one provider is configured, that sole provider is auto-selected. |
 | `external_knn.execution_mode` | `coordinator` | Yes | Global default execution placement mode: `coordinator` or `shard`. |
-| `external_knn.fallback_on_error` | `true` | Yes | Degrade to `match_none` on backend outages (`true`) or fail with sanitized HTTP 500 (`false`). |
-| `external_knn.max_worker_threads` | `64` | No | Max threads in the shared `external_knn` scaling executor pool (`4..1025`). Each active Redis provider pins 1 selector thread; at least 3 worker threads are always reserved for callbacks, DNS, and HTTP/2 (enforced dynamically against the runtime `thread_pool.external_knn.max` pool size). |
+| `external_knn.fallback_on_error` | `true` | Yes | Use `match_none` on backend outages (`true`) or fail the coordinator request or affected shard (`false`). See [requiring a complete search](#requiring-a-complete-search). |
+| `external_knn.max_worker_threads` | `64` | No | Maximum size of the shared `external_knn` worker pool (`4..1025`). Redis selectors run in a separate pool. See [operational notes](#operational-notes). |
+
+---
+
+## Index Settings
+
+The static setting [`index.external_knn.routing_id_field`](QUERY_REFERENCE.md#optional-coordinator-partitioning) enables coordinator partitioning for the named ID field on eligible indexes. Leave it unset unless all documents use the decimal field value as `_id` with default routing.
 
 ---
 
@@ -117,14 +123,38 @@ curl -X POST http://localhost:9200/_nodes/reload_secure_settings
   - *Coordinator mode:* Degrades the `external_knn` clause to `match_none` (HTTP 200 OK for lexical/other clauses), logs full diagnostics at `WARN`, and attaches sanitized headers: `X-External-Knn-Degraded: true`, `X-External-Knn-Degraded-Reason`, and RFC 7234 `Warning: 299 Elasticsearch-external-knn "..."`.
   - *Shard mode:* Degrades affected shards to `MatchNoDocsQuery`, caches `EMPTY` per `SearchExecutionContext`, disables `IndicesRequestCache` (`context.disableCache()`), logs a `WARN` on the executing data node, and records `X-External-Knn-Degraded` / `Warning` headers on the executing shard's `ThreadContext`. Request cancellations (`TaskCancelledException`) propagate immediately without falling back to `MatchNoDocsQuery`.
 - **Partial Backend Degradation:** Responsive hits are returned with coordinator degradation headers (`partial backend coverage`) when enabled per driver: Redis `cluster.allow_partial_results: true`, Qdrant/Milvus `allow_partial_results: true` (under `scatter_gather: true`), and Vespa `allow_partial_coverage: true`.
-- **Strict Fail-Fast Outages (`fallback_on_error: false`):** Fails with a sanitized **HTTP 500 (`INTERNAL_SERVER_ERROR`)** containing only a generic error category—never leaking internal IPs, hostnames, ports, API keys, or raw error bodies.
+- **With `fallback_on_error: false`**, a backend outage in coordinator mode fails the search with a sanitized HTTP 500. In shard mode the affected shard fails. If Elasticsearch allows partial search results, other shards can still return hits with HTTP 200. Check `_shards.failed` and `_shards.failures` in the response.
 - **Client Query & Config Errors (Always HTTP 400):** Unknown/ambiguous `provider`, mismatched driver block, explicit `metric` on Vespa, `{shard_id}` used in `coordinator` mode, or malformed filter syntax always fail fast with HTTP 400 regardless of `fallback_on_error`.
+
+### Requiring a complete search
+
+In shard mode, set both `fallback_on_error` on the clause and `allow_partial_search_results` on the Elasticsearch request to `false`. With these settings a backend outage on one shard fails the whole search with HTTP 500.
+
+```json
+GET /catalog/_search?allow_partial_search_results=false
+{
+  "query": {
+    "external_knn": {
+      "provider": "redis_fast",
+      "execution_mode": "shard",
+      "index": "idx:products:shard_{shard_id}",
+      "field": "embedding",
+      "vector": [0.1, 0.2, 0.3],
+      "k": 10,
+      "fallback_on_error": false
+    }
+  }
+}
+```
+
+Drivers can also accept partial responses from their own backends. To require complete backend coverage, set Redis `cluster.allow_partial_results`, Qdrant or Milvus `allow_partial_results`, or Vespa `allow_partial_coverage` to `false` on the provider. For Vespa, also omit `vespa.soft_timeout` or set it to `false`.
 
 ---
 
 ## Operational Notes
 
-- **Thread Pool Sizing (`external_knn.max_worker_threads`):** Shared across all providers (default `64`, range `4..1025`). Each active Redis provider pins 1 selector thread; at least 3 worker threads are always reserved for callbacks, DNS, and HTTP/2 drivers.
+- **Worker threads** in `external_knn` handle callbacks, DNS and HTTP requests. The configured Redis provider limit remains the smaller of 32 and the runtime worker limit minus three. A lower `thread_pool.external_knn_selector.max` also caps the provider count.
+- **Redis selector threads** run in the separate Elasticsearch-managed `external_knn_selector` pool. It starts at zero and defaults to a maximum of `2 × min(32, external_knn.max_worker_threads - 3)` additional threads, enough for a full provider replacement with default pool settings. Each live selector retains its slot until it exits. If repeated updates exhaust the slots, starting another selector fails immediately under the configured fallback policy. A later request can retry as retiring providers finish.
 - **Cache Safety:** `ExternalSliceQuery`'s `Weight#isCacheable` always returns `false` (`IndicesQueryCache` is never polluted), and `shard` mode calls `context.disableCache()` (`IndicesRequestCache` is never poisoned across `size: 0` / `?request_cache=true`).
 - **Shard Alignment Helper:** Indexing pipelines preparing 1:1 shard-aligned backends for `execution_mode: "shard"` can compute exact ES shard IDs with `ShardPartitioner.computeShardId(IndexMetadata, docId)`.
 - **Clause Deduplication & Fanout Cap:** Identical `external_knn` clauses within a request share a single backend execution while preserving independent `boost` and `_name`. Up to `32` distinct clauses per search request are allowed across coordinator and shard modes combined.

@@ -108,7 +108,7 @@ schema products {
             indexing: attribute
             attribute: fast-search
         }
-        field embedding type tensor<float>(x[384]) {
+        field embedding type tensor<float>(x[3]) {
             indexing: attribute | index
             attribute {
                 distance-metric: angular
@@ -129,7 +129,7 @@ schema products {
 
     rank-profile semantic_hnsw {
         inputs {
-            query(q_embedding) tensor<float>(x[384])
+            query(q_embedding) tensor<float>(x[3])
         }
         first-phase {
             # Default Vespa closeness; for exact ES cosine score parity use:

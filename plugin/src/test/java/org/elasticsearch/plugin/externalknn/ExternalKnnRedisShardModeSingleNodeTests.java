@@ -389,7 +389,7 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
                 resp -> assertThat(resp.getHits().getTotalHits().value(), equalTo(2L))
             );
 
-            // fallback_on_error=false: returns sanitized HTTP 500 (never HTTP 400 and never leaks internal Redis IP/error!)
+            // A strict clause fails its shard. Elasticsearch controls whether the whole request fails.
             String strictShardJson = """
                 {
                   "query": {
@@ -405,7 +405,11 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
                   }
                 }
                 """;
-            assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(strictShardJson)), resp -> {
+            var partialSearch = client().prepareSearch("catalog")
+                .setAllowPartialSearchResults(true)
+                .setSource(parseSearchSource(strictShardJson));
+            assertResponse(partialSearch, resp -> {
+                assertThat("Overall status with partial search results enabled", resp.status(), equalTo(RestStatus.OK));
                 assertThat(resp.getFailedShards(), equalTo(1));
                 assertThat(resp.getSuccessfulShards(), equalTo(2));
                 var failure = resp.getShardFailures()[0];
@@ -416,6 +420,14 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
                 assertFalse("must not leak internal IP: " + failure.reason(), failure.reason().contains("10.99.88.77"));
                 assertFalse("must not leak raw backend error: " + failure.reason(), failure.reason().contains("secret_backend_detail"));
             });
+            SearchPhaseExecutionException partialDisabled = expectThrows(
+                SearchPhaseExecutionException.class,
+                () -> client().prepareSearch("catalog")
+                    .setAllowPartialSearchResults(false)
+                    .setSource(parseSearchSource(strictShardJson))
+                    .get()
+            );
+            assertThat(partialDisabled.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
             // Routing directly to the failed shard throws sanitized HTTP 500 SearchPhaseExecutionException
             SearchPhaseExecutionException shardEx = expectThrows(
                 SearchPhaseExecutionException.class,

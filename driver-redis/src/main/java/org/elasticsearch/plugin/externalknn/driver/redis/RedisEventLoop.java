@@ -16,14 +16,14 @@
 
 package org.elasticsearch.plugin.externalknn.driver.redis;
 
-import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
-
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
+import org.elasticsearch.plugin.externalknn.spi.DriverContext;
 
 import java.io.Closeable;
 import java.io.EOFException;
@@ -60,7 +60,7 @@ import java.util.function.Supplier;
  * Single-selector NIO event loop implementing striped connection multiplexing and
  * automatic {@code writev} pipelining over persistent RESP2 TCP connections.
  * <p>
- * Runs on Elasticsearch's managed {@code redis_knn} executor under a clean stashed
+ * Runs on Elasticsearch's managed {@code external_knn_selector} executor under a clean stashed
  * {@link ThreadContext} (preventing cross-user context leakage), offloads non-literal DNS
  * lookups and listener completions onto the worker pool with each caller's restored
  * {@link ThreadContext}, and isolates individual request timeouts with FIFO tombstones.
@@ -185,6 +185,7 @@ final class RedisEventLoop implements Closeable {
     }
 
     private final Executor executor;
+    private final Executor selectorExecutor;
     @Nullable
     private final ThreadContext threadContext;
     private final int channelsPerNode;
@@ -244,7 +245,7 @@ final class RedisEventLoop implements Closeable {
     private volatile Thread loopThread;
     private boolean loopStarted;
     private final AtomicBoolean selectorBlocked = new AtomicBoolean(false);
-    private volatile CountDownLatch stoppedLatch = new CountDownLatch(1);
+    private volatile CountDownLatch stoppedLatch = new CountDownLatch(0);
 
     RedisEventLoop(
         Executor executor,
@@ -297,12 +298,31 @@ final class RedisEventLoop implements Closeable {
         DnsResolver dnsResolver,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
-        this.executor = Objects.requireNonNull(executor, "executor must not be null");
-        this.threadContext = threadContext;
+        this(
+            new DriverContext(executor, threadContext, null, DriverContext.DEFAULT_MAX_WORKER_THREADS, sharedDnsPermits),
+            channelsPerNode,
+            maxInFlightPerChannel,
+            maxConcurrentDnsHosts,
+            dnsResolver,
+            credentialsProvider
+        );
+    }
+
+    RedisEventLoop(
+        DriverContext context,
+        int channelsPerNode,
+        int maxInFlightPerChannel,
+        int maxConcurrentDnsHosts,
+        DnsResolver dnsResolver,
+        Function<ConnectionRole, AuthCredentials> credentialsProvider
+    ) {
+        this.executor = context.executor();
+        this.selectorExecutor = context.selectorExecutor();
+        this.threadContext = context.threadContext();
         this.channelsPerNode = Math.max(1, channelsPerNode);
         this.maxInFlightPerChannel = Math.max(1, maxInFlightPerChannel);
         this.maxConcurrentDnsHosts = Math.max(1, Math.min(MAX_CONCURRENT_DNS_HOSTS_CAP, maxConcurrentDnsHosts));
-        this.sharedDnsPermits = sharedDnsPermits;
+        this.sharedDnsPermits = context.dnsPermits();
         this.dnsResolver = Objects.requireNonNull(dnsResolver, "dnsResolver must not be null");
         this.credentialsProvider = Objects.requireNonNull(credentialsProvider, "credentialsProvider must not be null");
     }
@@ -534,12 +554,13 @@ final class RedisEventLoop implements Closeable {
                     final Selector activeSelector = opened;
                     final CountDownLatch runLatch = new CountDownLatch(1);
                     this.selector = activeSelector;
-                    this.stoppedLatch = runLatch;
                     this.loopStarted = false;
                     // Hold STARTING under lifecycleLock until executor submission commits so concurrent
                     // callers cannot observe RUNNING and strand commands if executeClean() throws.
                     this.lifecycle = LifecycleState.STARTING;
-                    executeClean(() -> runLoop(activeSelector, runLatch));
+                    executeClean(selectorExecutor, () -> runLoop(activeSelector, runLatch));
+                    // Only publish a stop latch for a loop the executor actually accepted.
+                    this.stoppedLatch = runLatch;
                     this.lifecycle = LifecycleState.RUNNING;
                     return true;
                 } catch (IOException | RuntimeException e) {
@@ -555,7 +576,7 @@ final class RedisEventLoop implements Closeable {
         return false;
     }
 
-    private void executeClean(Runnable task) {
+    private void executeClean(Executor executor, Runnable task) {
         if (threadContext != null) {
             try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
                 executor.execute(task);
@@ -639,7 +660,7 @@ final class RedisEventLoop implements Closeable {
         };
         activeDnsLookups++;
         try {
-            executeClean(() -> {
+            executeClean(executor, () -> {
                 InetAddress resolved = null;
                 IOException dnsErr = null;
                 try {

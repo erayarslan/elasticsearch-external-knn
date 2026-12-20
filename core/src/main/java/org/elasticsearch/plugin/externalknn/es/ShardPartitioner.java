@@ -24,10 +24,12 @@ import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.model.QueryValidation;
 
 import java.util.Arrays;
 import java.util.List;
@@ -35,14 +37,28 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 /**
- * Partitions external KNN hits on the coordinator node using Elasticsearch's Murmur3
- * shard routing formula so each shard receives contiguous prefix-offset slices.
- * <p>
- * Resolves {@code target_index} in {@link ClusterState} (accepting a concrete index or single-target alias),
- * partitions KNN hits into contiguous shard buckets matching Elasticsearch's {@link IndexRouting},
- * and sorts + deduplicates each slice ascending by non-negative {@code ext_id} (keeping the highest score).
+ * Sorts and deduplicates external KNN hits by non-negative ID, keeping the highest score.
+ * When {@code target_index} resolves to an eligible index that declares the query's ID field
+ * as its routing ID, groups hits into contiguous shard slices using Elasticsearch's {@link IndexRouting}.
+ * Otherwise every shard checks the full candidate list.
  */
 public final class ShardPartitioner {
+
+    /**
+     * Index-level promise that every document uses the canonical decimal value of this field as
+     * its _id with default routing. Metadata alone cannot establish either invariant.
+     */
+    public static final Setting<String> ROUTING_ID_FIELD = new Setting<>(
+        "index.external_knn.routing_id_field",
+        "",
+        field -> {
+            if (field.isEmpty() == false) {
+                QueryValidation.validateIdentifier("index.external_knn.routing_id_field", field);
+            }
+            return field;
+        },
+        Setting.Property.IndexScope
+    );
 
     public static final int MAX_SHARDS = 1024;
     private static final int JOIN_CACHE_STRIPES = 16;
@@ -132,9 +148,8 @@ public final class ShardPartitioner {
     }
 
     /**
-     * Returns {@code true} iff documents in {@code meta} use {@link IndexMode#STANDARD} and are
-     * routed solely by {@code _id} without routing partitioning, custom routing paths, required
-     * routing, parent-child {@code join} fields, alias index routing, or active resharding.
+     * Checks structural eligibility only. An index can still use optional per-document routing
+     * or unrelated document IDs, so slicing also requires {@link #ROUTING_ID_FIELD}.
      */
     public static boolean isPartitionable(@Nullable IndexMetadata meta) {
         if (meta == null) {
@@ -223,14 +238,20 @@ public final class ShardPartitioner {
      * a globally sorted unpartitioned layout if {@code targetIndex} cannot be partitioned.
      */
     public static PartitionedHits partition(KnnHitList hits, @Nullable ClusterState clusterState, @Nullable String targetIndex) {
+        return partition(hits, clusterState, targetIndex, ExternalKnnQueryBuilder.DEFAULT_ID_FIELD);
+    }
+
+    public static PartitionedHits partition(
+        KnnHitList hits,
+        @Nullable ClusterState clusterState,
+        @Nullable String targetIndex,
+        String idField
+    ) {
         if (hits == null || hits.isEmpty()) {
             return PartitionedHits.EMPTY;
         }
         IndexMetadata meta = resolvePartitionableIndex(clusterState, targetIndex);
-        if (meta == null) {
-            return sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
-        }
-        return partitionVerified(hits, meta);
+        return partitionIfAligned(hits, meta, idField);
     }
 
     /**
@@ -241,7 +262,16 @@ public final class ShardPartitioner {
         if (hits == null || hits.isEmpty()) {
             return PartitionedHits.EMPTY;
         }
-        if (isPartitionable(meta) == false) {
+        return partitionIfAligned(hits, isPartitionable(meta) ? meta : null, ExternalKnnQueryBuilder.DEFAULT_ID_FIELD);
+    }
+
+    static boolean hasRoutingIdField(IndexMetadata meta, String field) {
+        String declared = ROUTING_ID_FIELD.get(meta.getSettings());
+        return declared.isEmpty() == false && declared.equals(field);
+    }
+
+    private static PartitionedHits partitionIfAligned(KnnHitList hits, @Nullable IndexMetadata meta, String idField) {
+        if (meta == null || hasRoutingIdField(meta, idField) == false) {
             return sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
         }
         return partitionVerified(hits, meta);

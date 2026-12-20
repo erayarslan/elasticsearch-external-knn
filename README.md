@@ -5,10 +5,10 @@
 ## Highlights
 
 - **Multi-Provider Registry:** Run Redis, Qdrant, Milvus, and Vespa side-by-side—even in the same `bool.should` query—with dynamic `PUT /_cluster/settings` hot-reload and live keystore updates.
-- **Dual Execution Modes:** Choose **`coordinator`** (async global top-`k`, Murmur3-sliced to shards) or **`shard`** (1-hop per-shard local top-`k`, up to `N × k` candidates across `N` shards).
+- **Dual Execution Modes:** Choose **`coordinator`** (async global top-`k` with optional shard partitioning) or **`shard`** (1-hop per-shard local top-`k`, up to `N × k` candidates across `N` shards).
 - **Zero Third-Party Dependencies:** Six isolated Gradle modules assembled into one verified ZIP (`external-knn-9.2.1.zip`) with least-privilege `outbound_network` entitlement only.
 - **Native Lucene BKD Intersection:** `ExternalSliceQuery` intersects sorted `long` IDs directly against Lucene `PointValues` with Block-Max WAND, full ES composability (`bool`, `aggs`, `rescore`, `sort`), and cache-safe execution.
-- **Graceful Degradation:** Backend outages degrade cleanly to `match_none` with RFC 7234 `Warning` headers (or fail fast with sanitized HTTP 500), while client/config errors always fail fast with HTTP 400.
+- **Graceful degradation** lets other clauses return results during a backend outage. To fail the entire search on a shard outage, combine `"fallback_on_error": false` with [`?allow_partial_search_results=false`](docs/CONFIGURATION.md#requiring-a-complete-search).
 
 ---
 
@@ -27,8 +27,10 @@
 
 | Mode | KNN Scope | Vector Candidates (`N` ES Shards) | Native ES Equivalent | Hops |
 |---|---|---|---|---|
-| **`coordinator`** *(default)* | **Global top-`k`** | `<= k` total (`~k / N` per shard via Murmur3) | Top-level `"knn"` section | Async coordinator -> ES shards |
+| **`coordinator`** *(default)* | **Global top-`k`** | Up to `k` global candidates, checked on every shard by default | Top-level `"knn"` section | Async coordinator -> ES shards |
 | **`shard`** *(1-hop)* | **Per-shard local top-`k`** | Up to **`N × k`** total (reduced to `size`) | Query-DSL `"knn"` inside `bool.should` | 1 targeted RPC per ES shard |
+
+To reduce each shard's work to about `k / N` candidates, [enable partitioning](docs/QUERY_REFERENCE.md#optional-coordinator-partitioning) with `index.external_knn.routing_id_field` and `target_index`. Only enable it when every document uses the decimal ID field value as `_id` and default routing.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for request flow diagrams, the [Global vs. Per-Shard Local Top-`k`](docs/ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard) matrix, Murmur3 partitioning fallbacks, and the driver SPI.
 
@@ -71,7 +73,6 @@ GET /catalog/_search
             "field": "embedding",
             "vector": [0.1, 0.2, 0.3],
             "k": 100,
-            "target_index": "catalog",
             "metric": "cosine"
           }
         }

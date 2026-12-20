@@ -1568,6 +1568,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             String esExtMapping = String.format(Locale.ROOT, """
                 {
                   "settings": {
+                    "index.external_knn.routing_id_field": "ext_id",
                     "index.number_of_shards": %d,
                     "index.number_of_replicas": 0,
                     "index.refresh_interval": "-1",

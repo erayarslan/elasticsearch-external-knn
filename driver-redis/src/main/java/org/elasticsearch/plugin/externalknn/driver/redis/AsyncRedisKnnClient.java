@@ -465,7 +465,52 @@ public class AsyncRedisKnnClient implements Closeable {
         @Nullable SecureString sentinelUsername,
         @Nullable SecureString sentinelPassword
     ) {
-        Objects.requireNonNull(executor, "executor must not be null");
+        this(
+            new DriverContext(executor, threadContext, scheduler, maxWorkerThreads, sharedDnsPermits),
+            host,
+            port,
+            nodeSpecs,
+            username,
+            password,
+            timeout,
+            maxConnectionsPerNode,
+            channelsPerNode,
+            maxInFlightPerChannel,
+            clusterEnabled,
+            topologyRefreshInterval,
+            allowPartialResults,
+            readFrom,
+            sentinelEnabled,
+            sentinelMaster,
+            sentinelMasters,
+            sentinelNodeSpecs,
+            sentinelUsername,
+            sentinelPassword
+        );
+    }
+
+    AsyncRedisKnnClient(
+        DriverContext context,
+        String host,
+        int port,
+        List<String> nodeSpecs,
+        @Nullable SecureString username,
+        @Nullable SecureString password,
+        TimeValue timeout,
+        int maxConnectionsPerNode,
+        int channelsPerNode,
+        int maxInFlightPerChannel,
+        boolean clusterEnabled,
+        TimeValue topologyRefreshInterval,
+        boolean allowPartialResults,
+        RedisReadFrom readFrom,
+        boolean sentinelEnabled,
+        @Nullable String sentinelMaster,
+        List<String> sentinelMasters,
+        List<String> sentinelNodeSpecs,
+        @Nullable SecureString sentinelUsername,
+        @Nullable SecureString sentinelPassword
+    ) {
         if (maxConnectionsPerNode < 1) {
             throw new IllegalArgumentException("maxConnections must be >= 1, got [" + maxConnectionsPerNode + "]");
         }
@@ -475,9 +520,9 @@ public class AsyncRedisKnnClient implements Closeable {
         if (maxInFlightPerChannel < 1) {
             throw new IllegalArgumentException("maxInFlightPerChannel must be >= 1, got [" + maxInFlightPerChannel + "]");
         }
-        this.executor = executor;
-        this.threadContext = threadContext;
-        this.scheduler = scheduler;
+        this.executor = context.executor();
+        this.threadContext = context.threadContext();
+        this.scheduler = context.scheduler();
         this.topologyMode = resolveTopologyMode(clusterEnabled, sentinelEnabled);
         this.maxConnectionsPerNode = maxConnectionsPerNode;
         this.channelsPerNode = Math.min(channelsPerNode, maxConnectionsPerNode);
@@ -527,14 +572,12 @@ public class AsyncRedisKnnClient implements Closeable {
 
         // Bound DNS concurrency strictly below shared callback thread headroom so blocking
         // InetAddress.getByName() calls can never starve callbacks or HTTP/2 completions.
-        int maxConcurrentDnsHosts = RedisEventLoop.computeMaxConcurrentDnsHosts(this.maxConnectionsPerNode, maxWorkerThreads);
+        int maxConcurrentDnsHosts = RedisEventLoop.computeMaxConcurrentDnsHosts(this.maxConnectionsPerNode, context.maxWorkerThreads());
         this.eventLoop = new RedisEventLoop(
-            executor,
-            threadContext,
+            context,
             this.channelsPerNode,
             this.maxInFlightPerChannel,
             maxConcurrentDnsHosts,
-            sharedDnsPermits,
             InetAddress::getByName,
             this::credentialsFor
         );

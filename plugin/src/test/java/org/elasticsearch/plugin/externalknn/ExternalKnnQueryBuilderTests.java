@@ -94,6 +94,18 @@ public class ExternalKnnQueryBuilderTests extends ESTestCase {
 
     private static final DriverRegistry REGISTRY = ExternalKnnPlugin.defaultDriverRegistry();
 
+    public void testKRequiresAnInteger() throws Exception {
+        String json = """
+            {"index":"catalog","field":"embedding","vector":[0.1,0.2],"k":%s}
+            """;
+        for (String invalid : List.of("1.9", "10000.1", "4294967297", "\"5\"")) {
+            ParsingException ex = expectThrows(ParsingException.class, () -> parseJson(json.formatted(invalid)));
+            assertThat(ex.getMessage(), containsString("[k] must be an integer"));
+        }
+        assertEquals(1, parseJson(json.formatted("1")).k());
+        assertEquals(10000, parseJson(json.formatted("10000")).k());
+    }
+
     public void testXContentAndStreamRoundTripWithRedisAndVespaOptions() throws Exception {
         ExternalKnnQueryBuilder redisQuery = new ExternalKnnQueryBuilder(
             "redis_fast",

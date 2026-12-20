@@ -474,6 +474,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 && indexUuid.equals(localIndexUuid)
                 && localNumShards == shardOffsets.length - 1
                 && localMeta.getReshardingMetadata() == null
+                && ShardPartitioner.hasRoutingIdField(localMeta, resolvedField)
                 && shardId >= 0
                 && shardId < shardOffsets.length - 1) {
                 int start = shardOffsets[shardId];
@@ -484,7 +485,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, start, end, 1.0f);
             }
             logger.debug(
-                "external_score indexUuid/shardCount/resharding mismatch (expected uuid [{}], actual [{}], expected shards [{}], "
+                "external_score index or routing mismatch (expected uuid [{}], actual [{}], expected shards [{}], "
                     + "actual shards [{}], shardId [{}]); falling back to full-set scan",
                 indexUuid,
                 localIndexUuid,

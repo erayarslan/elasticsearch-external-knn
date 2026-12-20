@@ -36,8 +36,8 @@ Client ──▶ ES Coordinator (doRewrite Pass 1: registerAsyncAction ──▶
                ├──▶ Milvus Driver: HTTP/2 POST /v2/vectordb/entities/search (standalone scatter-gather or cluster round-robin)
                └──▶ Vespa Driver:  HTTP/2 POST /search/ (Vespa container handles content scatter-gather)
                │
-               ▼ (Pass 2: ShardPartitioner Murmur3 bucket + sort/dedup ──▶ ~k / N hits per shard)
-           ExternalScoreQueryBuilder (per-shard writeVLong delta slices)
+               ▼ (Pass 2: sort and deduplicate global hits, optionally group by shard)
+           ExternalScoreQueryBuilder (delta-encoded IDs and optional shard offsets)
                │
                ├──▶ ES Shard 0 ──▶ ExternalSliceQuery (BKD PointValues.intersect) ──▶ BM25 + KNN + Aggs + Rescore
                ├──▶ ES Shard 1 ──▶ ExternalSliceQuery (BKD PointValues.intersect) ──▶ BM25 + KNN + Aggs + Rescore
@@ -66,7 +66,7 @@ The two execution modes differ not only in network hops and routing, but also in
 | Dimension | `execution_mode: "coordinator"` (Default) | `execution_mode: "shard"` (1-Hop Shard-Local) |
 |---|---|---|
 | **KNN Scope** | **Global top-`k`** across the entire index (`<= k` total vector hits returned by the backend / `HitGatherer`). | **Per-shard local top-`k`**: each of the `N` ES shards independently retrieves up to `k` local vector hits. |
-| **Total Vector Candidates Across `N` ES Shards** | `<= k` total (`~k / N` hits per ES shard on average after Murmur3 `ShardPartitioner` bucketing). | Up to **`N × k`** total across the index (reduced to `size` during Elasticsearch Query-Then-Fetch). |
+| **Total Vector Candidates Across `N` ES Shards** | Up to `k` global hits. Each shard checks the full list by default, or about `k / N` candidates with partitioning enabled. | Up to **`N × k`** total across the index (reduced to `size` during Elasticsearch Query-Then-Fetch). |
 | **Native Elasticsearch Equivalent** | Top-level `"knn": { "k": ... }` search section (global top-`k` phase before merging with `"query"`). | Query-DSL `"knn": { "k": ... }` inside `"query": { "bool": { "should": [...] } }` (Lucene `KnnVectorQuery` gathers `k` local hits per shard). |
 | **Effect on `hits.total`, `aggs`, `rescore` & Hybrid / ES Filters** | Downstream BM25 fusion, aggregations, `rescore`, and ES-only filters see only the **`<= k` global** vector hits. | Downstream BM25 fusion, aggregations, `rescore`, and ES-only filters see up to **`N × k`** candidates—higher candidate recall for hybrid or ES-filtered queries, and larger `hits.total` / aggregation bucket counts for the same `k`. |
 | **Choosing `k`** | Pass the exact global vector hit budget you want across the index. | Pass the per-shard candidate budget you want (keep `k` as-is to match ES `bool.should` query-DSL `knn` recall, or scale down toward `ceil(global_k / N)` for a tighter total candidate budget). |
@@ -75,11 +75,13 @@ The two execution modes differ not only in network hops and routing, but also in
 
 ## How Murmur3 Shard Partitioning & Safety Fallbacks Work
 
-In `coordinator` mode, when `target_index` is provided and resolves in `ClusterState` to a concrete `IndexMode.STANDARD` index (or single-target alias without routing overrides):
-1. `ShardPartitioner` computes each hit's exact ES shard via `IndexRouting.fromIndexMetadata(meta).getShard(Long.toString(extId), null)`, matching Elasticsearch's Murmur3 `_id` routing formula.
-2. Each shard slice is sorted ascending by non-negative `long` ID (deduplicating repeated IDs by keeping the highest score) and delta-encoded on the transport wire via `writeVLong`.
-3. On each data shard, `ExternalScoreQueryBuilder` verifies `indexUuid`, shard count, and absence of active resharding before slicing `[shardOffsets[shardId], shardOffsets[shardId + 1])`.
-4. If `target_index` is omitted, points to a multi-index alias, data stream, join-field index, custom-routing/routing-partitioned index, or fails the `indexUuid`/resharding check on a shard, the plugin safely falls back to scanning the full globally sorted hit list on every shard.
+In `coordinator` mode, each shard normally intersects the full sorted list of candidate IDs with its local Lucene points. The plugin keeps the highest score for each ID. This also works when the Elasticsearch `_id` and external ID differ or a writer supplies optional custom routing.
+
+[Partitioning is opt-in](QUERY_REFERENCE.md#optional-coordinator-partitioning). The index setting `index.external_knn.routing_id_field` must match the query's `id_field`. It declares that every document uses `Long.toString(id)` as `_id` and default routing. A wrong declaration can exclude matching documents because neither condition can be inferred from index metadata.
+
+1. `target_index` must resolve to one standard index or a single-target alias without routing overrides. Data streams, join fields, required routing, routing paths, partitioned routing and active resharding disable partitioning.
+2. `ShardPartitioner` uses `IndexRouting.fromIndexMetadata(meta).getShard(Long.toString(id), null)` to group hits by shard. It sorts and deduplicates each slice and delta-encodes IDs for transport.
+3. Each data shard verifies the index UUID, shard count, resharding state and resolved field name before using its slice. If a check fails, the shard sorts and deduplicates the full list and checks all candidates.
 
 ---
 

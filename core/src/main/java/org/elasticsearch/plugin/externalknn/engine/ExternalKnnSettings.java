@@ -85,8 +85,9 @@ public final class ExternalKnnSettings {
     );
 
     /**
-     * Global default error fallback policy ({@code true} degrades to {@code match_none} with RFC 7234
-     * {@code Warning} and {@code X-External-Knn-Degraded} headers; {@code false} fails the search).
+     * Global default error fallback policy. A backend outage degrades the clause to {@code match_none}
+     * by default. Disabling fallback fails the coordinator request or the affected shard. Elasticsearch's
+     * {@code allow_partial_search_results} controls whether a shard failure fails the whole request.
      * Can be overridden per provider or per query.
      */
     public static final Setting<Boolean> FALLBACK_ON_ERROR = Setting.boolSetting(

@@ -72,11 +72,7 @@ public final class RedisKnnDriver implements KnnDriver {
                 .get(secureSettings)
         ) {
             this.client = new AsyncRedisKnnClient(
-                context.executor(),
-                context.threadContext(),
-                context.scheduler(),
-                context.maxWorkerThreads(),
-                context.dnsPermits(),
+                context,
                 RedisDriverSettings.HOST.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 RedisDriverSettings.PORT.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),
                 RedisDriverSettings.NODES.getConcreteSettingForNamespace(providerName).get(mergedProviderSettings),

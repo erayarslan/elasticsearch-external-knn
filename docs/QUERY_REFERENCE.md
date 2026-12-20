@@ -23,7 +23,35 @@ PUT /catalog
 
 ---
 
+## Optional coordinator partitioning
+
+By default, every shard checks the same global candidate list. This works with generated document IDs, prefixed IDs, and optional custom routing. Existing indexes use this behavior after upgrading even when a query supplies `target_index`.
+
+To let the coordinator group hits by shard, set `index.external_knn.routing_id_field` when creating the index. Only use this setting if **every document** has one value for that field, uses its decimal string as `_id` (no prefix or leading zeros), and uses default routing. Elasticsearch metadata cannot verify how documents were written. Declaring the wrong field or supplying custom `routing` on writes can cause missing hits.
+
+```json
+PUT /catalog_aligned
+{
+  "settings": {
+    "number_of_shards": 3,
+    "index.external_knn.routing_id_field": "ext_id"
+  },
+  "mappings": { "properties": { "ext_id": { "type": "long" } } }
+}
+```
+
+```json
+PUT /catalog_aligned/_doc/42
+{ "ext_id": 42 }
+```
+
+Search this index with `"target_index": "catalog_aligned"` in the `external_knn` clause. The declared field must match `id_field` (default `ext_id`). Otherwise the query uses all candidates on each shard. See [partitioning checks](ARCHITECTURE.md#how-murmur3-shard-partitioning--safety-fallbacks-work) for index and alias restrictions.
+
+---
+
 ## Common `external_knn` Query Parameters
+
+The four driver guides use three-dimensional examples. When you change the embedding model, match the dimensions of the backend schema, stored vectors, and query vectors.
 
 | Parameter | Required | Default | Limits / Notes |
 |---|---|---|---|
@@ -32,12 +60,12 @@ PUT /catalog
 | `field` | Yes | — | Vector field name (`annsField` in Milvus; named vector in Qdrant unless `qdrant.using_default_vector: true`). |
 | `vector` | Yes | — | Query vector (`float[]`, `1..4096` finite values). |
 | `id_field` | No | `"ext_id"` | Indexed `long` field in Elasticsearch (and external ID field unless driver fast-path ID extraction is enabled). |
-| `k` | No | `1000` | `1..10000`. **Global top-`k`** (`<= k` total across the index) in `coordinator` mode; **per-shard local top-`k`** (`<= k` per ES shard, up to `N × k` total) in `shard` mode — see [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard). *(Vespa default `maxHits` is `400`; pass `k <= 400` or raise `maxHits` in Vespa's `default` query profile.)* |
-| `target_index` | No | `null` | ES concrete index or single-target alias for coordinator-side Murmur3 shard partitioning. |
+| `k` | No | `1000` | JSON integer from `1` to `10000`. Fractions and strings are rejected. **Global top-`k`** (`<= k` total across the index) in `coordinator` mode; **per-shard local top-`k`** (`<= k` per ES shard, up to `N × k` total) in `shard` mode — see [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard). *(Vespa default `maxHits` is `400`; pass `k <= 400` or raise `maxHits` in Vespa's `default` query profile.)* |
+| `target_index` | No | `null` | Concrete index or single-target alias for [opt-in coordinator partitioning](#optional-coordinator-partitioning). |
 | `filter` | No | `null` (`"*"` on Redis) | Backend-native pre-filter (see driver guides). Supports `{shard_id}` in `shard` mode. |
 | `metric` | No | `cosine` (Redis/Qdrant/Milvus) / omitted (Vespa) | Distance metric (`cosine`, `l2`, `ip`, `dot_product`) for Redis, Qdrant, and Milvus. Must be omitted on Vespa providers. |
 | `execution_mode` | No | Provider / cluster default (`coordinator`) | Per-query `coordinator` or `shard` override. |
-| `fallback_on_error` | No | Provider / cluster default (`true`) | Per-query graceful degradation (`true`) or fail-fast HTTP 500 (`false`). |
+| `fallback_on_error` | No | Provider / cluster default (`true`) | Use `match_none` on backend failure (`true`) or fail the coordinator request or affected shard (`false`). For strict shard searches also set [`allow_partial_search_results=false`](CONFIGURATION.md#requiring-a-complete-search). |
 | `redis` / `qdrant` / `milvus` / `vespa` | No | `null` | At most one typed driver sub-block; must match the resolved provider's `type` (see [Redis](REDIS.md#6-typed-redis-query-parameters--filter-validation), [Qdrant](QDRANT.md#6-typed-qdrant-query-parameters--filter-validation), [Milvus](MILVUS.md#6-typed-milvus-query-parameters--filter-validation), [Vespa](VESPA.md#6-typed-vespa-query-parameters--filter-validation)). |
 | `boost` / `_name` | No | `1.0` / `null` | Standard Elasticsearch query boost and named query support. |
 

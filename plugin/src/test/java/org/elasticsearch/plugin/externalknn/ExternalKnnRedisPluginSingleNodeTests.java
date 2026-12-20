@@ -25,6 +25,7 @@ import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -124,7 +125,12 @@ public class ExternalKnnRedisPluginSingleNodeTests extends ESSingleNodeTestCase 
         client().admin()
             .indices()
             .prepareCreate("catalog")
-            .setSettings(Settings.builder().put("index.number_of_shards", 3).put("index.number_of_replicas", 0))
+            .setSettings(
+                Settings.builder()
+                    .put("index.number_of_shards", 3)
+                    .put("index.number_of_replicas", 0)
+                    .put(ShardPartitioner.ROUTING_ID_FIELD.getKey(), "ext_id")
+            )
             .setMapping(mapping)
             .addAlias(new Alias("catalog_alias"))
             .get();
@@ -451,5 +457,46 @@ public class ExternalKnnRedisPluginSingleNodeTests extends ESSingleNodeTestCase 
     private void indexDoc(String id, long extId, String title, String category, double price) {
         String source = "{\"ext_id\":" + extId + ",\"title\":\"" + title + "\",\"category\":\"" + category + "\",\"price\":" + price + "}";
         client().prepareIndex("catalog").setId(id).setSource(source, XContentType.JSON).get();
+    }
+
+    public void testTargetIndexWithDifferentDocumentId() throws Exception {
+        checkTargetIndex(false);
+    }
+
+    public void testTargetIndexWithOptionalCustomRouting() throws Exception {
+        checkTargetIndex(true);
+    }
+
+    private void checkTargetIndex(boolean customRouting) throws Exception {
+        mockRedis.setHandler(args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 42L }, new float[] { 0.1f }));
+        client().admin().indices().prepareCreate("catalog")
+            .setSettings(Settings.builder().put("index.number_of_shards", 3).put("index.number_of_replicas", 0))
+            .setMapping("{\"properties\":{\"ext_id\":{\"type\":\"long\"}}}")
+            .get();
+        var meta = ShardPartitioner.resolvePartitionableIndex(getInstanceFromNode(ClusterService.class).state(), "catalog");
+        int predictedShard = ShardPartitioner.computeShardId(meta, "42");
+        int i = 0;
+        while (i < 1000 && ShardPartitioner.computeShardId(meta, "product-" + i) == predictedShard) {
+            i++;
+        }
+        assertTrue("Expected a document key on a different shard", i < 1000);
+        var index = client().prepareIndex("catalog").setSource("{\"ext_id\":42}", XContentType.JSON);
+        if (customRouting) {
+            index.setId("42").setRouting("product-" + i);
+        } else {
+            index.setId("product-" + i);
+        }
+        index.get();
+        client().admin().indices().prepareRefresh("catalog").get();
+        String json = """
+            {"query":{"external_knn":{"index":"catalog","field":"embedding","vector":[0.1,0.2],"k":1,"fallback_on_error":false %s}}}
+            """;
+        assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(json.formatted(""))), resp -> {
+            assertEquals("without target_index", 1L, resp.getHits().getTotalHits().value());
+        });
+        String targeted = json.formatted(",\"target_index\":\"catalog\"");
+        assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(targeted)), resp -> {
+            assertEquals("with target_index", 1L, resp.getHits().getTotalHits().value());
+        });
     }
 }
