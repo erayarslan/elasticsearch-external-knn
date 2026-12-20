@@ -39,9 +39,9 @@ Client ──▶ ES Coordinator (doRewrite Pass 1: registerAsyncAction ──▶
                ▼ (Pass 2: sort and deduplicate global hits, optionally group by shard)
            ExternalScoreQueryBuilder (delta-encoded IDs and optional shard offsets)
                │
-               ├──▶ ES Shard 0 ──▶ ExternalSliceQuery (BKD PointValues.intersect) ──▶ BM25 + KNN + Aggs + Rescore
-               ├──▶ ES Shard 1 ──▶ ExternalSliceQuery (BKD PointValues.intersect) ──▶ BM25 + KNN + Aggs + Rescore
-               └──▶ ES Shard N ──▶ ExternalSliceQuery (BKD PointValues.intersect) ──▶ BM25 + KNN + Aggs + Rescore
+               ├──▶ ES Shard 0 ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
+               ├──▶ ES Shard 1 ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
+               └──▶ ES Shard N ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
 ```
 
 ---
@@ -70,6 +70,14 @@ The two execution modes differ not only in network hops and routing, but also in
 | **Native Elasticsearch Equivalent** | Top-level `"knn": { "k": ... }` search section (global top-`k` phase before merging with `"query"`). | Query-DSL `"knn": { "k": ... }` inside `"query": { "bool": { "should": [...] } }` (Lucene `KnnVectorQuery` gathers `k` local hits per shard). |
 | **Effect on `hits.total`, `aggs`, `rescore` & Hybrid / ES Filters** | Downstream BM25 fusion, aggregations, `rescore`, and ES-only filters see only the **`<= k` global** vector hits. | Downstream BM25 fusion, aggregations, `rescore`, and ES-only filters see up to **`N × k`** candidates—higher candidate recall for hybrid or ES-filtered queries, and larger `hits.total` / aggregation bucket counts for the same `k`. |
 | **Choosing `k`** | Pass the exact global vector hit budget you want across the index. | Pass the per-shard candidate budget you want (keep `k` as-is to match ES `bool.should` query-DSL `knn` recall, or scale down toward `ceil(global_k / N)` for a tighter total candidate budget). |
+
+---
+
+## Merging hits and finding local documents
+
+For Redis, Qdrant and Milvus scatter-gather searches, `HitGatherer` checks that each list is ranked by descending score with lower external IDs winning ties. When the combined lists exceed `k` and have that order, a priority queue merges the best remaining hit from each shard. The first occurrence of each ID has its highest score, so merging stops at `k` distinct IDs. Unordered responses use the general ID sort and deduplication path.
+
+On each shard, `ExternalSliceQuery` narrows the candidate range to the segment bounds. A frequently searched segment can reuse a [bounded table](CONFIGURATION.md#segment-id-lookups) keyed by Lucene segment core and resolved field. The table holds sorted point IDs and document numbers, including duplicates. A full traversal must return the expected point count in nondecreasing order for the table to be used. Both lookup paths retain the highest score per matching document and skip sorting when the document numbers are already strictly increasing.
 
 ---
 

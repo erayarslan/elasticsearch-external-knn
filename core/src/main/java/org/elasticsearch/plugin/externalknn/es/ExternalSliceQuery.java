@@ -29,6 +29,8 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.ArrayUtil;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.index.IndexSettings;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -37,14 +39,22 @@ import java.util.Objects;
 /**
  * Native Lucene {@link Query} that intersects a sorted slice of non-negative {@code long} external
  * document IDs with a segment's BKD tree ({@link PointValues}), pruning cells outside the target ID
- * range via binary search and scoring matched documents with their precomputed external KNN similarity
- * scores.
+ * range via binary search. Frequently queried segments can reuse an immutable table of point IDs and
+ * doc IDs. Both paths score matches from the current query's external KNN hits.
  * <p>
  * {@link Weight#isCacheable(LeafReaderContext)} always returns {@code false} so dynamic per-query
  * external KNN hits never pollute Lucene's {@code IndicesQueryCache}.
  */
 public final class ExternalSliceQuery extends Query {
 
+    public static final Setting<Boolean> CACHE_ID_LOOKUP = Setting.boolSetting(
+        "index.external_knn.cache_id_lookup", true, Setting.Property.IndexScope
+    );
+    private static final SegmentIdLookupCache LOOKUPS = new SegmentIdLookupCache(
+        Math.min(64L << 20, Runtime.getRuntime().maxMemory() / 100)
+    );
+
+    private final boolean cacheIdLookup;
     private final String idField;
     private final long[] ids;
     private final float[] scores;
@@ -57,15 +67,16 @@ public final class ExternalSliceQuery extends Query {
     }
 
     public ExternalSliceQuery(String idField, long[] ids, float[] scores, int start, int end, float boost) {
-        this(idField, ids, scores, start, end, boost, true);
+        this(idField, ids, scores, start, end, boost, true, true);
     }
 
     /**
      * Zero-copy internal factory for pre-validated, unshared immutable slices produced by
      * {@link ExternalScoreQueryBuilder} or {@link ExternalKnnQueryBuilder}.
      */
-    static ExternalSliceQuery createTrusted(String idField, long[] ids, float[] scores, int start, int end, float boost) {
-        return new ExternalSliceQuery(idField, ids, scores, start, end, boost, false);
+    static ExternalSliceQuery createTrusted(String idField, long[] ids, float[] scores, int start, int end, IndexSettings settings) {
+        boolean cache = CACHE_ID_LOOKUP.get(settings.getSettings());
+        return new ExternalSliceQuery(idField, ids, scores, start, end, 1.0f, false, cache);
     }
 
     private ExternalSliceQuery(
@@ -75,8 +86,10 @@ public final class ExternalSliceQuery extends Query {
         int start,
         int end,
         float boost,
-        boolean defensiveCopyAndValidate
+        boolean defensiveCopyAndValidate,
+        boolean cacheIdLookup
     ) {
+        this.cacheIdLookup = cacheIdLookup;
         this.idField = Objects.requireNonNull(idField, "idField must not be null");
         Objects.requireNonNull(ids, "ids must not be null");
         Objects.requireNonNull(scores, "scores must not be null");
@@ -171,13 +184,26 @@ public final class ExternalSliceQuery extends Query {
                 }
                 long segMin = LongPoint.decodeDimension(minPacked, 0);
                 long segMax = LongPoint.decodeDimension(maxPacked, 0);
-                if (hasTargetInRange(ids, start, end, segMin, segMax) == false) {
+                int first = firstTargetInRange(ids, start, end, segMin, segMax);
+                if (first == end) {
                     return null;
                 }
 
+                int limit = end;
+                if (segMax < ids[end - 1]) {
+                    int pos = Arrays.binarySearch(ids, first, end, segMax);
+                    limit = pos >= 0 ? pos + 1 : -pos - 1;
+                }
                 final boolean needsScores = scoreMode.needsScores();
-                SegmentMatchCollector collector = new SegmentMatchCollector(ids, scores, start, end, effectiveBoost, needsScores);
-                values.intersect(collector);
+                SegmentMatchCollector collector = new SegmentMatchCollector(ids, scores, first, limit, effectiveBoost, needsScores);
+                SegmentIdLookupCache.Table table = cacheIdLookup
+                    ? LOOKUPS.get(ctx.reader().getCoreCacheHelper(), idField, values, limit - first)
+                    : null;
+                if (table != null) {
+                    collector.collectFrom(table);
+                } else {
+                    values.intersect(collector);
+                }
                 if (collector.matchCount == 0) {
                     return null;
                 }
@@ -208,23 +234,29 @@ public final class ExternalSliceQuery extends Query {
         };
     }
 
-    static boolean hasTargetInRange(long[] ids, int start, int end, long min, long max) {
-        if (start >= end || min > max) {
-            return false;
+    static int firstTargetInRange(long[] ids, int start, int end, long min, long max) {
+        if (start >= end || min > max || ids[end - 1] < min || ids[start] > max) {
+            return end;
         }
-        if (ids[end - 1] < min || ids[start] > max) {
-            return false;
+        if (ids[start] >= min) {
+            return start;
         }
         int pos = Arrays.binarySearch(ids, start, end, min);
-        if (pos >= 0) {
-            return true;
+        int first = pos >= 0 ? pos : -pos - 1;
+        return ids[first] <= max ? first : end;
+    }
+
+    private static boolean strictlyIncreasing(int[] docs, int count) {
+        for (int i = 1; i < count; i++) {
+            if (docs[i] <= docs[i - 1]) {
+                return false;
+            }
         }
-        int insertionPoint = -(pos + 1);
-        return insertionPoint < end && ids[insertionPoint] <= max;
+        return true;
     }
 
     private static int sortAndDeduplicateDocsOnly(int[] docs, int count) {
-        if (count <= 1) {
+        if (strictlyIncreasing(docs, count)) {
             return count;
         }
         Arrays.sort(docs, 0, count);
@@ -241,7 +273,7 @@ public final class ExternalSliceQuery extends Query {
     }
 
     private static int sortAndDeduplicateDocMatches(int[] docs, float[] scores, int count) {
-        if (count <= 1) {
+        if (strictlyIncreasing(docs, count)) {
             return count;
         }
         sortByDocId(docs, scores, count);
@@ -476,6 +508,17 @@ public final class ExternalSliceQuery extends Query {
                 int docID;
                 while ((docID = iterator.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
                     recordMatchWithScore(docID, score);
+                }
+            }
+        }
+
+        private void collectFrom(SegmentIdLookupCache.Table table) {
+            int pos = 0;
+            for (int i = start; i < end; i++) {
+                long id = targetIds[i];
+                pos = table.lowerBound(id, pos);
+                while (pos < table.ids().length && table.ids()[pos] == id) {
+                    recordMatch(table.docs()[pos++], i);
                 }
             }
         }

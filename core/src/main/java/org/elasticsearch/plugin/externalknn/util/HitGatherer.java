@@ -16,6 +16,8 @@
 
 package org.elasticsearch.plugin.externalknn.util;
 
+import org.apache.lucene.internal.hppc.LongHashSet;
+import org.apache.lucene.util.PriorityQueue;
 import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 
@@ -77,6 +79,10 @@ public final class HitGatherer {
             return new KnnHitList(deduped.ids(), deduped.scores(), deduped.ids().length, mergedPartialMessage);
         }
 
+        if (totalCount > k && rankedInputs(shardHits)) {
+            return mergeRanked(shardHits, nonEmptyLists, k, mergedPartialMessage);
+        }
+
         long[] mergedIds = new long[totalCount];
         float[] mergedScores = new float[totalCount];
         int offset = 0;
@@ -89,7 +95,7 @@ public final class HitGatherer {
             }
         }
 
-        ShardPartitioner.PartitionedHits deduped = ShardPartitioner.sortAndDeduplicate(mergedIds, mergedScores, totalCount);
+        ShardPartitioner.PartitionedHits deduped = ShardPartitioner.sortAndDeduplicateInPlace(mergedIds, mergedScores);
         long[] uniqueIds = deduped.ids();
         float[] uniqueScores = deduped.scores();
         int uniqueCount = uniqueIds.length;
@@ -119,18 +125,90 @@ public final class HitGatherer {
         return new KnnHitList(heapIds, heapScores, k, mergedPartialMessage);
     }
 
+    // Verify the order including ties. Drivers may return unsorted hits or use
+    // different tie breakers, in which case the general merge above is required.
+    private static boolean rankedInputs(List<KnnHitList> lists) {
+        for (KnnHitList list : lists) {
+            if (list != null && isRanked(list) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isRanked(KnnHitList hits) {
+        for (int i = 0; i < hits.size(); i++) {
+            long id = hits.ids()[i];
+            float score = hits.scores()[i];
+            if (id < 0 || Float.floatToIntBits(score) != Float.floatToIntBits(sanitizeScore(score))
+                || (i > 0 && isBetter(score, id, hits.scores()[i - 1], hits.ids()[i - 1]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static final class Cursor {
+        final KnnHitList list;
+        int index;
+
+        Cursor(KnnHitList list) {
+            this.list = list;
+        }
+
+        long id() {
+            return list.ids()[index];
+        }
+
+        float score() {
+            return list.scores()[index];
+        }
+    }
+
+    // The first occurrence of an ID has its best score. Keep only k distinct
+    // hits and one cursor per shard instead of materializing every candidate.
+    private static KnnHitList mergeRanked(List<KnnHitList> lists, int nonEmptyLists, int k, String partialMessage) {
+        PriorityQueue<Cursor> queue = new PriorityQueue<>(nonEmptyLists) {
+            @Override
+            protected boolean lessThan(Cursor a, Cursor b) {
+                return isBetter(a.score(), a.id(), b.score(), b.id());
+            }
+        };
+        for (KnnHitList list : lists) {
+            if (list != null && list.isEmpty() == false) {
+                queue.add(new Cursor(list));
+            }
+        }
+        LongHashSet seen = new LongHashSet(k);
+        long[] ids = new long[k];
+        float[] scores = new float[k];
+        int count = 0;
+        while (queue.size() > 0 && count < k) {
+            Cursor next = queue.top();
+            if (seen.add(next.id())) {
+                ids[count] = next.id();
+                scores[count++] = next.score();
+            }
+            if (++next.index == next.list.size()) {
+                queue.pop();
+            } else {
+                queue.updateTop();
+            }
+        }
+        if (count < k) {
+            ids = Arrays.copyOf(ids, count);
+            scores = Arrays.copyOf(scores, count);
+        }
+        return new KnnHitList(ids, scores, count, partialMessage);
+    }
+
     private static float sanitizeScore(float score) {
         return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
     }
 
     private static boolean isBetter(float scoreA, long idA, float scoreB, long idB) {
-        float sa = sanitizeScore(scoreA);
-        float sb = sanitizeScore(scoreB);
-        int cmp = Float.compare(sa, sb);
-        if (cmp != 0) {
-            return cmp > 0;
-        }
-        return idA < idB;
+        // Both inputs are finite and normalized before entering the heap.
+        return scoreA > scoreB || (scoreA == scoreB && idA < idB);
     }
 
     private static void siftDownMinHeap(long[] ids, float[] scores, int root, int heapSize) {
@@ -156,32 +234,25 @@ public final class HitGatherer {
 
     public static KnnHitList sortByScoreDesc(KnnHitList hits) {
         int n = hits.size();
-        if (n == 0) {
+        if (isRanked(hits)) {
             return hits;
         }
-        if (n == 1) {
-            float raw = hits.scores()[0];
-            float sanitized = sanitizeScore(raw);
-            if (Float.floatToIntBits(raw) == Float.floatToIntBits(sanitized)) {
-                return hits;
-            }
-            return new KnnHitList(new long[] { hits.ids()[0] }, new float[] { sanitized }, 1, hits.partialFailureMessage());
-        }
-        Integer[] order = new Integer[n];
-        for (int i = 0; i < n; i++) {
-            order[i] = i;
-        }
-        long[] ids = hits.ids();
-        float[] scores = hits.scores();
-        Arrays.sort(order, (a, b) -> {
-            int cmp = Float.compare(sanitizeScore(scores[b]), sanitizeScore(scores[a]));
-            return cmp != 0 ? cmp : Long.compare(ids[a], ids[b]);
-        });
-        long[] sortedIds = new long[n];
+        long[] sortedIds = Arrays.copyOf(hits.ids(), n);
         float[] sortedScores = new float[n];
         for (int i = 0; i < n; i++) {
-            sortedIds[i] = ids[order[i]];
-            sortedScores[i] = sanitizeScore(scores[order[i]]);
+            sortedScores[i] = sanitizeScore(hits.scores()[i]);
+        }
+        for (int i = (n >>> 1) - 1; i >= 0; i--) {
+            siftDownMinHeap(sortedIds, sortedScores, i, n);
+        }
+        for (int end = n - 1; end > 0; end--) {
+            long id = sortedIds[0];
+            float score = sortedScores[0];
+            sortedIds[0] = sortedIds[end];
+            sortedScores[0] = sortedScores[end];
+            sortedIds[end] = id;
+            sortedScores[end] = score;
+            siftDownMinHeap(sortedIds, sortedScores, 0, end);
         }
         return new KnnHitList(sortedIds, sortedScores, n, hits.partialFailureMessage());
     }

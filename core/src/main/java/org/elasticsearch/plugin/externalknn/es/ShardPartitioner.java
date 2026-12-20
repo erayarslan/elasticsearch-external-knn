@@ -338,20 +338,39 @@ public final class ShardPartitioner {
         if (count == 0) {
             return PartitionedHits.EMPTY;
         }
+        if (count < 0 || count > ids.length || count > scores.length) {
+            throw new IllegalArgumentException("invalid hit count [" + count + "]");
+        }
+        return sortAndDeduplicateInPlace(Arrays.copyOf(ids, count), Arrays.copyOf(scores, count));
+    }
+
+    /** Takes ownership of both arrays. Only use with private, exact-length buffers. */
+    public static PartitionedHits sortAndDeduplicateInPlace(long[] ids, float[] scores) {
+        int count = ids.length;
+        if (scores.length != count) {
+            throw new IllegalArgumentException("ids and scores must have the same length");
+        }
+        if (count == 0) {
+            return PartitionedHits.EMPTY;
+        }
+        boolean sorted = true;
         for (int i = 0; i < count; i++) {
             if (ids[i] < 0L) {
                 throw new IllegalArgumentException("ext_id must be non-negative, got [" + ids[i] + "]");
             }
+            if (i > 0 && ids[i] < ids[i - 1]) {
+                sorted = false;
+            }
         }
-        long[] copyIds = Arrays.copyOf(ids, count);
-        float[] copyScores = Arrays.copyOf(scores, count);
-        sortRangeById(copyIds, copyScores, 0, count);
-        int dedupCount = compactDeduplicated(copyIds, copyScores, 0, count, 0);
+        if (sorted == false) {
+            sortRangeById(ids, scores, 0, count);
+        }
+        int dedupCount = compactDeduplicated(ids, scores, 0, count, 0);
         if (dedupCount < count) {
-            copyIds = Arrays.copyOf(copyIds, dedupCount);
-            copyScores = Arrays.copyOf(copyScores, dedupCount);
+            ids = Arrays.copyOf(ids, dedupCount);
+            scores = Arrays.copyOf(scores, dedupCount);
         }
-        return new PartitionedHits(null, null, copyIds, copyScores);
+        return new PartitionedHits(null, null, ids, scores);
     }
 
     private static int compactDeduplicated(long[] ids, float[] scores, int sliceStart, int sliceEnd, int outPos) {

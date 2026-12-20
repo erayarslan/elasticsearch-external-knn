@@ -378,18 +378,18 @@ public class ExternalSliceQueryTests extends ESTestCase {
         }
     }
 
-    public void testHasTargetInRangeBoundaryConditions() {
+    public void testFirstTargetInRangeBoundaryConditions() {
         long[] ids = new long[] { 10L, 20L, 30L };
-        assertFalse(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 0L, 9L));
-        assertFalse(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 11L, 19L));
-        assertFalse(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 31L, 100L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 0L, 10L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 10L, 10L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 11L, 20L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 20L, 25L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 0, 3, 30L, 100L));
-        assertFalse(ExternalSliceQuery.hasTargetInRange(ids, 1, 2, 10L, 10L));
-        assertTrue(ExternalSliceQuery.hasTargetInRange(ids, 1, 2, 20L, 20L));
+        assertEquals(3, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 0L, 9L));
+        assertEquals(3, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 11L, 19L));
+        assertEquals(3, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 31L, 100L));
+        assertEquals(0, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 0L, 10L));
+        assertEquals(0, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 10L, 10L));
+        assertEquals(1, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 11L, 20L));
+        assertEquals(1, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 20L, 25L));
+        assertEquals(2, ExternalSliceQuery.firstTargetInRange(ids, 0, 3, 30L, 100L));
+        assertEquals(2, ExternalSliceQuery.firstTargetInRange(ids, 1, 2, 10L, 10L));
+        assertEquals(1, ExternalSliceQuery.firstTargetInRange(ids, 1, 2, 20L, 20L));
     }
 
     public void testLargeMatchSetHeapsortMultiValuedDedupWandBlockMaxAndExtremeBoost() throws Exception {

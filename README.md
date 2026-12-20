@@ -7,7 +7,7 @@
 - **Multi-Provider Registry:** Run Redis, Qdrant, Milvus, and Vespa side-by-side—even in the same `bool.should` query—with dynamic `PUT /_cluster/settings` hot-reload and live keystore updates.
 - **Dual Execution Modes:** Choose **`coordinator`** (async global top-`k` with optional shard partitioning) or **`shard`** (1-hop per-shard local top-`k`, up to `N × k` candidates across `N` shards).
 - **Zero Third-Party Dependencies:** Six isolated Gradle modules assembled into one verified ZIP (`external-knn-9.2.1.zip`) with least-privilege `outbound_network` entitlement only.
-- **Native Lucene BKD Intersection:** `ExternalSliceQuery` intersects sorted `long` IDs directly against Lucene `PointValues` with Block-Max WAND, full ES composability (`bool`, `aggs`, `rescore`, `sort`), and cache-safe execution.
+- **Lucene ID lookup** uses the BKD tree and reuses [bounded ID lookup tables](docs/CONFIGURATION.md#segment-id-lookups) on frequently queried segments. Queries use fresh backend scores and support Block-Max WAND, `bool`, `aggs`, `rescore`, and `sort`.
 - **Graceful degradation** lets other clauses return results during a backend outage. To fail the entire search on a shard outage, combine `"fallback_on_error": false` with [`?allow_partial_search_results=false`](docs/CONFIGURATION.md#requiring-a-complete-search).
 
 ---

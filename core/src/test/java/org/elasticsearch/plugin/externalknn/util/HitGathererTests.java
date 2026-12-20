@@ -116,4 +116,62 @@ public class HitGathererTests extends ESTestCase {
         assertArrayEquals(new long[] { 30L, 10L, 20L, 40L }, sorted.ids());
         assertArrayEquals(new float[] { 0.75f, 0.0f, 0.0f, 0.0f }, sorted.scores(), 1e-6f);
     }
+
+    public void testRankedMergeDeduplicatesAndBreaksTiesAcrossShards() {
+        var a = new KnnHitList(new long[] { 0, 0, 12, 14 }, new float[] { 1f, 0.9f, 0.7f, 0.7f }, 4, "a");
+        var b = new KnnHitList(new long[] { 0, Long.MAX_VALUE, 7, 99 }, new float[] { 1f, 0.8f, 0.7f, 0.6f }, 4, "b");
+        var hits = HitGatherer.gatherTopK(List.of(a, KnnHitList.EMPTY, b), 3);
+        assertArrayEquals(new long[] { 0, Long.MAX_VALUE, 7 }, hits.ids());
+        assertArrayEquals(new float[] { 1f, 0.8f, 0.7f }, hits.scores(), 0f);
+        assertEquals("a; b", hits.partialFailureMessage());
+        var overlap = HitGatherer.gatherTopK(List.of(a, a), 6);
+        assertEquals(3, overlap.size());
+        assertArrayEquals(new long[] { 0, 12, 14 }, overlap.ids());
+        var badTail = new KnnHitList(new long[] { 5, -2 }, new float[] { 1f, 0f }, 2);
+        expectThrows(IllegalArgumentException.class, () -> HitGatherer.gatherTopK(List.of(a, badTail), 1));
+    }
+
+    public void testRandomRankedAndUnorderedInputsMatchReference() {
+        record Hit(long id, float score) {}
+        Comparator<Hit> rank = Comparator.comparingDouble(Hit::score).reversed().thenComparingLong(Hit::id);
+        for (int iteration = 0; iteration < 100; iteration++) {
+            boolean ordered = iteration % 2 == 0;
+            int k = randomIntBetween(1, 100);
+            int shards = randomIntBetween(1, 12);
+            List<KnnHitList> inputs = new ArrayList<>();
+            Map<Long, Float> best = new HashMap<>();
+            for (int shard = 0; shard < shards; shard++) {
+                List<Hit> local = new ArrayList<>();
+                int size = randomIntBetween(0, 80);
+                for (int i = 0; i < size; i++) {
+                    long id = randomIntBetween(0, 120);
+                    float score = randomIntBetween(0, 10) / 10f;
+                    local.add(new Hit(id, score));
+                    best.merge(id, score, Math::max);
+                }
+                if (ordered) {
+                    local.sort(rank);
+                }
+                long[] ids = new long[size + 1];
+                float[] scores = new float[size + 1];
+                for (int i = 0; i < size; i++) {
+                    ids[i] = local.get(i).id();
+                    scores[i] = local.get(i).score();
+                }
+                ids[size] = -1L; // Capacity beyond the logical length must be ignored.
+                inputs.add(new KnnHitList(ids, scores, size));
+            }
+            List<Hit> expected = best.entrySet().stream()
+                .map(e -> new Hit(e.getKey(), e.getValue()))
+                .sorted(rank)
+                .limit(k)
+                .toList();
+            KnnHitList result = HitGatherer.sortByScoreDesc(HitGatherer.gatherTopK(inputs, k));
+            assertEquals(expected.size(), result.size());
+            for (int i = 0; i < result.size(); i++) {
+                assertEquals(expected.get(i).id(), result.ids()[i]);
+                assertEquals(expected.get(i).score(), result.scores()[i], 0.0f);
+            }
+        }
+    }
 }

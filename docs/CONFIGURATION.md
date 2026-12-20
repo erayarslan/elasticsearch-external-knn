@@ -19,6 +19,15 @@ Configure in `elasticsearch.yml` or dynamically via `PUT /_cluster/settings`:
 
 The static setting [`index.external_knn.routing_id_field`](QUERY_REFERENCE.md#optional-coordinator-partitioning) enables coordinator partitioning for the named ID field on eligible indexes. Leave it unset unless all documents use the decimal field value as `_id` with default routing.
 
+### Segment ID lookups
+
+Both execution modes use `index.external_knn.cache_id_lookup` (default `true`). This static index setting works independently of routing and `target_index`. Set it to `false` when creating an index to always use direct Lucene point intersections.
+
+- The plugin builds a table of external IDs and Lucene document numbers for frequently queried segment fields. The first searches use the BKD tree. One search pays the cost of reading the segment's points to build the table. Concurrent searches continue using the tree until the table is ready.
+- Each table uses 12 bytes of array storage per indexed point. All tables together can reserve up to 1% of the JVM's maximum heap or 64 MiB, whichever is smaller. Tracking is limited to 4,096 segment and field pairs. Lucene releases the reservation when the segment core closes.
+- Fields with fewer than 256 or more than 262,144 points, readers without a core cache key, and requests over the memory budget use the BKD tree directly.
+- The table stores only the mapping for immutable segment data. Each query supplies current backend hits and scores. Lucene applies the current reader's deletions, and refreshed or merged segments get their own mapping.
+
 ---
 
 ## Common Provider Settings

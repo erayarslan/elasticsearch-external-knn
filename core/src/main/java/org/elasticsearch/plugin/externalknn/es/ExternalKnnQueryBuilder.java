@@ -682,7 +682,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                         }
                         buf[count++] = val;
                     }
-                    vector = Arrays.copyOf(buf, count);
+                    vector = count == buf.length ? buf : Arrays.copyOf(buf, count);
                 } else {
                     throw new ParsingException(
                         parser.getTokenLocation(),
@@ -1365,7 +1365,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
         if (hits == null || hits.isEmpty()) {
             return new MatchNoDocsQuery("empty external_knn shard [" + shardContext.shardId() + "] result");
         }
-        return ExternalSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length, 1.0f);
+        return ExternalSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length, context.getIndexSettings());
     }
 
     private Query handleShardError(

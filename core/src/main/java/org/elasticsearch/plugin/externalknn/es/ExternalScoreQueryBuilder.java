@@ -482,7 +482,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 if (start == end) {
                     return new MatchNoDocsQuery("no external_score hits for shard [" + shardId + "]");
                 }
-                return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, start, end, 1.0f);
+                return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, start, end, context.getIndexSettings());
             }
             logger.debug(
                 "external_score index or routing mismatch (expected uuid [{}], actual [{}], expected shards [{}], "
@@ -494,9 +494,9 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 shardId
             );
             ShardPartitioner.PartitionedHits fullScan = ShardPartitioner.sortAndDeduplicate(ids, scores);
-            return ExternalSliceQuery.createTrusted(resolvedField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, 1.0f);
+            return ExternalSliceQuery.createTrusted(resolvedField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, context.getIndexSettings());
         }
-        return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, 0, ids.length, 1.0f);
+        return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, 0, ids.length, context.getIndexSettings());
     }
 
     @Override
