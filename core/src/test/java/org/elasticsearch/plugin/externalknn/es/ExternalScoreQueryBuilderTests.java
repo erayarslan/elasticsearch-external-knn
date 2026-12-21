@@ -29,11 +29,14 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
+import org.elasticsearch.index.mapper.ProvidedIdFieldMapper;
+import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.test.ESTestCase;
@@ -324,13 +327,14 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
         Query unmapped = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of()));
         assertThat(unmapped, instanceOf(MatchNoDocsQuery.class));
 
-        // Wrong field types -> QueryShardException (double, integer, unsigned_long, keyword, non-indexed long)
+        // Wrong field types -> QueryShardException (double, integer, float, text, non-indexed long, non-indexed keyword)
         for (MappedFieldType badType : new MappedFieldType[] {
             new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.DOUBLE),
             new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.INTEGER),
             new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.FLOAT),
-            new KeywordFieldMapper.KeywordFieldType("ext_id"),
-            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.LONG, false) }) {
+            new TextFieldMapper.TextFieldType("ext_id", true),
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.LONG, false),
+            new KeywordFieldMapper.KeywordFieldType("ext_id", false, true, Collections.emptyMap()) }) {
             QueryShardException ex = expectThrows(
                 QueryShardException.class,
                 () -> qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", badType)))
@@ -338,12 +342,41 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
             assertThat(ex.getMessage(), containsString("ext_id"));
         }
 
-        // Field alias resolving "ext_id" -> target "real_ext_id"
+        // Indexed keyword field -> ExternalSliceQuery with KEYWORD_TERM lookup mode
+        Query keywordQuery = qb.toQuery(
+            mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", new KeywordFieldMapper.KeywordFieldType("ext_id")))
+        );
+        assertThat(keywordQuery, instanceOf(ExternalSliceQuery.class));
+        assertThat(((ExternalSliceQuery) keywordQuery).lookupMode(), equalTo(ExternalSliceQuery.LookupMode.KEYWORD_TERM));
+        assertThat(((ExternalSliceQuery) keywordQuery).idField(), equalTo("ext_id"));
+
+        // Standard _id field -> ExternalSliceQuery with ES_ID_TERM lookup mode
+        ExternalScoreQueryBuilder idQb = new ExternalScoreQueryBuilder(
+            IdFieldMapper.NAME,
+            null,
+            null,
+            new long[] { 5L, 50L },
+            new float[] { 0.7f, 0.8f }
+        );
+        MappedFieldType standardIdType = ProvidedIdFieldMapper.NO_FIELD_DATA.fieldType();
+        Query idQuery = idQb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of(IdFieldMapper.NAME, standardIdType)));
+        assertThat(idQuery, instanceOf(ExternalSliceQuery.class));
+        assertThat(((ExternalSliceQuery) idQuery).lookupMode(), equalTo(ExternalSliceQuery.LookupMode.ES_ID_TERM));
+        assertThat(((ExternalSliceQuery) idQuery).idField(), equalTo(IdFieldMapper.NAME));
+
+        // Field alias resolving "ext_id" -> target "real_ext_id" (long and keyword)
         MappedFieldType aliasedTarget = new NumberFieldMapper.NumberFieldType("real_ext_id", NumberFieldMapper.NumberType.LONG);
         Query aliased = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", aliasedTarget)));
         assertThat(aliased, instanceOf(ExternalSliceQuery.class));
         assertThat(((ExternalSliceQuery) aliased).idField(), equalTo("real_ext_id"));
+        assertThat(((ExternalSliceQuery) aliased).lookupMode(), equalTo(ExternalSliceQuery.LookupMode.LONG_POINT));
         assertArrayEquals(new long[] { 5L, 50L, 100L }, ((ExternalSliceQuery) aliased).ids());
+
+        MappedFieldType aliasedKeywordTarget = new KeywordFieldMapper.KeywordFieldType("real_ext_id_kw");
+        Query aliasedKeyword = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", aliasedKeywordTarget)));
+        assertThat(aliasedKeyword, instanceOf(ExternalSliceQuery.class));
+        assertThat(((ExternalSliceQuery) aliasedKeyword).idField(), equalTo("real_ext_id_kw"));
+        assertThat(((ExternalSliceQuery) aliasedKeyword).lookupMode(), equalTo(ExternalSliceQuery.LookupMode.KEYWORD_TERM));
 
         // Same UUID but different local shard count (in-place split) -> falls back to full sorted scan!
         Query reshardFallback = qb.toQuery(mockExecutionContext("target-uuid", 0, 4, defaultLongFieldMap()));

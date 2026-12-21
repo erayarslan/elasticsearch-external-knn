@@ -24,8 +24,12 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
+import org.elasticsearch.index.mapper.TermBasedFieldType;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -434,25 +438,59 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
         return new ExternalScoreQueryBuilder(idField, indexUuid, shardOffsets, ids, scores).boost(boost).queryName(queryName);
     }
 
+    record ResolvedIdField(
+        String fieldName,
+        ExternalSliceQuery.LookupMode lookupMode,
+        @Nullable NamedAnalyzer keywordNormalizer
+    ) {}
+
     @Nullable
-    static String resolveLongIdField(SearchExecutionContext context, String idField, String queryName) {
+    static ResolvedIdField resolveIdField(SearchExecutionContext context, String idField, String queryName) {
         MappedFieldType fieldType = context.getFieldType(idField);
         if (fieldType == null) {
             return null;
         }
-        if (!(fieldType instanceof NumberFieldMapper.NumberFieldType nft)
-            || NumberFieldMapper.NumberType.LONG.typeName().equals(nft.typeName()) == false) {
-            throw new QueryShardException(
-                context,
-                "[" + queryName + "] field [" + idField + "] must be a mapped indexed [long] field (runtime or non-numeric fields are not supported), got ["
-                    + fieldType.typeName()
-                    + "]"
-            );
+        if (fieldType instanceof NumberFieldMapper.NumberFieldType nft
+            && NumberFieldMapper.NumberType.LONG.typeName().equals(nft.typeName())) {
+            if (nft.isIndexed() == false || nft.isSearchable() == false) {
+                throw new QueryShardException(
+                    context,
+                    "[" + queryName + "] field [" + idField + "] must be indexed with points and searchable"
+                );
+            }
+            return new ResolvedIdField(nft.name(), ExternalSliceQuery.LookupMode.LONG_POINT, null);
         }
-        if (nft.isIndexed() == false || nft.isSearchable() == false) {
-            throw new QueryShardException(context, "[" + queryName + "] field [" + idField + "] must be indexed with points and searchable");
+        if (fieldType instanceof KeywordFieldMapper.KeywordFieldType kft) {
+            if (kft.isIndexed() == false || kft.isSearchable() == false) {
+                throw new QueryShardException(
+                    context,
+                    "[" + queryName + "] keyword field [" + idField + "] must be indexed and searchable"
+                );
+            }
+            NamedAnalyzer normalizer = kft.hasNormalizer() ? kft.getTextSearchInfo().searchAnalyzer() : null;
+            return new ResolvedIdField(kft.name(), ExternalSliceQuery.LookupMode.KEYWORD_TERM, normalizer);
         }
-        return nft.name();
+        if (fieldType instanceof TermBasedFieldType tbft
+            && IdFieldMapper.NAME.equals(tbft.typeName())
+            && IdFieldMapper.NAME.equals(tbft.name())) {
+            if (tbft.isIndexed() == false || tbft.isSearchable() == false) {
+                throw new QueryShardException(
+                    context,
+                    "[" + queryName + "] field [" + idField + "] must be indexed and searchable"
+                );
+            }
+            return new ResolvedIdField(tbft.name(), ExternalSliceQuery.LookupMode.ES_ID_TERM, null);
+        }
+        throw new QueryShardException(
+            context,
+            "["
+                + queryName
+                + "] field ["
+                + idField
+                + "] must be a mapped indexed [long], [keyword], or [_id] field (runtime and other field types are not supported), got ["
+                + fieldType.typeName()
+                + "]"
+        );
     }
 
     @Override
@@ -460,7 +498,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
         if (ids.length == 0) {
             return new MatchNoDocsQuery("empty external_score query");
         }
-        String resolvedField = resolveLongIdField(context, idField, NAME);
+        ResolvedIdField resolvedField = resolveIdField(context, idField, NAME);
         if (resolvedField == null) {
             return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
         }
@@ -474,7 +512,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 && indexUuid.equals(localIndexUuid)
                 && localNumShards == shardOffsets.length - 1
                 && localMeta.getReshardingMetadata() == null
-                && ShardPartitioner.hasRoutingIdField(localMeta, resolvedField)
+                && ShardPartitioner.hasRoutingIdField(localMeta, resolvedField.fieldName())
                 && shardId >= 0
                 && shardId < shardOffsets.length - 1) {
                 int start = shardOffsets[shardId];
@@ -482,7 +520,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 if (start == end) {
                     return new MatchNoDocsQuery("no external_score hits for shard [" + shardId + "]");
                 }
-                return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, start, end, context.getIndexSettings());
+                return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, start, end);
             }
             logger.debug(
                 "external_score index or routing mismatch (expected uuid [{}], actual [{}], expected shards [{}], "
@@ -494,9 +532,15 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 shardId
             );
             ShardPartitioner.PartitionedHits fullScan = ShardPartitioner.sortAndDeduplicate(ids, scores);
-            return ExternalSliceQuery.createTrusted(resolvedField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, context.getIndexSettings());
+            return ExternalSliceQuery.createTrusted(
+                resolvedField,
+                fullScan.ids(),
+                fullScan.scores(),
+                0,
+                fullScan.ids().length
+            );
         }
-        return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, 0, ids.length, context.getIndexSettings());
+        return ExternalSliceQuery.createTrusted(resolvedField, ids, scores, 0, ids.length);
     }
 
     @Override

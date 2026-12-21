@@ -113,6 +113,7 @@ def active_scenarios(scenarios: list[str], cfg: dict) -> tuple[list[tuple[str, s
         ("4. Hybrid (", "Hybrid", "BM25+KNN"),
         ("5. Hybrid Full", "Hybrid Full", "+Aggs+Rescore"),
         ("6. Live Traffic", "Live Traffic", "Full+Writes"),
+        ("7. Heavy Hybrid", "Heavy 10s", "k=1000, 10s"),
     ]
     cats = []
     keys = []
@@ -123,6 +124,22 @@ def active_scenarios(scenarios: list[str], cfg: dict) -> tuple[list[tuple[str, s
                 keys.append(s)
                 break
     return cats, keys
+
+
+def mode_scenarios(
+    results: dict,
+    cats: list[tuple[str, str]],
+    scen_keys: list[str],
+    conc: int,
+    mode: str,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    out_cats = []
+    out_keys = []
+    for cat, s in zip(cats, scen_keys):
+        if any(lookup_result(results, s, conc, ek, mode) is not None for ek in ENGINE_KEYS):
+            out_cats.append(cat)
+            out_keys.append(s)
+    return out_cats, out_keys
 
 
 def pick_high_concurrency(results: dict) -> int:
@@ -316,14 +333,15 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
     cats, scen_keys = active_scenarios(scenarios, cfg)
     hi_c = pick_high_concurrency(results)
     labels = engine_display_labels(cfg)
-    has_coord, has_shard = detect_modes(results, scen_keys, hi_c)
+    coord_cats, coord_keys = mode_scenarios(results, cats, scen_keys, hi_c, "coord")
+    shard_cats, shard_keys = mode_scenarios(results, cats, scen_keys, hi_c, "shard")
 
-    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in scen_keys)] if has_coord else []
-    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in scen_keys)] if has_shard else []
+    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in coord_keys)] if coord_keys else []
+    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in shard_keys)] if shard_keys else []
     present_all = list(dict.fromkeys(present_coord + present_shard))
 
-    coord_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["qps"] for s in scen_keys]) for ek in present_coord]
-    shard_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["qps"] for s in scen_keys]) for ek in present_shard]
+    coord_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["qps"] for s in coord_keys]) for ek in present_coord]
+    shard_series = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["qps"] for s in shard_keys]) for ek in present_shard]
 
     all_vals = [v for _, _, vs in coord_series + shard_series for v in vs]
     y_max = nice_axis_max((max(all_vals) if all_vals else 100.0) * 1.12, 4)
@@ -335,8 +353,12 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
     matched_total = matched_cpus * es_nodes
 
     dual_mode = bool(coord_series and shard_series)
-    w = 1480 if dual_mode else 780
+    has_seven = len(coord_keys) >= 7
+    w = (1560 if has_seven else 1480) if dual_mode else (860 if has_seven else 780)
     h = 520
+    coord_pw = 790 if has_seven else 710
+    shard_pw = 710
+    shard_px = 20 + coord_pw + 20
     mode_title = "Coordinator vs. Shard Mode" if dual_mode else ("Coordinator Mode" if coord_series else "Shard Mode")
     out = svg_header(w, h, f"Production Search Throughput (QPS) at Concurrency {hi_c} — {mode_title}")
     out.append(
@@ -351,12 +373,12 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             out,
             20,
             96,
-            710,
+            coord_pw,
             382,
             "Coordinator Mode (Global Top-k)",
             f"ES Base={base_total}c vs ES Matched={matched_total}c vs External={base_total}c ES + {base_total}c Vector ({base_total * 2}c total)",
             "Throughput (QPS) — Higher is Better",
-            cats,
+            coord_cats,
             coord_series,
             y_max,
             4,
@@ -364,14 +386,14 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
         )
         draw_grouped_bar_panel(
             out,
-            750,
+            shard_px,
             96,
-            710,
+            shard_pw,
             382,
             "Shard Mode (1-Hop Shard-Local)",
-            "Each ES shard calls its aligned backend directly",
+            "Each ES shard calls its aligned backend directly (3-shard workloads)",
             "Throughput (QPS) — Higher is Better",
-            cats,
+            shard_cats,
             shard_series,
             y_max,
             4,
@@ -387,7 +409,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             "Coordinator Mode (Async Global Top-k)",
             f"ES Base={base_total}c vs ES Matched={matched_total}c vs External={base_total}c ES + {base_total}c Vector",
             "Throughput (QPS) — Higher is Better",
-            cats,
+            coord_cats,
             coord_series,
             y_max,
             4,
@@ -403,7 +425,7 @@ def generate_throughput_svg(data: dict, out_path: Path) -> None:
             "Shard Mode (1-Hop Shard-Local)",
             "Each ES shard calls its aligned backend directly",
             "Throughput (QPS) — Higher is Better",
-            cats,
+            shard_cats,
             shard_series,
             y_max,
             4,
@@ -435,28 +457,43 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     hi_c = pick_high_concurrency(results)
     labels = engine_display_labels(cfg)
     short_lbl = engine_short_labels(cfg)
-    has_coord, has_shard = detect_modes(results, scen_keys, hi_c)
+    coord_cats, coord_keys = mode_scenarios(results, cats, scen_keys, hi_c, "coord")
+    shard_cats, shard_keys = mode_scenarios(results, cats, scen_keys, hi_c, "shard")
 
-    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in scen_keys)] if has_coord else []
-    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in scen_keys)] if has_shard else []
+    present_coord = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "coord") for s in coord_keys)] if coord_keys else []
+    present_shard = [ek for ek in ENGINE_KEYS if all(lookup_result(results, s, hi_c, ek, "shard") for s in shard_keys)] if shard_keys else []
     present_all = list(dict.fromkeys(present_coord + present_shard))
 
-    p50_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p50_ms"] for s in scen_keys]) for ek in present_coord]
-    p50_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p50_ms"] for s in scen_keys]) for ek in present_shard]
-    p50_all = [v for _, _, vs in p50_coord + p50_shard for v in vs]
-    y_max_p50 = nice_axis_max((max(p50_all) if p50_all else 50.0) * 1.15, 4)
+    p50_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p50_ms"] for s in coord_keys]) for ek in present_coord]
+    p50_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p50_ms"] for s in shard_keys]) for ek in present_shard]
+    p50_coord_vals = [v for _, _, vs in p50_coord for v in vs]
+    p50_shard_vals = [v for _, _, vs in p50_shard for v in vs]
+    y_max_p50_coord = nice_axis_max((max(p50_coord_vals) if p50_coord_vals else 50.0) * 1.15, 4)
+    y_max_p50_shard = nice_axis_max((max(p50_shard_vals) if p50_shard_vals else 50.0) * 1.15, 4)
+    split_p50_scale = bool(p50_coord_vals and p50_shard_vals and max(y_max_p50_coord, y_max_p50_shard) > 2.0 * min(y_max_p50_coord, y_max_p50_shard))
+    if not split_p50_scale:
+        shared_p50 = max(y_max_p50_coord, y_max_p50_shard)
+        y_max_p50_coord = shared_p50
+        y_max_p50_shard = shared_p50
 
-    p99_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p99_ms"] for s in scen_keys]) for ek in present_coord]
-    p99_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p99_ms"] for s in scen_keys]) for ek in present_shard]
-    p99_all = [v for _, _, vs in p99_coord + p99_shard for v in vs]
-    y_max_p99 = nice_axis_max((max(p99_all) if p99_all else 100.0) * 1.12, 4)
+    p99_coord = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "coord")["p99_ms"] for s in coord_keys]) for ek in present_coord]
+    p99_shard = [(ek, COLORS[ek], [lookup_result(results, s, hi_c, ek, "shard")["p99_ms"] for s in shard_keys]) for ek in present_shard]
+    p99_coord_vals = [v for _, _, vs in p99_coord for v in vs]
+    p99_shard_vals = [v for _, _, vs in p99_shard for v in vs]
+    y_max_p99_coord = nice_axis_max((max(p99_coord_vals) if p99_coord_vals else 100.0) * 1.12, 4)
+    y_max_p99_shard = nice_axis_max((max(p99_shard_vals) if p99_shard_vals else 100.0) * 1.12, 4)
+    split_p99_scale = bool(p99_coord_vals and p99_shard_vals and max(y_max_p99_coord, y_max_p99_shard) > 2.0 * min(y_max_p99_coord, y_max_p99_shard))
+    if not split_p99_scale:
+        shared_p99 = max(y_max_p99_coord, y_max_p99_shard)
+        y_max_p99_coord = shared_p99
+        y_max_p99_shard = shared_p99
 
     base_cpus = max(1, int(cfg.get("es_processors", 2) or 2))
     search_threads = int(base_cpus * 3 / 2) + 1
     live_rate = int(cfg.get("live_write_rate", 0) or 0)
 
     # Dynamically summarize the highest-stress scenario's coordinator p99 leaders/trailers
-    stress_scen = scen_keys[-1] if scen_keys else ""
+    stress_scen = coord_keys[-1] if coord_keys else ""
     coord_p99_sub = "Lower tail latency under concurrent load"
     if present_coord and stress_scen:
         stress_pairs = sorted(
@@ -465,12 +502,16 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
         )
         best = " & ".join(f"{name} ({val:.0f}ms)" for val, name in stress_pairs[:2])
         worst = stress_pairs[-1]
-        stress_name = cats[-1][0] if cats else stress_scen
+        stress_name = coord_cats[-1][0] if coord_cats else stress_scen
         coord_p99_sub = f"{stress_name} p99 — {best} vs highest {worst[1]} ({worst[0]:.0f}ms)"
 
     dual_mode = bool(p50_coord and p50_shard)
-    w = 1480 if dual_mode else 780
+    has_seven = len(coord_keys) >= 7
+    w = (1560 if has_seven else 1480) if dual_mode else (860 if has_seven else 780)
     h = 845
+    coord_pw = 790 if has_seven else 710
+    shard_pw = 710
+    shard_px = 20 + coord_pw + 20
     out = svg_header(w, h, f"Production Latency Comparison (p50 & p99 ms at Concurrency {hi_c})")
     out.append(
         f'  <text x="{w/2:.1f}" y="34" text-anchor="middle" class="title">Production Latency (p50 &amp; p99 ms at Concurrency {hi_c}) — Lower is Better</text>'
@@ -497,33 +538,39 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     draw_legend(out, w / 2.0, 78, [(labels[ek], COLORS[ek]) for ek in present_all])
 
     if dual_mode:
+        shard_p50_sub = f"Blocking shard RPC competes for ES search pool ({search_threads} threads/node at {base_cpus} CPU/node)"
+        if split_p50_scale:
+            shard_p50_sub += f" · independent 0–{y_max_p50_shard:.0f} ms scale"
+        shard_p99_sub = "Each shard queries its aligned backend for up to k local hits (3-shard workloads)"
+        if split_p99_scale:
+            shard_p99_sub += f" · independent 0–{y_max_p99_shard:.0f} ms scale"
         draw_grouped_bar_panel(
             out,
             20,
             96,
-            710,
+            coord_pw,
             342,
             f"Coordinator Mode — Median Latency p50 (Concurrency {hi_c})",
             "Async non-blocking rewrite keeps ES search threads free under high concurrency",
             "p50 Latency (ms) — Lower is Better",
-            cats,
+            coord_cats,
             p50_coord,
-            y_max_p50,
+            y_max_p50_coord,
             4,
             "{:.0f}",
         )
         draw_grouped_bar_panel(
             out,
-            750,
+            shard_px,
             96,
-            710,
+            shard_pw,
             342,
             f"Shard Mode — Median Latency p50 (Concurrency {hi_c})",
-            f"Blocking shard RPC competes for ES search pool ({search_threads} threads/node at {base_cpus} CPU/node)",
+            shard_p50_sub,
             "p50 Latency (ms) — Lower is Better",
-            cats,
+            shard_cats,
             p50_shard,
-            y_max_p50,
+            y_max_p50_shard,
             4,
             "{:.0f}",
         )
@@ -531,29 +578,29 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
             out,
             20,
             458,
-            710,
+            coord_pw,
             342,
             f"Coordinator Mode — Tail Latency p99 (Concurrency {hi_c})",
             coord_p99_sub,
             "p99 Latency (ms) — Lower is Better",
-            cats,
+            coord_cats,
             p99_coord,
-            y_max_p99,
+            y_max_p99_coord,
             4,
             "{:.0f}",
         )
         draw_grouped_bar_panel(
             out,
-            750,
+            shard_px,
             458,
-            710,
+            shard_pw,
             342,
             f"Shard Mode — Tail Latency p99 (Concurrency {hi_c})",
-            "Each shard queries its aligned backend for up to k local hits",
+            shard_p99_sub,
             "p99 Latency (ms) — Lower is Better",
-            cats,
+            shard_cats,
             p99_shard,
-            y_max_p99,
+            y_max_p99_shard,
             4,
             "{:.0f}",
         )
@@ -569,9 +616,9 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
             f"{mode_lbl} — Median Latency p50 (Concurrency {hi_c})",
             "Median end-to-end Elasticsearch HTTP search latency",
             "p50 Latency (ms) — Lower is Better",
-            cats,
+            coord_cats if is_coord else shard_cats,
             p50_coord if is_coord else p50_shard,
-            y_max_p50,
+            y_max_p50_coord if is_coord else y_max_p50_shard,
             4,
             "{:.0f}",
         )
@@ -584,9 +631,9 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
             f"{mode_lbl} — Tail Latency p99 (Concurrency {hi_c})",
             coord_p99_sub if is_coord else f"Tail latency at concurrency {hi_c}",
             "p99 Latency (ms) — Lower is Better",
-            cats,
+            coord_cats if is_coord else shard_cats,
             p99_coord if is_coord else p99_shard,
-            y_max_p99,
+            y_max_p99_coord if is_coord else y_max_p99_shard,
             4,
             "{:.0f}",
         )
@@ -594,7 +641,7 @@ def generate_latency_svg(data: dict, out_path: Path) -> None:
     proto_lbl = "HTTPS/H2" if cfg.get("tls_enabled") else "HTTP"
     milvus_proto_lbl = "HTTPS" if cfg.get("tls_enabled") else "HTTP"
     vespa_enc = cfg.get("vespa_vector_encoding", "hex")
-    foot_items = ["Lucene segment ID lookups"]
+    foot_items = ["Native _id TermsEnum lookups"]
     if cfg.get("redis_masters", 0) > 0:
         foot_items.append("binary/$vec (Redis AOF TCP)")
     if cfg.get("qdrant_nodes", 0) > 0:
@@ -783,7 +830,7 @@ def generate_footprint_and_modes_svg(data: dict, out_path: Path) -> None:
     if es_m_idx_s > 0:
         idx_rows.append((f"ES Matched {matched_c}c HNSW Build", es_m_idx_s, max_es_idx, COLORS["es_matched"], f"{es_m_idx_s:.1f} s"))
     if ext_idx_s > 0:
-        idx_rows.append(("ES external_knn (text+id)", ext_idx_s, max_es_idx, COLORS["offload"], f"{ext_idx_s:.1f} s"))
+        idx_rows.append(("ES external_knn (text+_id)", ext_idx_s, max_es_idx, COLORS["offload"], f"{ext_idx_s:.1f} s"))
     if idx_rows:
         idx_badge = f"{idx_speedup:.1f}x Faster ES" if idx_speedup > 0 else f"{max_es_idx:.1f} s"
         hbar_section(py + 148, f"Elasticsearch Bulk Indexing ({cfg['docs']:,} × {cfg['dims']}d)", idx_badge, COLORS["offload"], idx_rows)

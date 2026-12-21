@@ -22,7 +22,10 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.model.KnnSearchRequest;
 import org.elasticsearch.plugin.externalknn.spi.BackendProtocolException;
+import org.elasticsearch.plugin.externalknn.spi.DriverContext;
+import org.elasticsearch.plugin.externalknn.spi.DriverQueryValidationException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -329,5 +332,31 @@ public class MilvusCodecTests extends ESTestCase {
         assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.COSINE, Double.NaN), equalTo(0.0f));
         assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.L2, Double.POSITIVE_INFINITY), equalTo(0.0f));
         assertThat(MilvusScoreConverter.toElasticsearchScore(DistanceMetric.IP, Double.NEGATIVE_INFINITY), equalTo(0.0f));
+
+        // Dotted keyword subfield id_field (e.g. ext_id.keyword) and _id allowed when id_from_primary_key=true,
+        // while dotted id_field is still rejected when id_from_primary_key=false
+        Settings milvusPkSettings = Settings.builder()
+            .putList("external_knn.providers.m1.endpoints", "http://127.0.0.1:19530")
+            .put("external_knn.providers.m1.id_from_primary_key", true)
+            .build();
+        try (
+            MilvusKnnDriver driver = new MilvusKnnDriver(
+                "m1",
+                milvusPkSettings,
+                Settings.EMPTY,
+                new DriverContext(Runnable::run, null, null, 4, null)
+            )
+        ) {
+            driver.validateRequest(new KnnSearchRequest("col_1", "emb", new float[] { 1f }, "ext_id.keyword", 5, null, null, null), false);
+            driver.validateRequest(new KnnSearchRequest("col_1", "emb", new float[] { 1f }, "_id", 5, null, null, null), false);
+            MilvusQueryOptions scalarModeOpts = new MilvusQueryOptions(null, null, null, null, null, null, null, false);
+            expectThrows(
+                DriverQueryValidationException.class,
+                () -> driver.validateRequest(
+                    new KnnSearchRequest("col_1", "emb", new float[] { 1f }, "ext_id.keyword", 5, null, null, scalarModeOpts),
+                    false
+                )
+            );
+        }
     }
 }

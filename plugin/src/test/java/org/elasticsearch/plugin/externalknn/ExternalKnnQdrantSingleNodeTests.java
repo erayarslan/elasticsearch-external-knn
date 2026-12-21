@@ -46,6 +46,8 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 
 import java.util.Collection;
 import java.util.List;
@@ -69,15 +71,15 @@ import static org.hamcrest.Matchers.equalTo;
 @ThreadLeakFilters(defaultFilters = true, filters = ForkJoinCommonPoolThreadFilter.class)
 public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
 
-    private final MockQdrantServer[] qdrantShards = new MockQdrantServer[3];
-    private final AtomicBoolean failAll = new AtomicBoolean(false);
-    private final AtomicBoolean failShard1 = new AtomicBoolean(false);
-    private final AtomicBoolean payloadIdMode = new AtomicBoolean(false);
-    private final AtomicReference<String> requiredApiKey = new AtomicReference<>(null);
-    private final long[] shardRepresentativeId = new long[3];
+    private static final MockQdrantServer[] qdrantShards = new MockQdrantServer[3];
+    private static final AtomicBoolean failAll = new AtomicBoolean(false);
+    private static final AtomicBoolean failShard1 = new AtomicBoolean(false);
+    private static final AtomicBoolean payloadIdMode = new AtomicBoolean(false);
+    private static final AtomicReference<String> requiredApiKey = new AtomicReference<>(null);
+    private static final long[] shardRepresentativeId = new long[3];
 
-    @Override
-    public void setUp() throws Exception {
+    @BeforeClass
+    public static void startQdrantShards() throws Exception {
         for (int s = 0; s < 3; s++) {
             final int shardIdx = s;
             qdrantShards[s] = MockQdrantServer.http(req -> {
@@ -109,20 +111,29 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
                 );
             });
         }
-        super.setUp();
+    }
+
+    @AfterClass
+    public static void stopQdrantShards() {
+        for (int s = 0; s < 3; s++) {
+            if (qdrantShards[s] != null) {
+                qdrantShards[s].close();
+                qdrantShards[s] = null;
+            }
+        }
     }
 
     @Override
-    public void tearDown() throws Exception {
-        try {
-            super.tearDown();
-        } finally {
-            for (int s = 0; s < 3; s++) {
-                if (qdrantShards[s] != null) {
-                    qdrantShards[s].close();
-                }
-            }
+    public void setUp() throws Exception {
+        failAll.set(false);
+        failShard1.set(false);
+        payloadIdMode.set(false);
+        requiredApiKey.set(null);
+        for (int s = 0; s < 3; s++) {
+            shardRepresentativeId[s] = 0L;
+            qdrantShards[s].resetRecorded();
         }
+        super.setUp();
     }
 
     @Override
@@ -441,6 +452,176 @@ public class ExternalKnnQdrantSingleNodeTests extends ESSingleNodeTestCase {
             plugin.reload(Settings.builder().setSecureSettings(clearKey).build());
             clearKey.close();
         }
+    }
+
+    public void testKeywordAndEsIdTermsEnumEndToEndCoordinatorAndShardModes() throws Exception {
+        // 1. Index mapped with ext_id as keyword (plus routing_id_field) — zero LongPoint / BKD tree!
+        client().admin()
+            .indices()
+            .prepareCreate("catalog_kw")
+            .setSettings(
+                Settings.builder()
+                    .put("index.number_of_shards", 3)
+                    .put("index.number_of_replicas", 0)
+                    .put("index.external_knn.routing_id_field", "ext_id")
+            )
+            .setMapping("{\"properties\":{\"ext_id\":{\"type\":\"keyword\"},\"title\":{\"type\":\"text\"}}}")
+            .get();
+
+        // 2. Index with NO ext_id field at all — resolves directly against Elasticsearch _id via TermsEnum!
+        client().admin()
+            .indices()
+            .prepareCreate("catalog_id_only")
+            .setSettings(
+                Settings.builder()
+                    .put("index.number_of_shards", 3)
+                    .put("index.number_of_replicas", 0)
+                    .put("index.external_knn.routing_id_field", "_id")
+            )
+            .setMapping("{\"properties\":{\"title\":{\"type\":\"text\"}}}")
+            .get();
+
+        IndexMetadata kwMeta = ShardPartitioner.resolvePartitionableIndex(
+            node().injector().getInstance(org.elasticsearch.cluster.service.ClusterService.class).state(),
+            "catalog_kw"
+        );
+        for (int s = 0; s < 3; s++) {
+            shardRepresentativeId[s] = 0L;
+        }
+        for (long id = 1; id < 200; id++) {
+            int shard = ShardPartitioner.computeShardId(kwMeta, Long.toString(id));
+            if (shardRepresentativeId[shard] == 0L) {
+                shardRepresentativeId[shard] = id;
+                client().prepareIndex("catalog_kw")
+                    .setId(Long.toString(id))
+                    .setSource("ext_id", Long.toString(id), "title", "keyword headphones shard " + shard)
+                    .get();
+                client().prepareIndex("catalog_id_only")
+                    .setId(Long.toString(id))
+                    .setSource("title", "id-only headphones shard " + shard)
+                    .get();
+            }
+            if (shardRepresentativeId[0] > 0 && shardRepresentativeId[1] > 0 && shardRepresentativeId[2] > 0) {
+                break;
+            }
+        }
+        client().admin().indices().prepareRefresh("catalog_kw", "catalog_id_only").get();
+
+        // Keyword ext_id: coordinator mode (partitioned) + shard mode + size:0 (COMPLETE_NO_SCORES)
+        String kwCoordJson = """
+            {
+              "size": 10,
+              "explain": true,
+              "query": {
+                "external_knn": {
+                  "provider": "qdrant_main",
+                  "index": "bench_qdrant",
+                  "field": "embedding",
+                  "vector": [0.6, 0.8],
+                  "id_field": "ext_id",
+                  "k": 10,
+                  "target_index": "catalog_kw",
+                  "metric": "cosine",
+                  "fallback_on_error": false,
+                  "execution_mode": "coordinator",
+                  "qdrant": { "id_from_point_id": true }
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog_kw").setSource(parseSource(kwCoordJson)), resp -> {
+            assertThat(resp.getHits().getHits().length, equalTo(3));
+            assertThat(Long.parseLong(resp.getHits().getAt(0).getId()), equalTo(shardRepresentativeId[0]));
+            assertThat((double) resp.getHits().getAt(0).getScore(), closeTo((1.0d + 0.96d) / 2.0d, 1e-5));
+            assertThat((double) resp.getHits().getAt(1).getScore(), closeTo((1.0d + 0.78d) / 2.0d, 1e-5));
+            assertThat((double) resp.getHits().getAt(2).getScore(), closeTo((1.0d + 0.60d) / 2.0d, 1e-5));
+        });
+
+        String kwShardJson = """
+            {
+              "size": 10,
+              "query": {
+                "external_knn": {
+                  "provider": "qdrant_main",
+                  "index": "bench_qdrant",
+                  "field": "embedding",
+                  "vector": [0.6, 0.8],
+                  "id_field": "ext_id",
+                  "k": 10,
+                  "metric": "cosine",
+                  "fallback_on_error": false,
+                  "execution_mode": "shard",
+                  "qdrant": { "id_from_point_id": true }
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog_kw").setSource(parseSource(kwShardJson)), resp -> {
+            assertThat(resp.getHits().getHits().length, equalTo(3));
+            assertThat(Long.parseLong(resp.getHits().getAt(0).getId()), equalTo(shardRepresentativeId[0]));
+        });
+        assertResponse(client().prepareSearch("catalog_kw").setSource(parseSource(kwShardJson).size(0)), resp -> {
+            assertThat(resp.getHits().getTotalHits().value(), equalTo(3L));
+        });
+
+        // Native _id field (zero ext_id field in ES mapping): coordinator mode + shard mode + live delete
+        String idCoordJson = """
+            {
+              "size": 10,
+              "query": {
+                "external_knn": {
+                  "provider": "qdrant_main",
+                  "index": "bench_qdrant",
+                  "field": "embedding",
+                  "vector": [0.6, 0.8],
+                  "id_field": "_id",
+                  "k": 10,
+                  "target_index": "catalog_id_only",
+                  "metric": "cosine",
+                  "fallback_on_error": false,
+                  "execution_mode": "coordinator",
+                  "qdrant": { "id_from_point_id": true }
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog_id_only").setSource(parseSource(idCoordJson)), resp -> {
+            assertThat(resp.getHits().getHits().length, equalTo(3));
+            assertThat(Long.parseLong(resp.getHits().getAt(0).getId()), equalTo(shardRepresentativeId[0]));
+            assertThat((double) resp.getHits().getAt(0).getScore(), closeTo((1.0d + 0.96d) / 2.0d, 1e-5));
+        });
+
+        String idShardJson = """
+            {
+              "size": 10,
+              "query": {
+                "external_knn": {
+                  "provider": "qdrant_main",
+                  "index": "bench_qdrant",
+                  "field": "embedding",
+                  "vector": [0.6, 0.8],
+                  "id_field": "_id",
+                  "k": 10,
+                  "metric": "cosine",
+                  "fallback_on_error": false,
+                  "execution_mode": "shard",
+                  "qdrant": { "id_from_point_id": true }
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog_id_only").setSource(parseSource(idShardJson)), resp -> {
+            assertThat(resp.getHits().getHits().length, equalTo(3));
+        });
+
+        // Delete shard 0's document -> _id TermsEnum must immediately respect liveDocs!
+        client().prepareDelete("catalog_id_only", Long.toString(shardRepresentativeId[0])).get();
+        client().admin().indices().prepareRefresh("catalog_id_only").get();
+        assertResponse(client().prepareSearch("catalog_id_only").setSource(parseSource(idCoordJson)), resp -> {
+            assertThat(resp.getHits().getHits().length, equalTo(2));
+            assertThat(Long.parseLong(resp.getHits().getAt(0).getId()), equalTo(shardRepresentativeId[1]));
+            assertThat((double) resp.getHits().getAt(0).getScore(), closeTo((1.0d + 0.78d) / 2.0d, 1e-5));
+        });
     }
 
     private Map<String, List<String>> executeCapturingHeaders(SearchSourceBuilder source, long expectedTotalHits) throws Exception {

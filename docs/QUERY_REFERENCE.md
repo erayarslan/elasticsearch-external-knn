@@ -4,7 +4,7 @@
 
 ## Elasticsearch Index Mapping
 
-All four drivers intersect against the exact same indexed `long` field (`ext_id` by default)—no `dense_vector` field is stored in Elasticsearch:
+All four drivers resolve external non-negative integer IDs against an indexed Elasticsearch `long` field (`ext_id` by default), an indexed `keyword` field (decimal string values, including normalizers and multi-fields like `ext_id.keyword`), or Elasticsearch's native `_id` field directly—no `dense_vector` field is stored in Elasticsearch:
 
 ```json
 PUT /catalog
@@ -20,6 +20,8 @@ PUT /catalog
   }
 }
 ```
+
+> **Tip (`keyword` / `_id`):** Mapping `ext_id` as `keyword`—or setting `"id_field": "_id"` when using backend native IDs (Qdrant `id_from_point_id: true`, Milvus `id_from_primary_key: true`, Redis `key_id_prefix`, or Vespa `id_from_document_id: true` / `vespa.id_field` + `id_from_match_features: true`)—uses Lucene's inverted `TermsEnum.seekExact` directly with zero extra heap cache on segments of any size.
 
 ---
 
@@ -59,7 +61,7 @@ The four driver guides use three-dimensional examples. When you change the embed
 | `index` | Yes | — | External index (Redis), collection (Qdrant/Milvus), or schema (Vespa; also supports `"*"`). Supports `{shard_id}` in `shard` mode. |
 | `field` | Yes | — | Vector field name (`annsField` in Milvus; named vector in Qdrant unless `qdrant.using_default_vector: true`). |
 | `vector` | Yes | — | Query vector (`float[]`, `1..4096` finite values). |
-| `id_field` | No | `"ext_id"` | Indexed `long` field in Elasticsearch (and external ID field unless driver fast-path ID extraction is enabled). |
+| `id_field` | No | `"ext_id"` | Indexed `long`, `keyword`, or native `_id` field in Elasticsearch (also used as the external backend field name unless driver-side ID extraction such as `id_from_point_id`, `id_from_primary_key`, `key_id_prefix`, `id_from_document_id`, or `vespa.id_field` is configured). |
 | `k` | No | `1000` | JSON integer from `1` to `10000`. Fractions and strings are rejected. **Global top-`k`** (`<= k` total across the index) in `coordinator` mode; **per-shard local top-`k`** (`<= k` per ES shard, up to `N × k` total) in `shard` mode — see [Global vs. Per-Shard Local Top-`k`](ARCHITECTURE.md#global-top-k-coordinator-vs-per-shard-local-top-k-shard). *(Vespa default `maxHits` is `400`; pass `k <= 400` or raise `maxHits` in Vespa's `default` query profile.)* |
 | `target_index` | No | `null` | Concrete index or single-target alias for [opt-in coordinator partitioning](#optional-coordinator-partitioning). |
 | `filter` | No | `null` (`"*"` on Redis) | Backend-native pre-filter (see driver guides). Supports `{shard_id}` in `shard` mode. |

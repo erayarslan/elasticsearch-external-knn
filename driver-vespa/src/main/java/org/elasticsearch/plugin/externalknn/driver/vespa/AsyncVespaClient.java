@@ -473,6 +473,7 @@ public final class AsyncVespaClient implements AutoCloseable {
         try {
             String effectiveProfile = options.rankingProfile() != null ? options.rankingProfile() : cfg.rankingProfile();
             String effectiveTensor = options.queryTensor() != null ? options.queryTensor() : cfg.queryTensor();
+            String effectiveIdField = options.idField() != null ? options.idField() : idField;
             boolean idFromDocumentId = Boolean.TRUE.equals(options.idFromDocumentId());
             boolean idFromMatchFeatures = Boolean.TRUE.equals(options.idFromMatchFeatures());
             // When id_from_match_features is enabled and query-level summary is unset, omit
@@ -490,7 +491,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 schema,
                 vectorField,
                 vector,
-                idField,
+                effectiveIdField,
                 k,
                 effectiveTensor,
                 filter,

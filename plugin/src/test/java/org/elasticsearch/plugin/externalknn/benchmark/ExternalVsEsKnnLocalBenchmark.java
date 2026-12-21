@@ -107,7 +107,7 @@ import javax.net.ssl.TrustManagerFactory;
  *       multi-segment by default or single forced-merged segment with {@code --force-merge}) queried via
  *       ES {@code knn} query ({@code num_candidates=ef_search}).</li>
  *   <li><b>Elasticsearch + {@code external_knn} Redis Driver ({@code redis_knn})</b>:
- *       Vector-less ES index ({@code ext_id: long} + lexical/filter fields) paired with RediSearch HNSW
+ *       Vector-less ES index (native {@code _id} + lexical/filter fields) paired with RediSearch HNSW
  *       ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE}, durable AOF {@code everysec}, identical {@code M},
  *       {@code EF_CONSTRUCTION}, {@code EF_RUNTIME=ef_search}, {@code key_id_prefix="doc:"}, automatic
  *       {@code hybrid_policy} by default).</li>
@@ -132,6 +132,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
 
     private static final String ES_KNN_INDEX = "bench_es_knn";
     private static final String EXT_KNN_INDEX = "bench_ext_knn";
+    private static final String ES_KNN_10S_INDEX = "bench_es_knn_10s";
+    private static final String EXT_KNN_10S_INDEX = "bench_ext_knn_10s";
+    private static final int HEAVY_HYBRID_SHARDS = 10;
+    private static final int HEAVY_HYBRID_K = 1000;
+    private static final int HEAVY_HYBRID_RESCORE_WINDOW = 1000;
+    private static final int HEAVY_HYBRID_SIZE = 20;
     private static final String REDIS_FT_INDEX = "redis_bench";
     private static final String VESPA_NAMESPACE = "bench";
     private static final String VESPA_SCHEMA = "bench_doc";
@@ -1232,6 +1238,113 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 }
             }
 
+            // 9b. Scenario 7 (read-only, run before Live Traffic mutates backends): dedicated 10-shard ES index,
+            // coordinator mode, k=1000, 10% category pre-filter, BM25 + aggs + rescore(window=1000), size=20
+            List<LatencyStats> heavyResults = new ArrayList<>();
+            if (cfg.enableCoordinator()) {
+                int heavyK = Math.min(HEAVY_HYBRID_K, cfg.docs());
+                int heavyEf = Math.max(cfg.efSearch(), heavyK);
+                int heavyRescoreWindow = Math.min(HEAVY_HYBRID_RESCORE_WINDOW, cfg.docs());
+                int heavySize = Math.min(HEAVY_HYBRID_SIZE, cfg.docs());
+                String s7 = String.format(
+                    Locale.ROOT,
+                    "7. Heavy Hybrid 10s (k=%d, 10%% filter, rescore=%d, size=%d)",
+                    heavyK,
+                    heavyRescoreWindow,
+                    heavySize
+                );
+
+                String redisFilter10Pct = "@category:{cat_0}";
+                String vespaFilter10Pct = "category contains \"cat_0\"";
+                String qdrantFilter10Pct = "{\"must\":[{\"key\":\"category\",\"match\":{\"value\":\"cat_0\"}}]}";
+                String milvusFilter10Pct = "category == \"cat_0\"";
+
+                String es10sSearchPath = "/" + ES_KNN_10S_INDEX + "/_search";
+                String ext10sSearchPath = "/" + EXT_KNN_10S_INDEX + "/_search";
+                List<EngineRunSpec> heavySpecs = new ArrayList<>(5);
+                if (cfg.enableEs()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s7, buildEsHeavyHybridPayloads(data, heavyK, heavyEf, heavyRescoreWindow, heavySize));
+                    heavySpecs.add(new EngineRunSpec(cfg.label("es", false), es10sSearchPath, p));
+                }
+                if (cfg.enableRedis()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(
+                        s7,
+                        buildRedisHeavyHybridPayloads(
+                            data,
+                            heavyK,
+                            heavyEf,
+                            redisFilter10Pct,
+                            cfg.redisHybridPolicy(),
+                            heavyRescoreWindow,
+                            heavySize
+                        )
+                    );
+                    heavySpecs.add(new EngineRunSpec(cfg.label("redis", false), ext10sSearchPath, p));
+                }
+                if (cfg.enableVespa()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(
+                        s7,
+                        buildVespaHeavyHybridPayloads(
+                            data,
+                            heavyK,
+                            heavyEf,
+                            vespaFilter10Pct,
+                            cfg.vespaVectorEncoding(),
+                            vespaCoordIndex,
+                            heavyRescoreWindow,
+                            heavySize
+                        )
+                    );
+                    heavySpecs.add(new EngineRunSpec(cfg.label("vespa", false), ext10sSearchPath, p));
+                }
+                if (cfg.enableQdrant()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s7, buildQdrantHeavyHybridPayloads(data, heavyK, heavyEf, qdrantFilter10Pct, heavyRescoreWindow, heavySize));
+                    heavySpecs.add(new EngineRunSpec(cfg.label("qdrant", false), ext10sSearchPath, p));
+                }
+                if (cfg.enableMilvus()) {
+                    Map<String, String[]> p = new LinkedHashMap<>();
+                    p.put(s7, buildMilvusHeavyHybridPayloads(data, heavyK, heavyEf, milvusFilter10Pct, heavyRescoreWindow, heavySize));
+                    heavySpecs.add(new EngineRunSpec(cfg.label("milvus", false), ext10sSearchPath, p));
+                }
+
+                if (cfg.skipIndex() == false) {
+                    populateHeavyHybrid10ShardIndices(http, esUrls, cfg, data);
+                }
+                try {
+                    verifyHeavyHybridSanity(http, esUrls, heavySpecs, s7, data, heavySize);
+                    int heavyWarmup = cfg.warmupIters() > 0 ? Math.max(cfg.warmupIters(), 50) : 0;
+                    for (EngineRunSpec spec : heavySpecs) {
+                        runWorkload(http, esUrls, spec.searchPath(), spec.payloads().get(s7), 4, heavyWarmup, spec.label());
+                    }
+                    for (int conc : cfg.concurrencies()) {
+                        int iters = conc == 1 ? Math.min(cfg.measureIters(), 200) : cfg.measureIters();
+                        for (EngineRunSpec spec : heavySpecs) {
+                            heavyResults.add(
+                                measureWorkload(
+                                    s7,
+                                    spec.label(),
+                                    http,
+                                    esUrls,
+                                    spec.searchPath(),
+                                    spec.payloads().get(s7),
+                                    conc,
+                                    iters,
+                                    0.0
+                                )
+                            );
+                        }
+                    }
+                } finally {
+                    if (cfg.skipIndex() == false) {
+                        cleanupHeavyHybrid10ShardIndices(http, primaryEsUrl, cfg);
+                    }
+                }
+            }
+
             // 10. Run Scenario 6: Live Traffic (Hybrid Full + concurrent background upserts into ES + external backend)
             double liveWriteAchievedWps = 0.0;
             if (s6 != null) {
@@ -1279,6 +1392,8 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     );
                 }
             }
+
+            results.addAll(heavyResults);
 
             printComparisonTable(cfg, results);
 
@@ -1329,7 +1444,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .put("external_knn.providers.redis.type", "redis")
                 .put("external_knn.providers.redis.host", firstRedis.host())
                 .put("external_knn.providers.redis.port", firstRedis.port())
-                .put("external_knn.providers.redis.timeout", "5s")
+                .put("external_knn.providers.redis.timeout", "15s")
                 .put("external_knn.providers.redis.channels_per_node", cfg.channelsPerNode())
                 .put("external_knn.providers.redis.max_in_flight_per_channel", 256)
                 .put("external_knn.providers.redis.max_connections", Math.max(16, cfg.channelsPerNode() * 2))
@@ -1348,7 +1463,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             builder.put("external_knn.providers.vespa.type", "vespa")
                 .putList("external_knn.providers.vespa.endpoints", cfg.vespaUrls())
                 .put("external_knn.providers.vespa.http_version", "http2")
-                .put("external_knn.providers.vespa.timeout", "5s")
+                .put("external_knn.providers.vespa.timeout", "15s")
                 .put("external_knn.providers.vespa.connect_timeout", "5s")
                 .put("external_knn.providers.vespa.max_concurrent_requests", 256)
                 .put("external_knn.providers.vespa.ranking_profile", VESPA_RANK_PROFILE)
@@ -1367,7 +1482,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             builder.put("external_knn.providers.qdrant.type", "qdrant")
                 .putList("external_knn.providers.qdrant.endpoints", cfg.qdrantUrls())
                 .put("external_knn.providers.qdrant.http_version", "http2")
-                .put("external_knn.providers.qdrant.timeout", "5s")
+                .put("external_knn.providers.qdrant.timeout", "15s")
                 .put("external_knn.providers.qdrant.connect_timeout", "5s")
                 .put("external_knn.providers.qdrant.max_concurrent_requests", 256)
                 .put("external_knn.providers.qdrant.scatter_gather", cfg.qdrantUrls().size() > 1)
@@ -1383,7 +1498,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             builder.put("external_knn.providers.milvus.type", "milvus")
                 .putList("external_knn.providers.milvus.endpoints", cfg.milvusUrls())
                 .put("external_knn.providers.milvus.http_version", "http2")
-                .put("external_knn.providers.milvus.timeout", "5s")
+                .put("external_knn.providers.milvus.timeout", "15s")
                 .put("external_knn.providers.milvus.connect_timeout", "5s")
                 .put("external_knn.providers.milvus.max_concurrent_requests", 256)
                 .put("external_knn.providers.milvus.scatter_gather", cfg.milvusUrls().size() > 1)
@@ -1514,7 +1629,6 @@ public final class ExternalVsEsKnnLocalBenchmark {
                   },
                   "mappings": {
                     "properties": {
-                      "ext_id": { "type": "long" },
                       "title": { "type": "text" },
                       "category": { "type": "keyword" },
                       "in_stock": { "type": "boolean" },
@@ -1568,7 +1682,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             String esExtMapping = String.format(Locale.ROOT, """
                 {
                   "settings": {
-                    "index.external_knn.routing_id_field": "ext_id",
+                    "index.external_knn.routing_id_field": "_id",
                     "index.number_of_shards": %d,
                     "index.number_of_replicas": 0,
                     "index.refresh_interval": "-1",
@@ -1576,7 +1690,6 @@ public final class ExternalVsEsKnnLocalBenchmark {
                   },
                   "mappings": {
                     "properties": {
-                      "ext_id": { "type": "long" },
                       "title": { "type": "text" },
                       "category": { "type": "keyword" },
                       "in_stock": { "type": "boolean" },
@@ -1737,6 +1850,118 @@ public final class ExternalVsEsKnnLocalBenchmark {
             ),
             docEsShard
         );
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool prints 10-shard indexing progress to stdout")
+    private static void populateHeavyHybrid10ShardIndices(HttpClient http, List<String> esUrls, Config cfg, Dataset data) throws Exception {
+        String esBaseUrl = esUrls.get(0);
+        if (cfg.enableEs()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + ES_KNN_10S_INDEX, null, true);
+            String es10sMapping = String.format(Locale.ROOT, """
+                {
+                  "settings": {
+                    "index.number_of_shards": %d,
+                    "index.number_of_replicas": 0,
+                    "index.refresh_interval": "-1",
+                    "index.requests.cache.enable": false
+                  },
+                  "mappings": {
+                    "properties": {
+                      "title": { "type": "text" },
+                      "category": { "type": "keyword" },
+                      "in_stock": { "type": "boolean" },
+                      "price": { "type": "double" },
+                      "embedding": {
+                        "type": "dense_vector",
+                        "dims": %d,
+                        "element_type": "float",
+                        "index": true,
+                        "similarity": "cosine",
+                        "index_options": {
+                          "type": "hnsw",
+                          "m": %d,
+                          "ef_construction": %d
+                        }
+                      }
+                    }
+                  }
+                }
+                """, HEAVY_HYBRID_SHARDS, cfg.dims(), cfg.hnswM(), cfg.efConstruction());
+            httpRequest(http, "PUT", esBaseUrl + "/" + ES_KNN_10S_INDEX, es10sMapping, false);
+            System.out.printf(
+                Locale.ROOT,
+                "%nIndexing %,d docs into Scenario 7 [%s] (%d ES shards, native HNSW, forceMerge=%s)...%n",
+                cfg.docs(),
+                ES_KNN_10S_INDEX,
+                HEAVY_HYBRID_SHARDS,
+                cfg.forceMerge()
+            );
+            long t0 = System.nanoTime();
+            bulkIndexEs(http, esUrls, ES_KNN_10S_INDEX, data, true);
+            httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_10S_INDEX + "/_refresh", "", false);
+            if (cfg.forceMerge()) {
+                httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_10S_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+            }
+            System.out.printf(
+                Locale.ROOT,
+                "Indexed Scenario 7 [%s] in %.2fs%n",
+                ES_KNN_10S_INDEX,
+                nanosToSec(System.nanoTime() - t0)
+            );
+        }
+
+        if (cfg.anyExternal()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + EXT_KNN_10S_INDEX, null, true);
+            String ext10sMapping = String.format(Locale.ROOT, """
+                {
+                  "settings": {
+                    "index.external_knn.routing_id_field": "_id",
+                    "index.number_of_shards": %d,
+                    "index.number_of_replicas": 0,
+                    "index.refresh_interval": "-1",
+                    "index.requests.cache.enable": false
+                  },
+                  "mappings": {
+                    "properties": {
+                      "title": { "type": "text" },
+                      "category": { "type": "keyword" },
+                      "in_stock": { "type": "boolean" },
+                      "price": { "type": "double" }
+                    }
+                  }
+                }
+                """, HEAVY_HYBRID_SHARDS);
+            httpRequest(http, "PUT", esBaseUrl + "/" + EXT_KNN_10S_INDEX, ext10sMapping, false);
+            System.out.printf(
+                Locale.ROOT,
+                "%nIndexing %,d docs into Scenario 7 [%s] (%d ES shards, vector-less, forceMerge=%s)...%n",
+                cfg.docs(),
+                EXT_KNN_10S_INDEX,
+                HEAVY_HYBRID_SHARDS,
+                cfg.forceMerge()
+            );
+            long t1 = System.nanoTime();
+            bulkIndexEs(http, esUrls, EXT_KNN_10S_INDEX, data, false);
+            httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_10S_INDEX + "/_refresh", "", false);
+            if (cfg.forceMerge()) {
+                httpRequest(http, "POST", esBaseUrl + "/" + EXT_KNN_10S_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+            }
+            System.out.printf(
+                Locale.ROOT,
+                "Indexed Scenario 7 [%s] in %.2fs%n",
+                EXT_KNN_10S_INDEX,
+                nanosToSec(System.nanoTime() - t1)
+            );
+        }
+    }
+
+    private static void cleanupHeavyHybrid10ShardIndices(HttpClient http, String esBaseUrl, Config cfg) throws Exception {
+        if (cfg.enableEs()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + ES_KNN_10S_INDEX, null, true);
+        }
+        if (cfg.anyExternal()) {
+            httpRequest(http, "DELETE", esBaseUrl + "/" + EXT_KNN_10S_INDEX, null, true);
+        }
     }
 
     private static int[] computeDocEsShards(HttpClient http, String esBaseUrl, String indexName, int docs, int numShards)
@@ -3051,9 +3276,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         float[] vectorOrNull
     ) {
         sb.append("{\"index\":{\"_index\":\"").append(indexName).append("\",\"_id\":\"").append(docId).append("\"}}\n");
-        sb.append("{\"ext_id\":")
-            .append(docId)
-            .append(",\"title\":\"")
+        sb.append("{\"title\":\"")
             .append(title)
             .append("\",\"category\":\"")
             .append(category)
@@ -3914,12 +4137,12 @@ public final class ExternalVsEsKnnLocalBenchmark {
             .append("}}}]");
     }
 
-    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, boolean applyOnePctFilter, boolean shardMode) {
+    static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, boolean applyOnePctFilter, boolean shardMode) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"in_stock\",\"price\"],");
             if (shardMode) {
                 // Shard mode (1-hop local top-k per shard via Lucene KnnVectorQuery)
                 sb.append("\"query\":{\"knn\":{");
@@ -3941,7 +4164,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildRedisKnnPayloads(
+    static String[] buildRedisKnnPayloads(
         Dataset data,
         int k,
         int efRuntime,
@@ -3954,7 +4177,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
             if (applyEsOnePctFilter) {
                 sb.append("{\"bool\":{\"filter\":");
                 appendEsOnePctFilterClauses(sb);
@@ -3967,7 +4190,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append("\"field\":\"embedding\",");
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"id_field\":\"_id\"");
             sb.append(",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
@@ -3990,7 +4213,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildVespaKnnPayloads(
+    static String[] buildVespaKnnPayloads(
         Dataset data,
         int k,
         int efSearch,
@@ -4005,7 +4228,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
             if (applyEsOnePctFilter) {
                 sb.append("{\"bool\":{\"filter\":");
                 appendEsOnePctFilterClauses(sb);
@@ -4018,7 +4241,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append("\"field\":\"embedding\",");
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"id_field\":\"_id\"");
             sb.append(",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
@@ -4030,6 +4253,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append(",\"vespa\":{");
             sb.append("\"ranking_profile\":\"").append(VESPA_RANK_PROFILE).append("\",");
             sb.append("\"query_tensor\":\"").append(VESPA_QUERY_TENSOR).append("\",");
+            sb.append("\"id_field\":\"ext_id\",");
             sb.append("\"id_from_match_features\":true,");
             sb.append("\"target_hits_mode\":\"target_hits\",");
             sb.append("\"explore_additional_hits\":").append(exploreAdditional).append(',');
@@ -4055,7 +4279,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
      *       {@code match} executing in a single shard phase.</li>
      * </ul>
      */
-    private static String[] buildEsHybridPayloads(
+    static String[] buildEsHybridPayloads(
         Dataset data,
         int k,
         int numCandidates,
@@ -4066,7 +4290,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"price\"],");
             if (shardMode) {
                 sb.append("\"query\":{\"bool\":{\"should\":[");
                 sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
@@ -4096,7 +4320,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildRedisHybridPayloads(
+    static String[] buildRedisHybridPayloads(
         Dataset data,
         int k,
         int efRuntime,
@@ -4107,7 +4331,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
             sb.append("{\"external_knn\":{\"provider\":\"redis\",\"execution_mode\":\"")
                 .append(shardMode ? "shard" : "coordinator")
@@ -4115,7 +4339,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .append(REDIS_FT_INDEX)
                 .append("\",\"field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
             }
@@ -4134,7 +4358,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildVespaHybridPayloads(
+    static String[] buildVespaHybridPayloads(
         Dataset data,
         int k,
         int efSearch,
@@ -4148,7 +4372,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
             sb.append("{\"external_knn\":{\"provider\":\"vespa\",\"execution_mode\":\"")
                 .append(shardMode ? "shard" : "coordinator")
@@ -4156,7 +4380,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .append(vespaIndex)
                 .append("\",\"field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
             }
@@ -4164,6 +4388,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append(",\"vespa\":{");
             sb.append("\"ranking_profile\":\"").append(VESPA_RANK_PROFILE).append("\",");
             sb.append("\"query_tensor\":\"").append(VESPA_QUERY_TENSOR).append("\",");
+            sb.append("\"id_field\":\"ext_id\",");
             sb.append("\"id_from_match_features\":true,");
             sb.append("\"target_hits_mode\":\"target_hits\",");
             sb.append("\"explore_additional_hits\":").append(exploreAdditional).append(',');
@@ -4184,7 +4409,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildQdrantKnnPayloads(
+    static String[] buildQdrantKnnPayloads(
         Dataset data,
         int k,
         int hnswEf,
@@ -4196,7 +4421,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
             if (applyEsOnePctFilter) {
                 sb.append("{\"bool\":{\"filter\":");
                 appendEsOnePctFilterClauses(sb);
@@ -4209,7 +4434,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append("\"field\":\"embedding\",");
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"id_field\":\"_id\"");
             sb.append(",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
@@ -4228,7 +4453,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildQdrantHybridPayloads(
+    static String[] buildQdrantHybridPayloads(
         Dataset data,
         int k,
         int hnswEf,
@@ -4239,7 +4464,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
             sb.append("{\"external_knn\":{\"provider\":\"qdrant\",\"execution_mode\":\"")
                 .append(shardMode ? "shard" : "coordinator")
@@ -4247,7 +4472,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .append(QDRANT_COLLECTION)
                 .append("\",\"field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
             }
@@ -4266,7 +4491,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildMilvusKnnPayloads(
+    static String[] buildMilvusKnnPayloads(
         Dataset data,
         int k,
         int ef,
@@ -4278,7 +4503,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(8192);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"in_stock\",\"price\"],\"query\":");
             if (applyEsOnePctFilter) {
                 sb.append("{\"bool\":{\"filter\":");
                 appendEsOnePctFilterClauses(sb);
@@ -4291,7 +4516,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
             sb.append("\"field\":\"embedding\",");
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"id_field\":\"_id\"");
             sb.append(",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
@@ -4312,7 +4537,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildMilvusHybridPayloads(
+    static String[] buildMilvusHybridPayloads(
         Dataset data,
         int k,
         int ef,
@@ -4323,7 +4548,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"size\":10,\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
             sb.append("{\"external_knn\":{\"provider\":\"milvus\",\"execution_mode\":\"")
                 .append(shardMode ? "shard" : "coordinator")
@@ -4331,7 +4556,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 .append(MILVUS_COLLECTION)
                 .append("\",\"field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
             if (shardMode == false) {
                 sb.append(",\"target_index\":\"").append(EXT_KNN_INDEX).append("\"");
             }
@@ -4350,6 +4575,237 @@ public final class ExternalVsEsKnnLocalBenchmark {
             payloads[q] = sb.toString();
         }
         return payloads;
+    }
+
+    private static void appendHeavyHybridAggsAndRescore(StringBuilder sb, String rescoreQuery, int rescoreWindow) {
+        sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},")
+            .append("\"by_stock\":{\"terms\":{\"field\":\"in_stock\"}},")
+            .append("\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+        sb.append("\"rescore\":{\"window_size\":")
+            .append(rescoreWindow)
+            .append(",\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+            .append(rescoreQuery)
+            .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+    }
+
+    static String[] buildEsHeavyHybridPayloads(Dataset data, int k, int numCandidates, int rescoreWindow, int size) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":").append(size).append(",\"_source\":[\"title\",\"category\",\"price\"],");
+            sb.append("\"query\":{\"bool\":{\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"must\":[{\"match\":{\"title\":\"")
+                .append(data.queryLexical()[q])
+                .append("\"}}]}},");
+            sb.append("\"knn\":{\"field\":\"embedding\",\"query_vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"k\":").append(k);
+            sb.append(",\"num_candidates\":").append(numCandidates);
+            sb.append(",\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"boost\":2.0}");
+            appendHeavyHybridAggsAndRescore(sb, data.queryRescore()[q], rescoreWindow);
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    static String[] buildRedisHeavyHybridPayloads(
+        Dataset data,
+        int k,
+        int efRuntime,
+        String redisFilter,
+        String hybridPolicy,
+        int rescoreWindow,
+        int size
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":")
+                .append(size)
+                .append(",\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"redis\",\"execution_mode\":\"coordinator\",\"index\":\"")
+                .append(REDIS_FT_INDEX)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(EXT_KNN_10S_INDEX).append("\"");
+            sb.append(",\"filter\":\"").append(redisFilter).append("\"");
+            sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"redis\":{\"key_id_prefix\":\"doc:\",\"ef_runtime\":").append(efRuntime);
+            if (hybridPolicy != null) {
+                sb.append(",\"hybrid_policy\":\"").append(hybridPolicy).append("\"");
+            }
+            sb.append("}}}],\"minimum_should_match\":1}}");
+            appendHeavyHybridAggsAndRescore(sb, data.queryRescore()[q], rescoreWindow);
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    static String[] buildVespaHeavyHybridPayloads(
+        Dataset data,
+        int k,
+        int efSearch,
+        String vespaFilter,
+        VespaVectorEncoding encoding,
+        String vespaIndex,
+        int rescoreWindow,
+        int size
+    ) {
+        int qCount = data.queryVectors().length;
+        int exploreAdditional = vespaExploreAdditionalHits(k, efSearch);
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":")
+                .append(size)
+                .append(",\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"vespa\",\"execution_mode\":\"coordinator\",\"index\":\"")
+                .append(vespaIndex)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(EXT_KNN_10S_INDEX).append("\"");
+            sb.append(",\"filter\":\"").append(escapeJsonString(vespaFilter)).append("\"");
+            sb.append(",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"vespa\":{");
+            sb.append("\"ranking_profile\":\"").append(VESPA_RANK_PROFILE).append("\",");
+            sb.append("\"query_tensor\":\"").append(VESPA_QUERY_TENSOR).append("\",");
+            sb.append("\"id_field\":\"ext_id\",");
+            sb.append("\"id_from_match_features\":true,");
+            sb.append("\"target_hits_mode\":\"target_hits\",");
+            sb.append("\"explore_additional_hits\":").append(exploreAdditional).append(',');
+            sb.append("\"vector_encoding\":\"").append(encoding.getValue()).append("\",");
+            sb.append("\"score_mode\":\"clamp_zero\",");
+            sb.append("\"soft_timeout\":false");
+            sb.append("}}}],\"minimum_should_match\":1}}");
+            appendHeavyHybridAggsAndRescore(sb, data.queryRescore()[q], rescoreWindow);
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    static String[] buildQdrantHeavyHybridPayloads(
+        Dataset data,
+        int k,
+        int hnswEf,
+        String qdrantFilterJson,
+        int rescoreWindow,
+        int size
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":")
+                .append(size)
+                .append(",\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"qdrant\",\"execution_mode\":\"coordinator\",\"index\":\"")
+                .append(QDRANT_COLLECTION)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(EXT_KNN_10S_INDEX).append("\"");
+            sb.append(",\"filter\":\"").append(escapeJsonString(qdrantFilterJson)).append("\"");
+            sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"qdrant\":{\"hnsw_ef\":").append(hnswEf).append(",\"exact\":false,\"id_from_point_id\":true}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            appendHeavyHybridAggsAndRescore(sb, data.queryRescore()[q], rescoreWindow);
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    static String[] buildMilvusHeavyHybridPayloads(
+        Dataset data,
+        int k,
+        int ef,
+        String milvusFilterExpr,
+        int rescoreWindow,
+        int size
+    ) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(8192);
+            sb.append("{\"size\":")
+                .append(size)
+                .append(",\"_source\":[\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"filter\":[{\"term\":{\"category\":\"cat_0\"}}],\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"external_knn\":{\"provider\":\"milvus\",\"execution_mode\":\"coordinator\",\"index\":\"")
+                .append(MILVUS_COLLECTION)
+                .append("\",\"field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"_id\",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(EXT_KNN_10S_INDEX).append("\"");
+            sb.append(",\"filter\":\"").append(escapeJsonString(milvusFilterExpr)).append("\"");
+            sb.append(",\"metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false");
+            sb.append(",\"milvus\":{\"ef\":")
+                .append(ef)
+                .append(",\"consistency_level\":\"Eventually\",\"id_from_primary_key\":true}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            appendHeavyHybridAggsAndRescore(sb, data.queryRescore()[q], rescoreWindow);
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool prints Scenario 7 sanity summary to stdout")
+    private static void verifyHeavyHybridSanity(
+        HttpClient http,
+        List<String> esUrls,
+        List<EngineRunSpec> heavySpecs,
+        String heavyScenario,
+        Dataset data,
+        int expectedSize
+    ) throws Exception {
+        if (data.docVectors().length < 500) {
+            return;
+        }
+        int checked = 0;
+        for (EngineRunSpec spec : heavySpecs) {
+            String[] payloads = spec.payloads().get(heavyScenario);
+            if (payloads == null || payloads.length == 0) {
+                continue;
+            }
+            Map<Integer, Double> hits = parseHitsScores(
+                httpSearchAndVerifyNoDegradation(http, esUrls.get(0) + spec.searchPath(), payloads[0])
+            );
+            if (hits.size() != expectedSize) {
+                throw new IllegalStateException(
+                    "Scenario 7 Heavy Hybrid expected " + expectedSize + " hits for [" + spec.label() + "], got " + hits.size()
+                );
+            }
+            for (Integer id : hits.keySet()) {
+                if ("cat_0".equals(data.categories()[id]) == false) {
+                    throw new IllegalStateException(
+                        "Scenario 7 Heavy Hybrid leaked non-matching doc id="
+                            + id
+                            + " for ["
+                            + spec.label()
+                            + "] (cat="
+                            + data.categories()[id]
+                            + ")"
+                    );
+                }
+            }
+            checked++;
+        }
+        System.out.printf(
+            Locale.ROOT,
+            "Verified Scenario 7 Heavy Hybrid 10-shard (k=1000, 10%% filter, size=%d) correctness across %d engine(s).%n",
+            expectedSize,
+            checked
+        );
     }
 
     private static String escapeJsonString(String raw) {

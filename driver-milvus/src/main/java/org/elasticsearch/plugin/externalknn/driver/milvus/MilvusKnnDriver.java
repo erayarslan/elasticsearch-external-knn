@@ -116,11 +116,27 @@ public final class MilvusKnnDriver implements KnnDriver {
 
     @Override
     public void validateRequest(KnnSearchRequest request, boolean shardMode) {
+        DriverQueryOptions opts = request.driverOptions();
+        MilvusQueryOptions milvusOpts = null;
+        if (opts != null) {
+            if (!(opts instanceof MilvusQueryOptions castOpts)) {
+                throw new DriverQueryValidationException(
+                    "[external_knn] expected [milvus] driver options, got [" + opts.driverType() + "]"
+                );
+            }
+            milvusOpts = castOpts;
+        }
+        boolean idFromPrimaryKey = milvusOpts != null && milvusOpts.idFromPrimaryKey() != null
+            ? milvusOpts.idFromPrimaryKey()
+            : client.defaultIdFromPrimaryKey();
+
         String colToValidate = shardMode ? QueryValidation.resolveShardIdTemplate(request.index(), 0) : request.index();
         try {
             MilvusQueryOptions.validateIdentifier("index", colToValidate);
             MilvusQueryOptions.validateIdentifier("field", request.vectorField());
-            MilvusQueryOptions.validateIdentifier("id_field", request.idField());
+            if (idFromPrimaryKey == false) {
+                MilvusQueryOptions.validateIdentifier("id_field", request.idField());
+            }
         } catch (IllegalArgumentException ex) {
             throw new DriverQueryValidationException(ex.getMessage());
         }
@@ -135,13 +151,7 @@ public final class MilvusKnnDriver implements KnnDriver {
             }
         }
 
-        DriverQueryOptions opts = request.driverOptions();
-        if (opts != null) {
-            if (!(opts instanceof MilvusQueryOptions milvusOpts)) {
-                throw new DriverQueryValidationException(
-                    "[external_knn] expected [milvus] driver options, got [" + opts.driverType() + "]"
-                );
-            }
+        if (milvusOpts != null) {
             List<String> partitions = milvusOpts.partitionNames();
             if (partitions != null) {
                 for (String p : partitions) {

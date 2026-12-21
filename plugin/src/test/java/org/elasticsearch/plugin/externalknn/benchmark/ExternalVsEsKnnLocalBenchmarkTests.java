@@ -394,4 +394,129 @@ public class ExternalVsEsKnnLocalBenchmarkTests extends ESTestCase {
             )
         );
     }
+
+    public void testBenchmarkPayloadsUseNativeEsIdField() {
+        ExternalVsEsKnnLocalBenchmark.Dataset ds = new ExternalVsEsKnnLocalBenchmark.Dataset(
+            new float[][] { { 1.0f, 0.0f } },
+            new String[] { "wireless headphones" },
+            new String[] { "cat_0" },
+            new boolean[] { true },
+            new double[] { 150.0 },
+            new float[][] { { 1.0f, 0.0f } },
+            new String[] { "headphones" },
+            new String[] { "wireless" }
+        );
+
+        for (boolean shardMode : new boolean[] { false, true }) {
+            String esKnn = ExternalVsEsKnnLocalBenchmark.buildEsKnnPayloads(ds, 10, 100, false, shardMode)[0];
+            String esHybrid = ExternalVsEsKnnLocalBenchmark.buildEsHybridPayloads(ds, 100, 100, true, shardMode)[0];
+            String redisKnn = ExternalVsEsKnnLocalBenchmark.buildRedisKnnPayloads(ds, 10, 100, false, null, null, shardMode)[0];
+            String redisHybrid = ExternalVsEsKnnLocalBenchmark.buildRedisHybridPayloads(ds, 100, 100, true, shardMode)[0];
+            String qdrantKnn = ExternalVsEsKnnLocalBenchmark.buildQdrantKnnPayloads(ds, 10, 100, false, null, shardMode)[0];
+            String qdrantHybrid = ExternalVsEsKnnLocalBenchmark.buildQdrantHybridPayloads(ds, 100, 100, true, shardMode)[0];
+            String milvusKnn = ExternalVsEsKnnLocalBenchmark.buildMilvusKnnPayloads(ds, 10, 100, false, null, shardMode)[0];
+            String milvusHybrid = ExternalVsEsKnnLocalBenchmark.buildMilvusHybridPayloads(ds, 100, 100, true, shardMode)[0];
+            String vespaKnn = ExternalVsEsKnnLocalBenchmark.buildVespaKnnPayloads(
+                ds,
+                10,
+                100,
+                false,
+                null,
+                VespaVectorEncoding.HEX,
+                "bench_doc",
+                shardMode
+            )[0];
+            String vespaHybrid = ExternalVsEsKnnLocalBenchmark.buildVespaHybridPayloads(
+                ds,
+                100,
+                100,
+                true,
+                VespaVectorEncoding.HEX,
+                "bench_doc",
+                shardMode
+            )[0];
+
+            for (String p : List.of(esKnn, esHybrid, redisKnn, redisHybrid, qdrantKnn, qdrantHybrid, milvusKnn, milvusHybrid)) {
+                assertFalse("ES _source/query must not reference ext_id: " + p, p.contains("\"ext_id\""));
+            }
+            for (String p : List.of(redisKnn, redisHybrid, qdrantKnn, qdrantHybrid, milvusKnn, milvusHybrid, vespaKnn, vespaHybrid)) {
+                assertThat(p, containsString("\"id_field\":\"_id\""));
+                assertFalse("ES _source must not request ext_id: " + p, p.contains("\"_source\":[\"ext_id\""));
+            }
+            for (String p : List.of(vespaKnn, vespaHybrid)) {
+                assertThat(p, containsString("\"vespa\":{"));
+                assertThat(p, containsString("\"id_field\":\"ext_id\",\"id_from_match_features\":true"));
+            }
+        }
+    }
+
+    public void testHeavyHybrid10ShardPayloads() {
+        ExternalVsEsKnnLocalBenchmark.Dataset ds = new ExternalVsEsKnnLocalBenchmark.Dataset(
+            new float[][] { { 1.0f, 0.0f } },
+            new String[] { "wireless headphones" },
+            new String[] { "cat_0" },
+            new boolean[] { true },
+            new double[] { 150.0 },
+            new float[][] { { 1.0f, 0.0f } },
+            new String[] { "headphones" },
+            new String[] { "wireless" }
+        );
+
+        String esHeavy = ExternalVsEsKnnLocalBenchmark.buildEsHeavyHybridPayloads(ds, 1000, 1000, 1000, 20)[0];
+        String redisHeavy = ExternalVsEsKnnLocalBenchmark.buildRedisHeavyHybridPayloads(
+            ds,
+            1000,
+            1000,
+            "@category:{cat_0}",
+            null,
+            1000,
+            20
+        )[0];
+        String qdrantHeavy = ExternalVsEsKnnLocalBenchmark.buildQdrantHeavyHybridPayloads(
+            ds,
+            1000,
+            1000,
+            "{\"must\":[{\"key\":\"category\",\"match\":{\"value\":\"cat_0\"}}]}",
+            1000,
+            20
+        )[0];
+        String milvusHeavy = ExternalVsEsKnnLocalBenchmark.buildMilvusHeavyHybridPayloads(
+            ds,
+            1000,
+            1000,
+            "category == \"cat_0\"",
+            1000,
+            20
+        )[0];
+        String vespaHeavy = ExternalVsEsKnnLocalBenchmark.buildVespaHeavyHybridPayloads(
+            ds,
+            1000,
+            1000,
+            "category contains \"cat_0\"",
+            VespaVectorEncoding.HEX,
+            "*",
+            1000,
+            20
+        )[0];
+
+        for (String p : List.of(esHeavy, redisHeavy, qdrantHeavy, milvusHeavy, vespaHeavy)) {
+            assertThat(p, containsString("\"size\":20"));
+            assertThat(p, containsString("\"k\":1000"));
+            assertThat(p, containsString("\"filter\":[{\"term\":{\"category\":\"cat_0\"}}]"));
+            assertThat(p, containsString("\"by_stock\":{\"terms\":{\"field\":\"in_stock\"}}"));
+            assertThat(p, containsString("\"rescore\":{\"window_size\":1000"));
+        }
+        assertThat(esHeavy, containsString("\"num_candidates\":1000"));
+        for (String p : List.of(redisHeavy, qdrantHeavy, milvusHeavy, vespaHeavy)) {
+            assertThat(p, containsString("\"execution_mode\":\"coordinator\""));
+            assertThat(p, containsString("\"id_field\":\"_id\""));
+            assertThat(p, containsString("\"target_index\":\"bench_ext_knn_10s\""));
+        }
+        assertThat(redisHeavy, containsString("\"ef_runtime\":1000"));
+        assertThat(redisHeavy, containsString("\"filter\":\"@category:{cat_0}\""));
+        assertThat(qdrantHeavy, containsString("\"hnsw_ef\":1000"));
+        assertThat(milvusHeavy, containsString("\"ef\":1000"));
+        assertThat(vespaHeavy, containsString("\"id_field\":\"ext_id\",\"id_from_match_features\":true"));
+        assertThat(vespaHeavy, containsString("\"explore_additional_hits\":0"));
+    }
 }

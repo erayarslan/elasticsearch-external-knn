@@ -27,7 +27,6 @@ import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.es.ExternalKnnQueryBuilder;
 import org.elasticsearch.plugin.externalknn.es.ExternalScoreQueryBuilder;
-import org.elasticsearch.plugin.externalknn.es.ExternalSliceQuery;
 import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
 import org.elasticsearch.plugins.Plugin;
@@ -74,7 +73,6 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, Reloadabl
     public List<Setting<?>> getSettings() {
         List<Setting<?>> settings = new ArrayList<>(ExternalKnnSettings.getSettings(driverRegistry));
         settings.add(ShardPartitioner.ROUTING_ID_FIELD);
-        settings.add(ExternalSliceQuery.CACHE_ID_LOOKUP);
         return List.copyOf(settings);
     }
 

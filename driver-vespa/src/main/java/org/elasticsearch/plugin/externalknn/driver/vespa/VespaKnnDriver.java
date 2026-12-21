@@ -125,6 +125,16 @@ public final class VespaKnnDriver implements KnnDriver {
                     + "] computes similarity via schema distance-metric and rank-profile; omit [metric] or configure [vespa.ranking_profile]"
             );
         }
+        DriverQueryOptions opts = request.driverOptions();
+        VespaQueryOptions vespaOpts = null;
+        if (opts != null) {
+            if (!(opts instanceof VespaQueryOptions vo)) {
+                throw new DriverQueryValidationException(
+                    "[external_knn] expected [vespa] driver options, got [" + opts.driverType() + "]"
+                );
+            }
+            vespaOpts = vo;
+        }
         String schemaToValidate = shardMode ? QueryValidation.resolveShardIdTemplate(request.index(), 0) : request.index();
         if ("*".equals(schemaToValidate) == false) {
             try {
@@ -133,9 +143,13 @@ public final class VespaKnnDriver implements KnnDriver {
                 throw new DriverQueryValidationException(ex.getMessage());
             }
         }
+        boolean usesTopLevelIdFieldOnVespa = vespaOpts == null
+            || (Boolean.TRUE.equals(vespaOpts.idFromDocumentId()) == false && vespaOpts.idField() == null);
         try {
             VespaQueryOptions.validateVespaIdentifier("field", request.vectorField());
-            VespaQueryOptions.validateVespaIdentifier("id_field", request.idField());
+            if (usesTopLevelIdFieldOnVespa) {
+                VespaQueryOptions.validateVespaIdentifier("id_field", request.idField());
+            }
         } catch (IllegalArgumentException ex) {
             throw new DriverQueryValidationException(ex.getMessage());
         }
@@ -147,12 +161,6 @@ public final class VespaKnnDriver implements KnnDriver {
             } catch (IllegalArgumentException ex) {
                 throw new DriverQueryValidationException(ex.getMessage());
             }
-        }
-        DriverQueryOptions opts = request.driverOptions();
-        if (opts != null && !(opts instanceof VespaQueryOptions)) {
-            throw new DriverQueryValidationException(
-                "[external_knn] expected [vespa] driver options, got [" + opts.driverType() + "]"
-            );
         }
     }
 

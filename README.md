@@ -7,7 +7,7 @@
 - **Multi-Provider Registry:** Run Redis, Qdrant, Milvus, and Vespa side-by-side—even in the same `bool.should` query—with dynamic `PUT /_cluster/settings` hot-reload and live keystore updates.
 - **Dual Execution Modes:** Choose **`coordinator`** (async global top-`k` with optional shard partitioning) or **`shard`** (1-hop per-shard local top-`k`, up to `N × k` candidates across `N` shards).
 - **Zero Third-Party Dependencies:** Six isolated Gradle modules assembled into one verified ZIP (`external-knn-9.2.1.zip`) with least-privilege `outbound_network` entitlement only.
-- **Lucene ID lookup** uses the BKD tree and reuses [bounded ID lookup tables](docs/CONFIGURATION.md#segment-id-lookups) on frequently queried segments. Queries use fresh backend scores and support Block-Max WAND, `bool`, `aggs`, `rescore`, and `sort`.
+- **Native Lucene ID lookup** supports indexed `long` (BKD `PointValues`), indexed `keyword` (`TermsEnum.seekExact`), and native `_id` (`TermsEnum.seekExact` with `Uid.encodeId`) directly with zero extra heap cache. Queries use fresh backend scores and support Block-Max WAND, `bool`, `aggs`, `rescore`, and `sort`.
 - **Graceful degradation** lets other clauses return results during a backend outage. To fail the entire search on a shard outage, combine `"fallback_on_error": false` with [`?allow_partial_search_results=false`](docs/CONFIGURATION.md#requiring-a-complete-search).
 
 ---
@@ -38,7 +38,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for request flow diagrams, the 
 
 ## Quick Start
 
-**Requirements:** Elasticsearch `9.2.1`, JDK `21+`, and an indexed `long` document ID field (`ext_id` by default; no `dense_vector` field needed in ES).
+**Requirements:** Elasticsearch `9.2.1`, JDK `21+`, and an indexed `long`, `keyword`, or native `_id` document ID field (`ext_id` by default; no `dense_vector` field needed in ES).
 
 ```bash
 # 1. Build and verify zero third-party dependencies
@@ -101,18 +101,18 @@ We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32*
 
 **Coordinator throughput at concurrency 32** (queries per second, higher is better)
 
-| Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 301.9 | 343.1 | 559.1 | 290.6 | 216.3 | 174.3 |
-| ES 12c | 332.6 | 342.4 | 985.2 | 336.6 | 271.4 | 238.8 |
-| Redis | 634.9 | 995.2 | 313.3 | 856.6 | 480.7 | 302.3 |
-| Qdrant | 422.1 | 501.8 | 770.6 | 486.3 | 375.6 | 170.9 |
-| Milvus | 306.5 | 384.0 | 441.7 | 356.6 | 179.5 | 158.0 |
-| Vespa | 518.8 | 561.9 | 546.7 | 565.2 | 422.1 | 293.6 |
+| Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live | Heavy 10s (`k=1000`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ES 6c | 374.7 | 440.4 | 635.7 | 365.0 | 273.2 | 248.2 | 114.2 |
+| ES 12c | 579.5 | 651.9 | 1166.8 | 506.1 | 423.1 | 389.5 | 208.7 |
+| Redis | 1043.2 | 1047.1 | 392.3 | 1061.1 | 559.1 | 502.8 | 166.3 |
+| Qdrant | 585.8 | 692.5 | 921.4 | 614.2 | 441.7 | 337.8 | 178.4 |
+| Milvus | 474.1 | 523.0 | 673.1 | 456.0 | 381.8 | 258.2 | 36.7 |
+| Vespa | 707.1 | 732.3 | 731.3 | 711.5 | 554.3 | 371.0 | 136.7 |
 
-At concurrency 32, **Redis** led five of six workloads in both modes. **Native 12-CPU Elasticsearch** led the 1% filter at 985.2 QPS in coordinator mode and 939.4 QPS in shard mode.
+At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,166.8` QPS coordinator / `1,146.8` QPS shard) and the 10-shard Heavy Hybrid workload (`208.7` QPS; **Qdrant** led external backends at `178.4` QPS, `1.56×` ES 6c, followed by **Redis** at `166.3` QPS and **Vespa** at `136.7` QPS).
 
-Moving vectors out of Elasticsearch reduced its index size from **765.7 MiB to 20.2 MiB** on average, a **97.4%** reduction. This excludes backend storage. The live workload targeted 60 upserts/s and achieved 55.31–59.92 upserts/s across configurations.
+Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.8 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 54.14–58.63 upserts/s across configurations.
 
 See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 

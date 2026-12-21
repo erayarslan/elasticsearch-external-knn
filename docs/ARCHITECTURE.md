@@ -13,7 +13,7 @@ elasticsearch-external-knn/
 │   ├── http/        #   HttpClientSupport (ClientLease, graceful retirement, PEM TLS) + BoundedByteArraySubscriber
 │   ├── util/        #   HitGatherer (primitive top-k min-heap gatherer)
 │   └── es/          #   ExternalKnnQueryBuilder, ExternalScoreQueryBuilder (VLong delta transport),
-│                    #   ExternalSliceQuery (Lucene BKD PointValues + Block-Max WAND),
+│                    #   ExternalSliceQuery (Lucene BKD PointValues, keyword/_id TermsEnum + Block-Max WAND),
 │                    #   ExternalShardKnnQuery (lazy Lucene rewrite hook), ShardPartitioner (Murmur3)
 ├── driver-redis/    # Depends ONLY on :core — AsyncRedisKnnClient, RedisEventLoop, Resp2Codec, Sentinel/Cluster
 ├── driver-qdrant/   # Depends ONLY on :core — AsyncQdrantClient (HTTP/2 + TLS + scatter-gather), QdrantCodec, QdrantScoreConverter
@@ -39,9 +39,9 @@ Client ──▶ ES Coordinator (doRewrite Pass 1: registerAsyncAction ──▶
                ▼ (Pass 2: sort and deduplicate global hits, optionally group by shard)
            ExternalScoreQueryBuilder (delta-encoded IDs and optional shard offsets)
                │
-               ├──▶ ES Shard 0 ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
-               ├──▶ ES Shard 1 ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
-               └──▶ ES Shard N ──▶ ExternalSliceQuery (segment ID lookup or BKD) ──▶ BM25 + KNN + Aggs + Rescore
+               ├──▶ ES Shard 0 ──▶ ExternalSliceQuery (TermsEnum or BKD) ──▶ BM25 + KNN + Aggs + Rescore
+               ├──▶ ES Shard 1 ──▶ ExternalSliceQuery (TermsEnum or BKD) ──▶ BM25 + KNN + Aggs + Rescore
+               └──▶ ES Shard N ──▶ ExternalSliceQuery (TermsEnum or BKD) ──▶ BM25 + KNN + Aggs + Rescore
 ```
 
 ---
@@ -77,7 +77,12 @@ The two execution modes differ not only in network hops and routing, but also in
 
 For Redis, Qdrant and Milvus scatter-gather searches, `HitGatherer` checks that each list is ranked by descending score with lower external IDs winning ties. When the combined lists exceed `k` and have that order, a priority queue merges the best remaining hit from each shard. The first occurrence of each ID has its highest score, so merging stops at `k` distinct IDs. Unordered responses use the general ID sort and deduplication path.
 
-On each shard, `ExternalSliceQuery` narrows the candidate range to the segment bounds. A frequently searched segment can reuse a [bounded table](CONFIGURATION.md#segment-id-lookups) keyed by Lucene segment core and resolved field. The table holds sorted point IDs and document numbers, including duplicates. A full traversal must return the expected point count in nondecreasing order for the table to be used. Both lookup paths retain the highest score per matching document and skip sorting when the document numbers are already strictly increasing.
+On each shard, `ExternalSliceQuery` dispatches based on the mapped Elasticsearch field type of `id_field`:
+
+- **`keyword` and native `_id`:** `ExternalSliceQuery` encodes the shard's candidate IDs once per query in `createWeight` (raw ASCII decimal bytes or the field's configured normalizer for `keyword`; Elasticsearch `Uid.encodeId(Long.toString(id))` for `_id`), sorts them lexicographically, prunes each segment via `Terms.getMin()`/`getMax()`, and resolves doc IDs directly via `TermsEnum.seekExact` + `PostingsEnum.NONE` with zero extra heap cache regardless of segment size.
+- **`long`:** `ExternalSliceQuery` narrows the candidate range to the segment bounds and intersects Lucene `PointValues` directly.
+
+All lookup paths retain the highest score per matching document, skip sorting when doc IDs are already strictly increasing, respect `liveDocs`, and expose Block-Max WAND (`advanceShallow`/`getMaxScore`).
 
 ---
 

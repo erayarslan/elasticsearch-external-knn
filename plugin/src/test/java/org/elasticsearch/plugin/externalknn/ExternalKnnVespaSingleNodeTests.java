@@ -484,6 +484,88 @@ public class ExternalKnnVespaSingleNodeTests extends ESSingleNodeTestCase {
                 assertThat(vespaShards[s].lastRequest().body(), containsString("select matchfeatures from products"));
                 assertFalse(vespaShards[s].lastRequest().body().contains("presentation.summary"));
             }
+
+            // 10. Native ES _id + vespa.id_field="ext_id" + id_from_match_features=true (no ext_id field in ES)
+            client().admin()
+                .indices()
+                .prepareCreate("catalog_id_only")
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 3)
+                        .put("index.number_of_replicas", 0)
+                        .put("index.external_knn.routing_id_field", "_id")
+                )
+                .setMapping("{\"properties\":{\"title\":{\"type\":\"text\"}}}")
+                .get();
+            for (int s = 0; s < 3; s++) {
+                client().prepareIndex("catalog_id_only")
+                    .setId(Long.toString(shardRepresentativeId[s]))
+                    .setSource("title", "vespa id only doc " + shardRepresentativeId[s])
+                    .get();
+            }
+            client().admin().indices().prepareRefresh("catalog_id_only").get();
+
+            resetAll();
+            String idOnlyShardJson = """
+                {
+                  "size": 10,
+                  "query": {
+                    "external_knn": {
+                      "provider": "vespa_main",
+                      "execution_mode": "shard",
+                      "index": "products",
+                      "field": "embedding",
+                      "vector": [1.0, 0.0],
+                      "id_field": "_id",
+                      "k": 10,
+                      "fallback_on_error": false,
+                      "vespa": {
+                        "ranking_profile": "semantic_hnsw",
+                        "query_tensor": "q",
+                        "id_field": "ext_id",
+                        "id_from_match_features": true
+                      }
+                    }
+                  }
+                }
+                """;
+            assertResponse(client().prepareSearch("catalog_id_only").setSource(parseSource(idOnlyShardJson)), resp -> {
+                assertThat(resp.getFailedShards(), equalTo(0));
+                assertThat(resp.getHits().getHits().length, equalTo(3));
+                assertThat(resp.getHits().getAt(0).getId(), equalTo(Long.toString(shardRepresentativeId[0])));
+            });
+
+            resetAll();
+            String idOnlyCoordJson = """
+                {
+                  "size": 10,
+                  "query": {
+                    "external_knn": {
+                      "provider": "vespa_main",
+                      "execution_mode": "coordinator",
+                      "index": "products",
+                      "field": "embedding",
+                      "vector": [1.0, 0.0],
+                      "id_field": "_id",
+                      "k": 10,
+                      "target_index": "catalog_id_only",
+                      "fallback_on_error": false,
+                      "vespa": {
+                        "ranking_profile": "semantic_hnsw",
+                        "query_tensor": "q",
+                        "id_field": "ext_id",
+                        "id_from_match_features": true
+                      }
+                    }
+                  }
+                }
+                """;
+            assertResponse(client().prepareSearch("catalog_id_only").setSource(parseSource(idOnlyCoordJson)), resp -> {
+                assertThat(resp.getFailedShards(), equalTo(0));
+                assertThat(resp.getHits().getHits().length, equalTo(1));
+                int totalCalls = vespaShards[0].requestCount() + vespaShards[1].requestCount() + vespaShards[2].requestCount();
+                assertThat(totalCalls, equalTo(1));
+            });
         } finally {
             matchFeaturesMode.set(false);
         }

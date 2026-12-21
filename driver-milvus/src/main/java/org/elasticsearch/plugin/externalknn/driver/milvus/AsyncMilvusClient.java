@@ -361,6 +361,10 @@ public final class AsyncMilvusClient implements AutoCloseable {
         }
     }
 
+    boolean defaultIdFromPrimaryKey() {
+        return configRef.get().defaultIdFromPrimaryKey();
+    }
+
     public void searchGlobal(
         String collection,
         String vectorField,

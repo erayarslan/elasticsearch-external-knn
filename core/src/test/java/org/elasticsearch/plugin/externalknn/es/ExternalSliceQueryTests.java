@@ -16,9 +16,16 @@
 
 package org.elasticsearch.plugin.externalknn.es;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexWriter;
@@ -26,6 +33,7 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
@@ -35,9 +43,15 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.index.analysis.AnalyzerScope;
+import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -613,6 +627,250 @@ public class ExternalSliceQueryTests extends ESTestCase {
                 }
                 assertThat((double) topDocs.scoreDocs[0].score, closeTo(scores[scores.length - 1], 1e-6));
             }
+        }
+    }
+
+    public void testKeywordTermsEnumLookupMultiValuedDeletesBoostCountAndBlockMaxWand() throws Exception {
+        // Multi-segment index with StringField (keyword) including 0, lexicographical-vs-numeric ordering traps
+        // (1, 2, 10, 100), Long.MAX_VALUE, multi-valued doc, and > 150 docs to exercise Block-Max WAND blocks.
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                // Segment 1: IDs 0..99 + Long.MAX_VALUE + multi-valued doc carrying both "10" and "100"
+                for (long id = 0; id < 100; id++) {
+                    Document doc = new Document();
+                    doc.add(new StringField("ext_id", Long.toString(id), Field.Store.YES));
+                    doc.add(new StoredField("label", "single_" + id));
+                    writer.addDocument(doc);
+                }
+                Document maxDoc = new Document();
+                maxDoc.add(new StringField("ext_id", Long.toString(Long.MAX_VALUE), Field.Store.YES));
+                maxDoc.add(new StoredField("label", "max_long"));
+                writer.addDocument(maxDoc);
+
+                Document multiValued = new Document();
+                multiValued.add(new StringField("ext_id", "10", Field.Store.YES));
+                multiValued.add(new StringField("ext_id", "100", Field.Store.YES));
+                multiValued.add(new StoredField("label", "multi_10_100"));
+                writer.addDocument(multiValued);
+                writer.commit();
+
+                // Segment 2: IDs 101..250 + a deleted doc (id=42)
+                for (long id = 101; id <= 250; id++) {
+                    Document doc = new Document();
+                    doc.add(new StringField("ext_id", Long.toString(id), Field.Store.YES));
+                    doc.add(new StoredField("label", "seg2_" + id));
+                    writer.addDocument(doc);
+                }
+                writer.deleteDocuments(new Term("ext_id", "42"));
+                writer.commit();
+            }
+
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+
+                // Query spanning 0, 2, 10, 42 (deleted), 100, 101..250, Long.MAX_VALUE (155 IDs -> tests >32 heapsort + >64 WAND blocks)
+                long[] ids = new long[156];
+                float[] scores = new float[156];
+                ids[0] = 0L;
+                scores[0] = 0.25f;
+                ids[1] = 2L;
+                scores[1] = 0.85f;
+                ids[2] = 10L;
+                scores[2] = 0.30f;
+                ids[3] = 42L; // deleted
+                scores[3] = 0.99f;
+                ids[4] = 100L; // multi_10_100 matches both 10 (0.30) and 100 (0.95) -> must keep max score 0.95!
+                scores[4] = 0.95f;
+                for (int i = 0; i < 150; i++) {
+                    ids[5 + i] = 101L + i;
+                    scores[5 + i] = 0.10f + (i % 70) * 0.01f;
+                }
+                ids[155] = Long.MAX_VALUE;
+                scores[155] = 0.92f;
+
+                ExternalSliceQuery query = new ExternalSliceQuery(
+                    "ext_id",
+                    ids,
+                    scores,
+                    0,
+                    ids.length,
+                    2.0f,
+                    ExternalSliceQuery.LookupMode.KEYWORD_TERM
+                );
+                assertThat(query.lookupMode(), equalTo(ExternalSliceQuery.LookupMode.KEYWORD_TERM));
+
+                // Never cacheable
+                Weight weight = searcher.createWeight(query, ScoreMode.COMPLETE, 1.0f);
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    assertFalse("keyword ExternalSliceQuery must never be cacheable", weight.isCacheable(leaf));
+                }
+
+                // Count (ScoreMode.COMPLETE_NO_SCORES): 0, 2, single_10, multi_10_100, 101..250 (150), max_long = 155 live docs (42 deleted!)
+                assertThat(searcher.count(query), equalTo(155));
+
+                // Compare TOP_SCORES (Block-Max WAND) against exhaustive COMPLETE top-10
+                TopDocs topWand = searcher.search(query, new TopScoreDocCollectorManager(10, 10));
+                TopDocs topComplete = searcher.search(query, new TopScoreDocCollectorManager(10, Integer.MAX_VALUE));
+                assertThat(topWand.scoreDocs.length, equalTo(10));
+                for (int i = 0; i < 10; i++) {
+                    assertThat(topWand.scoreDocs[i].doc, equalTo(topComplete.scoreDocs[i].doc));
+                    assertThat((double) topWand.scoreDocs[i].score, closeTo(topComplete.scoreDocs[i].score, 1e-6));
+                }
+
+                // Top hit must be multi_10_100 with max(0.30, 0.95) * 2.0 = 1.90
+                assertThat(reader.storedFields().document(topComplete.scoreDocs[0].doc).get("label"), equalTo("multi_10_100"));
+                assertThat((double) topComplete.scoreDocs[0].score, closeTo(1.90d, 1e-6));
+
+                // Second hit must be max_long (0.92 * 2.0 = 1.84)
+                assertThat(reader.storedFields().document(topComplete.scoreDocs[1].doc).get("label"), equalTo("max_long"));
+                assertThat((double) topComplete.scoreDocs[1].score, closeTo(1.84d, 1e-6));
+
+                // Explain matches top hit and rejects non-matching doc
+                Explanation matchExplain = searcher.explain(query, topComplete.scoreDocs[0].doc);
+                assertTrue(matchExplain.isMatch());
+                assertThat(matchExplain.getValue().doubleValue(), closeTo(1.90d, 1e-6));
+
+                // equals / hashCode distinguish lookup modes
+                ExternalSliceQuery pointQuery = new ExternalSliceQuery(
+                    "ext_id",
+                    ids,
+                    scores,
+                    0,
+                    ids.length,
+                    2.0f,
+                    ExternalSliceQuery.LookupMode.LONG_POINT
+                );
+                assertThat(query, not(equalTo(pointQuery)));
+
+                // Segment min/max term pruning bounds check
+                BytesRef[] sorted = { new BytesRef("10"), new BytesRef("20"), new BytesRef("30") };
+                assertEquals(3, ExternalSliceQuery.firstTermInRange(sorted, 3, new BytesRef("00"), new BytesRef("09")));
+                assertEquals(3, ExternalSliceQuery.firstTermInRange(sorted, 3, new BytesRef("31"), new BytesRef("99")));
+                assertEquals(0, ExternalSliceQuery.firstTermInRange(sorted, 3, new BytesRef("10"), new BytesRef("25")));
+                assertEquals(1, ExternalSliceQuery.firstTermInRange(sorted, 3, new BytesRef("15"), new BytesRef("25")));
+                assertEquals(2, ExternalSliceQuery.firstTermInRange(sorted, 3, new BytesRef("30"), new BytesRef("40")));
+            }
+        }
+    }
+
+    public void testElasticsearchIdTermsEnumLookupWithUidEncoding() throws Exception {
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                long[] indexedIds = { 0L, 1L, 2L, 9L, 10L, 42L, 1000L, Long.MAX_VALUE };
+                for (long id : indexedIds) {
+                    Document doc = new Document();
+                    doc.add(IdFieldMapper.standardIdField(Long.toString(id)));
+                    doc.add(new StoredField("raw_id", Long.toString(id)));
+                    writer.addDocument(doc);
+                }
+                // Non-numeric _id doc should coexist cleanly and never match
+                Document uuidDoc = new Document();
+                uuidDoc.add(IdFieldMapper.standardIdField("non-numeric-uuid-abc"));
+                uuidDoc.add(new StoredField("raw_id", "non-numeric-uuid-abc"));
+                writer.addDocument(uuidDoc);
+                writer.commit();
+
+                // Delete _id = "42" via encoded Uid term
+                writer.deleteDocuments(new Term(IdFieldMapper.NAME, Uid.encodeId("42")));
+                writer.commit();
+            }
+
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                long[] queryIds = { 0L, 2L, 10L, 42L, 999L, Long.MAX_VALUE };
+                float[] queryScores = { 0.40f, 0.70f, 0.90f, 0.99f, 0.80f, 0.95f };
+
+                ExternalSliceQuery query = new ExternalSliceQuery(
+                    IdFieldMapper.NAME,
+                    queryIds,
+                    queryScores,
+                    0,
+                    queryIds.length,
+                    1.5f,
+                    ExternalSliceQuery.LookupMode.ES_ID_TERM
+                );
+                assertThat(query.lookupMode(), equalTo(ExternalSliceQuery.LookupMode.ES_ID_TERM));
+                assertThat(searcher.count(query), equalTo(4)); // 0, 2, 10, Long.MAX_VALUE (42 deleted, 999 absent)
+
+                TopDocs hits = searcher.search(query, 10);
+                assertThat(hits.totalHits.value(), equalTo(4L));
+                assertThat(reader.storedFields().document(hits.scoreDocs[0].doc).get("raw_id"), equalTo(Long.toString(Long.MAX_VALUE)));
+                assertThat((double) hits.scoreDocs[0].score, closeTo(0.95d * 1.5d, 1e-6));
+                assertThat(reader.storedFields().document(hits.scoreDocs[1].doc).get("raw_id"), equalTo("10"));
+                assertThat((double) hits.scoreDocs[1].score, closeTo(0.90d * 1.5d, 1e-6));
+                assertThat(reader.storedFields().document(hits.scoreDocs[2].doc).get("raw_id"), equalTo("2"));
+                assertThat((double) hits.scoreDocs[2].score, closeTo(0.70d * 1.5d, 1e-6));
+                assertThat(reader.storedFields().document(hits.scoreDocs[3].doc).get("raw_id"), equalTo("0"));
+                assertThat((double) hits.scoreDocs[3].score, closeTo(0.40d * 1.5d, 1e-6));
+            }
+        }
+    }
+
+    public void testKeywordTermsEnumLookupWithCustomNormalizerAndCollisionDeduplication() throws Exception {
+        // Custom normalizer that prefixes "id_" and strips trailing zeros so "10" and "100" both normalize to "id_1"
+        Analyzer rawAnalyzer = new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                KeywordTokenizer tok = new KeywordTokenizer();
+                return new TokenStreamComponents(tok, normalize(fieldName, tok));
+            }
+
+            @Override
+            protected TokenStream normalize(String fieldName, TokenStream in) {
+                return new TokenFilter(in) {
+                    private final CharTermAttribute termAttr = addAttribute(CharTermAttribute.class);
+
+                    @Override
+                    public boolean incrementToken() throws IOException {
+                        if (input.incrementToken() == false) {
+                            return false;
+                        }
+                        String s = termAttr.toString();
+                        while (s.length() > 1 && s.endsWith("0")) {
+                            s = s.substring(0, s.length() - 1);
+                        }
+                        termAttr.setEmpty().append("id_").append(s);
+                        return true;
+                    }
+                };
+            }
+        };
+        NamedAnalyzer normalizer = new NamedAnalyzer("strip_trailing_zero", AnalyzerScope.INDEX, rawAnalyzer);
+
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                Document d1 = new Document();
+                d1.add(new StringField("ext_id", "id_1", Field.Store.YES));
+                d1.add(new StoredField("tag", "doc_one"));
+                writer.addDocument(d1);
+
+                Document d2 = new Document();
+                d2.add(new StringField("ext_id", "id_25", Field.Store.YES));
+                d2.add(new StoredField("tag", "doc_twentyfive"));
+                writer.addDocument(d2);
+                writer.commit();
+            }
+
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                // IDs 10 (0.40) and 100 (0.90) both normalize to "id_1" -> deduplicated keeping max score 0.90;
+                // ID 250 (0.75) normalizes to "id_25".
+                ExternalSliceQuery query = ExternalSliceQuery.createTrusted(
+                    new ExternalScoreQueryBuilder.ResolvedIdField("ext_id", ExternalSliceQuery.LookupMode.KEYWORD_TERM, normalizer),
+                    new long[] { 10L, 100L, 250L },
+                    new float[] { 0.40f, 0.90f, 0.75f },
+                    0,
+                    3
+                );
+                TopDocs hits = searcher.search(query, 10);
+                assertThat(hits.totalHits.value(), equalTo(2L));
+                assertThat(reader.storedFields().document(hits.scoreDocs[0].doc).get("tag"), equalTo("doc_one"));
+                assertThat((double) hits.scoreDocs[0].score, closeTo(0.90d, 1e-6));
+                assertThat(reader.storedFields().document(hits.scoreDocs[1].doc).get("tag"), equalTo("doc_twentyfive"));
+                assertThat((double) hits.scoreDocs[1].score, closeTo(0.75d, 1e-6));
+            }
+        } finally {
+            normalizer.close();
         }
     }
 

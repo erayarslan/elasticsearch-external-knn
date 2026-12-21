@@ -19,6 +19,9 @@ package org.elasticsearch.plugin.externalknn.es;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
+import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.IndexSearcher;
@@ -29,33 +32,45 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.ArrayUtil;
-import org.elasticsearch.common.settings.Setting;
-import org.elasticsearch.index.IndexSettings;
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.index.mapper.Uid;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Native Lucene {@link Query} that intersects a sorted slice of non-negative {@code long} external
- * document IDs with a segment's BKD tree ({@link PointValues}), pruning cells outside the target ID
- * range via binary search. Frequently queried segments can reuse an immutable table of point IDs and
- * doc IDs. Both paths score matches from the current query's external KNN hits.
+ * Native Lucene {@link Query} that resolves a sorted slice of non-negative {@code long} external
+ * document IDs against a segment using either:
+ * <ul>
+ *   <li>{@link LookupMode#LONG_POINT}: 1D BKD {@link PointValues} intersection,</li>
+ *   <li>{@link LookupMode#KEYWORD_TERM}: inverted {@link TermsEnum#seekExact(BytesRef)} against an
+ *       indexed {@code keyword} field (honoring any configured normalizer), or</li>
+ *   <li>{@link LookupMode#ES_ID_TERM}: inverted {@link TermsEnum#seekExact(BytesRef)} against
+ *       Elasticsearch's native {@code _id} field ({@link Uid#encodeId(String)}).</li>
+ * </ul>
+ * All paths score matches from the current query's external KNN hits with Block-Max WAND support.
  * <p>
  * {@link Weight#isCacheable(LeafReaderContext)} always returns {@code false} so dynamic per-query
  * external KNN hits never pollute Lucene's {@code IndicesQueryCache}.
  */
 public final class ExternalSliceQuery extends Query {
 
-    public static final Setting<Boolean> CACHE_ID_LOOKUP = Setting.boolSetting(
-        "index.external_knn.cache_id_lookup", true, Setting.Property.IndexScope
-    );
-    private static final SegmentIdLookupCache LOOKUPS = new SegmentIdLookupCache(
-        Math.min(64L << 20, Runtime.getRuntime().maxMemory() / 100)
-    );
+    /**
+     * Lucene lookup strategy used to resolve external {@code long} IDs into segment-local doc IDs.
+     */
+    public enum LookupMode {
+        LONG_POINT,
+        KEYWORD_TERM,
+        ES_ID_TERM
+    }
 
-    private final boolean cacheIdLookup;
     private final String idField;
+    private final LookupMode lookupMode;
+    @Nullable
+    private final NamedAnalyzer keywordNormalizer;
     private final long[] ids;
     private final float[] scores;
     private final int start;
@@ -67,30 +82,61 @@ public final class ExternalSliceQuery extends Query {
     }
 
     public ExternalSliceQuery(String idField, long[] ids, float[] scores, int start, int end, float boost) {
-        this(idField, ids, scores, start, end, boost, true, true);
+        this(idField, LookupMode.LONG_POINT, null, ids, scores, start, end, boost, true);
+    }
+
+    public ExternalSliceQuery(String idField, long[] ids, float[] scores, int start, int end, float boost, LookupMode lookupMode) {
+        this(idField, lookupMode, null, ids, scores, start, end, boost, true);
     }
 
     /**
      * Zero-copy internal factory for pre-validated, unshared immutable slices produced by
      * {@link ExternalScoreQueryBuilder} or {@link ExternalKnnQueryBuilder}.
      */
-    static ExternalSliceQuery createTrusted(String idField, long[] ids, float[] scores, int start, int end, IndexSettings settings) {
-        boolean cache = CACHE_ID_LOOKUP.get(settings.getSettings());
-        return new ExternalSliceQuery(idField, ids, scores, start, end, 1.0f, false, cache);
+    static ExternalSliceQuery createTrusted(String idField, long[] ids, float[] scores, int start, int end) {
+        return createTrusted(
+            new ExternalScoreQueryBuilder.ResolvedIdField(idField, LookupMode.LONG_POINT, null),
+            ids,
+            scores,
+            start,
+            end
+        );
+    }
+
+    static ExternalSliceQuery createTrusted(
+        ExternalScoreQueryBuilder.ResolvedIdField resolvedField,
+        long[] ids,
+        float[] scores,
+        int start,
+        int end
+    ) {
+        return new ExternalSliceQuery(
+            resolvedField.fieldName(),
+            resolvedField.lookupMode(),
+            resolvedField.keywordNormalizer(),
+            ids,
+            scores,
+            start,
+            end,
+            1.0f,
+            false
+        );
     }
 
     private ExternalSliceQuery(
         String idField,
+        LookupMode lookupMode,
+        @Nullable NamedAnalyzer keywordNormalizer,
         long[] ids,
         float[] scores,
         int start,
         int end,
         float boost,
-        boolean defensiveCopyAndValidate,
-        boolean cacheIdLookup
+        boolean defensiveCopyAndValidate
     ) {
-        this.cacheIdLookup = cacheIdLookup;
         this.idField = Objects.requireNonNull(idField, "idField must not be null");
+        this.lookupMode = Objects.requireNonNull(lookupMode, "lookupMode must not be null");
+        this.keywordNormalizer = lookupMode == LookupMode.KEYWORD_TERM ? keywordNormalizer : null;
         Objects.requireNonNull(ids, "ids must not be null");
         Objects.requireNonNull(scores, "scores must not be null");
         if (ids.length != scores.length) {
@@ -131,6 +177,10 @@ public final class ExternalSliceQuery extends Query {
         return idField;
     }
 
+    public LookupMode lookupMode() {
+        return lookupMode;
+    }
+
     public int sliceSize() {
         return end - start;
     }
@@ -158,6 +208,10 @@ public final class ExternalSliceQuery extends Query {
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float weightBoost) {
         final float effectiveBoost = sanitizeBoost(this.boost, weightBoost);
+        final boolean needsScores = scoreMode.needsScores();
+        final EncodedTerms encodedTerms = (lookupMode != LookupMode.LONG_POINT && start < end)
+            ? encodeTerms(lookupMode, idField, keywordNormalizer, ids, scores, start, end, effectiveBoost, needsScores)
+            : null;
         return new Weight(this) {
             @Override
             public boolean isCacheable(LeafReaderContext ctx) {
@@ -168,6 +222,9 @@ public final class ExternalSliceQuery extends Query {
             public ScorerSupplier scorerSupplier(LeafReaderContext ctx) throws IOException {
                 if (start == end) {
                     return null;
+                }
+                if (lookupMode != LookupMode.LONG_POINT) {
+                    return termScorerSupplier(ctx, encodedTerms, needsScores);
                 }
                 PointValues values = ctx.reader().getPointValues(idField);
                 if (values == null
@@ -194,29 +251,88 @@ public final class ExternalSliceQuery extends Query {
                     int pos = Arrays.binarySearch(ids, first, end, segMax);
                     limit = pos >= 0 ? pos + 1 : -pos - 1;
                 }
-                final boolean needsScores = scoreMode.needsScores();
                 SegmentMatchCollector collector = new SegmentMatchCollector(ids, scores, first, limit, effectiveBoost, needsScores);
-                SegmentIdLookupCache.Table table = cacheIdLookup
-                    ? LOOKUPS.get(ctx.reader().getCoreCacheHelper(), idField, values, limit - first)
-                    : null;
-                if (table != null) {
-                    collector.collectFrom(table);
-                } else {
-                    values.intersect(collector);
-                }
-                if (collector.matchCount == 0) {
+                values.intersect(collector);
+                return buildScorerSupplier(collector.matchDocs, collector.matchScores, collector.matchCount, needsScores);
+            }
+
+            private ScorerSupplier termScorerSupplier(LeafReaderContext ctx, @Nullable EncodedTerms encoded, boolean needsScores)
+                throws IOException {
+                if (encoded == null || encoded.count == 0) {
                     return null;
                 }
-
-                if (needsScores == false) {
-                    int count = sortAndDeduplicateDocsOnly(collector.matchDocs, collector.matchCount);
-                    return new DefaultScorerSupplier(new ExternalSliceNoScoreScorer(collector.matchDocs, count));
+                Terms terms = ctx.reader().terms(idField);
+                if (terms == null || terms.size() == 0) {
+                    return null;
+                }
+                BytesRef[] targetTerms = encoded.terms;
+                float[] targetScores = encoded.scores;
+                int termCount = encoded.count;
+                BytesRef segMin = terms.getMin();
+                BytesRef segMax = terms.getMax();
+                int first = 0;
+                int limit = termCount;
+                if (segMin != null && segMax != null) {
+                    first = firstTermInRange(targetTerms, termCount, segMin, segMax);
+                    if (first == termCount) {
+                        return null;
+                    }
+                    if (segMax.compareTo(targetTerms[termCount - 1]) < 0) {
+                        int pos = Arrays.binarySearch(targetTerms, first, termCount, segMax);
+                        limit = pos >= 0 ? pos + 1 : -pos - 1;
+                    }
+                    if (first >= limit) {
+                        return null;
+                    }
                 }
 
-                int count = sortAndDeduplicateDocMatches(collector.matchDocs, collector.matchScores, collector.matchCount);
-                float[] suffixMax = buildSuffixMax(collector.matchScores, count);
-                float[] blockMax = buildBlockMax(collector.matchScores, count);
-                ExternalSliceScorer scorer = new ExternalSliceScorer(collector.matchDocs, collector.matchScores, suffixMax, blockMax, count);
+                int initialCapacity = Math.min(Math.max(8, limit - first), 256);
+                int[] matchDocs = new int[initialCapacity];
+                float[] matchScores = needsScores ? new float[initialCapacity] : null;
+                int matchCount = 0;
+
+                TermsEnum termsEnum = terms.iterator();
+                PostingsEnum postings = null;
+                for (int i = first; i < limit; i++) {
+                    if (termsEnum.seekExact(targetTerms[i])) {
+                        postings = termsEnum.postings(postings, PostingsEnum.NONE);
+                        float score = needsScores ? targetScores[i] : 0.0f;
+                        int docID;
+                        while ((docID = postings.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+                            if (matchCount == matchDocs.length) {
+                                matchDocs = ArrayUtil.grow(matchDocs);
+                                if (needsScores) {
+                                    matchScores = ArrayUtil.grow(matchScores);
+                                }
+                            }
+                            matchDocs[matchCount] = docID;
+                            if (needsScores) {
+                                matchScores[matchCount] = score;
+                            }
+                            matchCount++;
+                        }
+                    }
+                }
+                return buildScorerSupplier(matchDocs, matchScores, matchCount, needsScores);
+            }
+
+            private ScorerSupplier buildScorerSupplier(
+                int[] matchDocs,
+                @Nullable float[] matchScores,
+                int matchCount,
+                boolean needsScores
+            ) {
+                if (matchCount == 0) {
+                    return null;
+                }
+                if (needsScores == false) {
+                    int count = sortAndDeduplicateDocsOnly(matchDocs, matchCount);
+                    return new DefaultScorerSupplier(new ExternalSliceNoScoreScorer(matchDocs, count));
+                }
+                int count = sortAndDeduplicateDocMatches(matchDocs, matchScores, matchCount);
+                float[] suffixMax = buildSuffixMax(matchScores, count);
+                float[] blockMax = buildBlockMax(matchScores, count);
+                ExternalSliceScorer scorer = new ExternalSliceScorer(matchDocs, matchScores, suffixMax, blockMax, count);
                 return new DefaultScorerSupplier(scorer);
             }
 
@@ -232,6 +348,193 @@ public final class ExternalSliceQuery extends Query {
                 return Explanation.noMatch("no matching external_slice hit for doc [" + doc + "] on field [" + idField + "]");
             }
         };
+    }
+
+    private record EncodedTerms(BytesRef[] terms, @Nullable float[] scores, int count) {}
+
+    private static EncodedTerms encodeTerms(
+        LookupMode lookupMode,
+        String idField,
+        @Nullable NamedAnalyzer keywordNormalizer,
+        long[] ids,
+        float[] scores,
+        int start,
+        int end,
+        float effectiveBoost,
+        boolean needsScores
+    ) {
+        int n = end - start;
+        BytesRef[] encodedTerms = new BytesRef[n];
+        float[] encodedScores = needsScores ? new float[n] : null;
+        int count = 0;
+
+        if (lookupMode == LookupMode.KEYWORD_TERM && keywordNormalizer == null) {
+            int totalBytes = 0;
+            for (int i = start; i < end; i++) {
+                totalBytes += asciiLongLength(ids[i]);
+            }
+            byte[] asciiBuf = new byte[totalBytes];
+            int offset = 0;
+            for (int i = start; i < end; i++) {
+                int len = writeAsciiLong(ids[i], asciiBuf, offset);
+                encodedTerms[count] = new BytesRef(asciiBuf, offset, len);
+                if (needsScores) {
+                    encodedScores[count] = sanitizeMultipliedScore(scores[i], effectiveBoost);
+                }
+                offset += len;
+                count++;
+            }
+        } else if (lookupMode == LookupMode.KEYWORD_TERM) {
+            for (int i = start; i < end; i++) {
+                BytesRef normalized = keywordNormalizer.normalize(idField, Long.toString(ids[i]));
+                if (normalized == null) {
+                    continue;
+                }
+                encodedTerms[count] = BytesRef.deepCopyOf(normalized);
+                if (needsScores) {
+                    encodedScores[count] = sanitizeMultipliedScore(scores[i], effectiveBoost);
+                }
+                count++;
+            }
+        } else {
+            for (int i = start; i < end; i++) {
+                encodedTerms[count] = Uid.encodeId(Long.toString(ids[i]));
+                if (needsScores) {
+                    encodedScores[count] = sanitizeMultipliedScore(scores[i], effectiveBoost);
+                }
+                count++;
+            }
+        }
+
+        if (count > 1) {
+            sortTermsLexicographically(encodedTerms, encodedScores, count);
+            if (keywordNormalizer != null) {
+                count = deduplicateSortedTerms(encodedTerms, encodedScores, count);
+            }
+        }
+        return new EncodedTerms(encodedTerms, encodedScores, count);
+    }
+
+    private static int asciiLongLength(long value) {
+        long limit = 10L;
+        for (int digits = 1; digits < 19; digits++) {
+            if (value < limit) {
+                return digits;
+            }
+            limit *= 10L;
+        }
+        return 19;
+    }
+
+    private static int writeAsciiLong(long value, byte[] buf, int offset) {
+        int len = asciiLongLength(value);
+        int pos = offset + len;
+        long v = value;
+        do {
+            long q = v / 10L;
+            buf[--pos] = (byte) ('0' + (v - q * 10L));
+            v = q;
+        } while (v != 0L);
+        return len;
+    }
+
+    private static void sortTermsLexicographically(BytesRef[] terms, @Nullable float[] scores, int count) {
+        if (count <= 32) {
+            for (int i = 1; i < count; i++) {
+                BytesRef keyTerm = terms[i];
+                float keyScore = scores != null ? scores[i] : 0.0f;
+                int j = i - 1;
+                while (j >= 0 && terms[j].compareTo(keyTerm) > 0) {
+                    terms[j + 1] = terms[j];
+                    if (scores != null) {
+                        scores[j + 1] = scores[j];
+                    }
+                    j--;
+                }
+                terms[j + 1] = keyTerm;
+                if (scores != null) {
+                    scores[j + 1] = keyScore;
+                }
+            }
+            return;
+        }
+        for (int i = (count >>> 1) - 1; i >= 0; i--) {
+            siftDownTerms(terms, scores, i, count);
+        }
+        for (int endIdx = count - 1; endIdx > 0; endIdx--) {
+            BytesRef tmpTerm = terms[0];
+            terms[0] = terms[endIdx];
+            terms[endIdx] = tmpTerm;
+            if (scores != null) {
+                float tmpScore = scores[0];
+                scores[0] = scores[endIdx];
+                scores[endIdx] = tmpScore;
+            }
+            siftDownTerms(terms, scores, 0, endIdx);
+        }
+    }
+
+    private static void siftDownTerms(BytesRef[] terms, @Nullable float[] scores, int root, int heapSize) {
+        BytesRef rootTerm = terms[root];
+        float rootScore = scores != null ? scores[root] : 0.0f;
+        int half = heapSize >>> 1;
+        while (root < half) {
+            int child = (root << 1) + 1;
+            int right = child + 1;
+            if (right < heapSize && terms[right].compareTo(terms[child]) > 0) {
+                child = right;
+            }
+            if (rootTerm.compareTo(terms[child]) >= 0) {
+                break;
+            }
+            terms[root] = terms[child];
+            if (scores != null) {
+                scores[root] = scores[child];
+            }
+            root = child;
+        }
+        terms[root] = rootTerm;
+        if (scores != null) {
+            scores[root] = rootScore;
+        }
+    }
+
+    private static int deduplicateSortedTerms(BytesRef[] terms, @Nullable float[] scores, int count) {
+        int out = 0;
+        BytesRef current = terms[0];
+        float maxScore = scores != null ? scores[0] : 0.0f;
+        for (int i = 1; i < count; i++) {
+            if (terms[i].equals(current)) {
+                if (scores != null && scores[i] > maxScore) {
+                    maxScore = scores[i];
+                }
+            } else {
+                terms[out] = current;
+                if (scores != null) {
+                    scores[out] = maxScore;
+                }
+                out++;
+                current = terms[i];
+                maxScore = scores != null ? scores[i] : 0.0f;
+            }
+        }
+        terms[out] = current;
+        if (scores != null) {
+            scores[out] = maxScore;
+        }
+        return out + 1;
+    }
+
+    static int firstTermInRange(BytesRef[] sortedTerms, int count, BytesRef min, BytesRef max) {
+        if (count <= 0 || min.compareTo(max) > 0 || sortedTerms[count - 1].compareTo(min) < 0 || sortedTerms[0].compareTo(max) > 0) {
+            return count;
+        }
+        if (sortedTerms[0].compareTo(min) >= 0) {
+            return 0;
+        }
+        int pos = Arrays.binarySearch(sortedTerms, 0, count, min);
+        int first = pos >= 0 ? pos : -pos - 1;
+        return sortedTerms[first].compareTo(max) <= 0 ? first : count;
     }
 
     static int firstTargetInRange(long[] ids, int start, int end, long min, long max) {
@@ -417,6 +720,9 @@ public final class ExternalSliceQuery extends Query {
     public String toString(String field) {
         StringBuilder sb = new StringBuilder("ExternalSliceQuery(");
         sb.append("id_field=").append(idField);
+        if (lookupMode != LookupMode.LONG_POINT) {
+            sb.append(", mode=").append(lookupMode);
+        }
         sb.append(", slice_size=").append(end - start);
         if (boost != 1.0f) {
             sb.append(", boost=").append(boost);
@@ -432,6 +738,8 @@ public final class ExternalSliceQuery extends Query {
         }
         ExternalSliceQuery other = (ExternalSliceQuery) obj;
         return Objects.equals(idField, other.idField)
+            && lookupMode == other.lookupMode
+            && Objects.equals(keywordNormalizer, other.keywordNormalizer)
             && Float.floatToIntBits(boost) == Float.floatToIntBits(other.boost)
             && (end - start) == (other.end - other.start)
             && Arrays.equals(ids, start, end, other.ids, other.start, other.end)
@@ -442,6 +750,8 @@ public final class ExternalSliceQuery extends Query {
     public int hashCode() {
         int h = classHash();
         h = 31 * h + idField.hashCode();
+        h = 31 * h + lookupMode.hashCode();
+        h = 31 * h + Objects.hashCode(keywordNormalizer);
         h = 31 * h + Float.floatToIntBits(boost);
         for (int i = start; i < end; i++) {
             h = 31 * h + Long.hashCode(ids[i]);
@@ -508,17 +818,6 @@ public final class ExternalSliceQuery extends Query {
                 int docID;
                 while ((docID = iterator.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
                     recordMatchWithScore(docID, score);
-                }
-            }
-        }
-
-        private void collectFrom(SegmentIdLookupCache.Table table) {
-            int pos = 0;
-            for (int i = start; i < end; i++) {
-                long id = targetIds[i];
-                pos = table.lowerBound(id, pos);
-                while (pos < table.ids().length && table.ids()[pos] == id) {
-                    recordMatch(table.docs()[pos++], i);
                 }
             }
         }

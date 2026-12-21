@@ -1192,7 +1192,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
         // and transient fallback degradations change independently of Elasticsearch shard refreshes.
         context.disableCache();
 
-        String resolvedField = ExternalScoreQueryBuilder.resolveLongIdField(context, idField, NAME);
+        ExternalScoreQueryBuilder.ResolvedIdField resolvedField = ExternalScoreQueryBuilder.resolveIdField(context, idField, NAME);
         if (resolvedField == null) {
             return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
         }
@@ -1218,7 +1218,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
         );
 
         return new ExternalShardKnnQuery(
-            resolvedField,
+            resolvedField.fieldName(),
             resolvedProviderName,
             shardId,
             resolvedIndex,
@@ -1236,7 +1236,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
 
     private Query executeShardQuery(
         SearchExecutionContext context,
-        String resolvedField,
+        ExternalScoreQueryBuilder.ResolvedIdField resolvedField,
         @Nullable String resolvedProviderName,
         ShardContext shardContext,
         KnnSearchRequest shardRequest
@@ -1365,7 +1365,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
         if (hits == null || hits.isEmpty()) {
             return new MatchNoDocsQuery("empty external_knn shard [" + shardContext.shardId() + "] result");
         }
-        return ExternalSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length, context.getIndexSettings());
+        return ExternalSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length);
     }
 
     private Query handleShardError(

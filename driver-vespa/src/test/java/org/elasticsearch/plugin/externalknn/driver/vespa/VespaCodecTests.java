@@ -17,10 +17,16 @@
 package org.elasticsearch.plugin.externalknn.driver.vespa;
 
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
+import org.elasticsearch.plugin.externalknn.model.KnnSearchRequest;
 import org.elasticsearch.plugin.externalknn.model.ScoreNormalization;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
@@ -321,6 +327,7 @@ public class VespaCodecTests extends ESTestCase {
             90,
             null,
             null,
+            "ext_id",
             null,
             true,
             VespaTargetHitsMode.TARGET_HITS,
@@ -332,14 +339,75 @@ public class VespaCodecTests extends ESTestCase {
             matchFeaturesOpts.writeTo(out);
             VespaQueryOptions decoded = VespaQueryOptions.readFrom(out.bytes().streamInput());
             assertThat(decoded, equalTo(matchFeaturesOpts));
+            assertThat(decoded.idField(), equalTo("ext_id"));
             assertThat(decoded.idFromMatchFeatures(), equalTo(Boolean.TRUE));
+        }
+
+        // XContent round-trip preserves vespa.id_field
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.startObject();
+            matchFeaturesOpts.writeXContentFields(builder, ToXContent.EMPTY_PARAMS);
+            builder.endObject();
+            String json = BytesReference.bytes(builder).utf8ToString();
+            try (
+                XContentParser parser = XContentType.JSON.xContent()
+                    .createParser(XContentParserConfiguration.EMPTY, json)
+            ) {
+                assertThat(parser.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+                assertThat(VespaQueryOptions.fromXContent(parser), equalTo(matchFeaturesOpts));
+            }
         }
 
         // id_from_document_id=true and id_from_match_features=true are mutually exclusive
         expectThrows(
             IllegalArgumentException.class,
-            () -> new VespaQueryOptions(null, null, null, null, null, true, true, null, null, null, null)
+            () -> new VespaQueryOptions(null, null, null, null, null, null, true, true, null, null, null, null)
         );
+        // id_from_document_id=true and vespa.id_field are mutually exclusive
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new VespaQueryOptions(null, null, null, null, null, "ext_id", true, null, null, null, null, null)
+        );
+
+        // VespaKnnDriver allows ES _id paired with vespa.id_field="ext_id" + id_from_match_features=true
+        try (
+            AsyncVespaClient client = new AsyncVespaClient(
+                Runnable::run,
+                null,
+                null,
+                List.of("http://127.0.0.1:8080"),
+                VespaHttpVersion.HTTP_1_1,
+                TimeValue.timeValueSeconds(1),
+                TimeValue.timeValueSeconds(1),
+                4,
+                null,
+                "q",
+                null,
+                true,
+                ScoreNormalization.CLAMP_ZERO,
+                VespaVectorEncoding.HEX,
+                VespaTargetHitsMode.TARGET_HITS,
+                "Authorization",
+                "Bearer",
+                null,
+                null
+            )
+        ) {
+            VespaKnnDriver driver = new VespaKnnDriver("vespa_test", client);
+            driver.validateRequest(
+                new KnnSearchRequest(
+                    "bench_doc",
+                    "embedding",
+                    new float[] { 1.0f, 0.0f },
+                    "_id",
+                    10,
+                    null,
+                    null,
+                    matchFeaturesOpts
+                ),
+                false
+            );
+        }
     }
 
     public void testMatchFeaturesYqlEncodingAndResponseParsing() throws Exception {
