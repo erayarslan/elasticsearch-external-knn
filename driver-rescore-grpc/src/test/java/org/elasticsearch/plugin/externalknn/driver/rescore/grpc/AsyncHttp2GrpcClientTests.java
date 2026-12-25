@@ -27,7 +27,9 @@ import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
 import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
 import org.elasticsearch.test.ESTestCase;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,8 +40,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLContextSpi;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSessionContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
 
 /**
  * Unit tests for {@link AsyncHttp2GrpcClient} covering {@code h2c}, TLS ALPN {@code h2},
@@ -455,5 +469,212 @@ public class AsyncHttp2GrpcClientTests extends ESTestCase {
                 assertEquals(((20L + i) % 100) / 100.0f, resp.scores()[0], 1e-6f);
             }
         }
+    }
+
+    public void testTls13PostHandshakeKeyUpdateAndZeroProgressWrapGuard() throws Exception {
+        MockGrpcRescoreServer.TlsMaterial tls = MockGrpcRescoreServer.generateSelfSignedTls(createTempDir());
+        SSLContext baseClientSsl = HttpClientSupport.buildSslContextFromPem(
+            tls.caCertPem().getBytes(StandardCharsets.UTF_8),
+            "test.tls.ca_cert"
+        );
+        AtomicBoolean injectedNeedTaskRan = new AtomicBoolean(false);
+        AtomicInteger injectedNeedTaskCount = new AtomicInteger(0);
+        SSLContext chaosClientSsl = wrapSslContextWithPostHandshakeNeedTask(
+            baseClientSsl,
+            injectedNeedTaskCount,
+            injectedNeedTaskRan
+        );
+
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2Tls(
+                tls.serverSslContext(),
+                req -> {
+                    float[] scores = new float[req.ids().length];
+                    for (int i = 0; i < req.ids().length; i++) {
+                        scores[i] = ((req.ids()[i] % 100) + 1) / 100.0f;
+                    }
+                    return MockGrpcResponse.ok(new RescoreResponse(scores, null, false, null, 9L));
+                }
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "tls_rekey_chaos",
+                List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                32,
+                null,
+                null,
+                chaosClientSsl,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            // Trigger real TLS 1.3 RFC 8446 KeyUpdate every 3 requests on the single persistent h2 connection
+            server.setTlsRekeyEvery(3);
+
+            float[] vec = new float[256];
+            vec[0] = 1.0f;
+            long[] ids = new long[128];
+            for (int i = 0; i < ids.length; i++) {
+                ids[i] = i + 1L;
+            }
+
+            for (int wave = 0; wave < 5; wave++) {
+                List<CompletableFuture<RescoreResponse>> batch = new ArrayList<>(6);
+                for (int j = 0; j < 6; j++) {
+                    batch.add(
+                        client.rescoreAsync(new RescoreRequest(vec, ids, null, Map.of(), "idx", (wave * 6 + j) % 4))
+                    );
+                }
+                for (CompletableFuture<RescoreResponse> f : batch) {
+                    RescoreResponse resp = f.get(5, TimeUnit.SECONDS);
+                    assertEquals(ids.length, resp.scores().length);
+                    assertEquals(0.02f, resp.scores()[0], 1e-6f);
+                }
+            }
+
+            assertTrue("Expected real TLS 1.3 KeyUpdate rekeys during stream traffic", server.tlsRekeyCount() >= 5);
+            assertTrue("Expected injected post-handshake NEED_TASK on wrap to trigger", injectedNeedTaskCount.get() >= 1);
+            assertTrue("Expected injected NEED_TASK delegated task to execute without spinning", injectedNeedTaskRan.get());
+        }
+    }
+
+    /**
+     * Wraps a real TLS {@link SSLContext} so the first post-handshake application {@code wrap()} call
+     * simulates a zero-consumption {@code NEED_TASK} transition (as occurs on TLS 1.3 rekey/renegotiation),
+     * proving {@code wrapAndFlushTls()} executes delegated tasks cleanly instead of spinning forever.
+     */
+    private static SSLContext wrapSslContextWithPostHandshakeNeedTask(
+        SSLContext delegate,
+        AtomicInteger injectedCount,
+        AtomicBoolean delegatedTaskRan
+    ) {
+        return new SSLContext(new SSLContextSpi() {
+            @Override
+            protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) {}
+
+            @Override
+            protected SSLSocketFactory engineGetSocketFactory() {
+                return delegate.getSocketFactory();
+            }
+
+            @Override
+            protected SSLServerSocketFactory engineGetServerSocketFactory() {
+                return delegate.getServerSocketFactory();
+            }
+
+            @Override
+            protected SSLEngine engineCreateSSLEngine() {
+                return wrapEngine(delegate.createSSLEngine());
+            }
+
+            @Override
+            protected SSLEngine engineCreateSSLEngine(String host, int port) {
+                return wrapEngine(delegate.createSSLEngine(host, port));
+            }
+
+            @Override
+            protected SSLSessionContext engineGetServerSessionContext() {
+                return delegate.getServerSessionContext();
+            }
+
+            @Override
+            protected SSLSessionContext engineGetClientSessionContext() {
+                return delegate.getClientSessionContext();
+            }
+
+            private SSLEngine wrapEngine(SSLEngine inner) {
+                return new SSLEngine(inner.getPeerHost(), inner.getPeerPort()) {
+                    private boolean pendingInjectedTask;
+                    private boolean injectedOnce;
+
+                    @Override
+                    public SSLEngineResult wrap(ByteBuffer[] srcs, int offset, int length, ByteBuffer dst) throws SSLException {
+                        boolean hasAppData = false;
+                        for (int i = offset; i < offset + length; i++) {
+                            if (srcs[i].hasRemaining()) {
+                                hasAppData = true;
+                                break;
+                            }
+                        }
+                        if (hasAppData
+                            && injectedOnce == false
+                            && inner.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING) {
+                            injectedOnce = true;
+                            pendingInjectedTask = true;
+                            injectedCount.incrementAndGet();
+                            return new SSLEngineResult(
+                                SSLEngineResult.Status.OK,
+                                SSLEngineResult.HandshakeStatus.NEED_TASK,
+                                0,
+                                0
+                            );
+                        }
+                        return inner.wrap(srcs, offset, length, dst);
+                    }
+
+                    @Override
+                    public SSLEngineResult unwrap(ByteBuffer src, ByteBuffer[] dsts, int offset, int length) throws SSLException {
+                        return inner.unwrap(src, dsts, offset, length);
+                    }
+
+                    @Override
+                    public Runnable getDelegatedTask() {
+                        if (pendingInjectedTask) {
+                            return () -> {
+                                pendingInjectedTask = false;
+                                delegatedTaskRan.set(true);
+                            };
+                        }
+                        return inner.getDelegatedTask();
+                    }
+
+                    @Override
+                    public SSLEngineResult.HandshakeStatus getHandshakeStatus() {
+                        return pendingInjectedTask
+                            ? SSLEngineResult.HandshakeStatus.NEED_TASK
+                            : inner.getHandshakeStatus();
+                    }
+
+                    @Override
+                    public String getApplicationProtocol() {
+                        return inner.getApplicationProtocol();
+                    }
+
+                    @Override
+                    public SSLParameters getSSLParameters() {
+                        return inner.getSSLParameters();
+                    }
+
+                    @Override
+                    public void setSSLParameters(SSLParameters params) {
+                        inner.setSSLParameters(params);
+                    }
+
+                    @Override public String[] getSupportedCipherSuites() { return inner.getSupportedCipherSuites(); }
+                    @Override public String[] getEnabledCipherSuites() { return inner.getEnabledCipherSuites(); }
+                    @Override public void setEnabledCipherSuites(String[] suites) { inner.setEnabledCipherSuites(suites); }
+                    @Override public String[] getSupportedProtocols() { return inner.getSupportedProtocols(); }
+                    @Override public String[] getEnabledProtocols() { return inner.getEnabledProtocols(); }
+                    @Override public void setEnabledProtocols(String[] protocols) { inner.setEnabledProtocols(protocols); }
+                    @Override public SSLSession getSession() { return inner.getSession(); }
+                    @Override public SSLSession getHandshakeSession() { return inner.getHandshakeSession(); }
+                    @Override public void beginHandshake() throws SSLException { inner.beginHandshake(); }
+                    @Override public void closeInbound() throws SSLException { inner.closeInbound(); }
+                    @Override public boolean isInboundDone() { return inner.isInboundDone(); }
+                    @Override public void closeOutbound() { inner.closeOutbound(); }
+                    @Override public boolean isOutboundDone() { return inner.isOutboundDone(); }
+                    @Override public void setUseClientMode(boolean mode) { inner.setUseClientMode(mode); }
+                    @Override public boolean getUseClientMode() { return inner.getUseClientMode(); }
+                    @Override public void setNeedClientAuth(boolean need) { inner.setNeedClientAuth(need); }
+                    @Override public boolean getNeedClientAuth() { return inner.getNeedClientAuth(); }
+                    @Override public void setWantClientAuth(boolean want) { inner.setWantClientAuth(want); }
+                    @Override public boolean getWantClientAuth() { return inner.getWantClientAuth(); }
+                    @Override public void setEnableSessionCreation(boolean flag) { inner.setEnableSessionCreation(flag); }
+                    @Override public boolean getEnableSessionCreation() { return inner.getEnableSessionCreation(); }
+                };
+            }
+        }, delegate.getProvider(), delegate.getProtocol()) {};
     }
 }

@@ -995,6 +995,94 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
             long strictElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - strictStartNs);
             assertTrue("Strict Stage-2 search timeout took " + strictElapsedMs + "ms", strictElapsedMs < 3_000L);
             assertNotNull(timeoutEx);
+
+            // 1b. Cluster-level search.default_search_timeout (150ms) with NO per-request timeout MUST also abort
+            //     Stage-2 async external_rescore promptly (partial and strict) AND allow explicit timeout=-1ms override.
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(t10, t10)
+                .setPersistentSettings(Settings.builder().put("search.default_search_timeout", "150ms").build())
+                .get();
+            try {
+                String noReqTimeoutJson = """
+                    {
+                      "size": 3,
+                      "query": { "match": { "title": "async rescore doc" } },
+                      "rescore": {
+                        "window_size": 18,
+                        "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": false }
+                      }
+                    }
+                    """;
+                long defStartNs = System.nanoTime();
+                try (CapturedSearch defTimed = executeSearch("catalog_h3", noReqTimeoutJson)) {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - defStartNs);
+                    assertTrue(
+                        "Expected search.default_search_timeout=150ms to abort Stage-2 async rescore promptly, took " + elapsedMs + "ms",
+                        elapsedMs < 3_000L
+                    );
+                    assertTrue("Expected timed_out=true under search.default_search_timeout", defTimed.response().isTimedOut());
+                    assertThat(defTimed.response().getFailedShards(), equalTo(0));
+                    assertThat(defTimed.response().getHits().getHits().length, equalTo(3));
+                }
+
+                long defStrictStartNs = System.nanoTime();
+                SearchPhaseExecutionException defStrictEx = expectThrows(
+                    SearchPhaseExecutionException.class,
+                    () -> client().prepareSearch("catalog_h3")
+                        .setAllowPartialSearchResults(false)
+                        .setSource(parseSearchSource(noReqTimeoutJson))
+                        .get()
+                );
+                long defStrictElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - defStrictStartNs);
+                assertTrue("Strict search.default_search_timeout took " + defStrictElapsedMs + "ms", defStrictElapsedMs < 3_000L);
+                assertNotNull(defStrictEx);
+
+                // Explicit timeout=-1ms (SearchService.NO_TIMEOUT) MUST override cluster search.default_search_timeout=150ms
+                delayServer1Ms.set(350L);
+                String noTimeoutOverrideJson = """
+                    {
+                      "timeout": "-1ms",
+                      "size": 3,
+                      "query": { "match": { "title": "async rescore doc" } },
+                      "rescore": {
+                        "window_size": 18,
+                        "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": false }
+                      }
+                    }
+                    """;
+                try (CapturedSearch overridden = executeSearch("catalog_h3", noTimeoutOverrideJson)) {
+                    assertFalse("Explicit timeout=-1ms must override search.default_search_timeout", overridden.response().isTimedOut());
+                    assertThat(overridden.response().getFailedShards(), equalTo(0));
+                    assertThat(overridden.response().getHits().getHits().length, equalTo(3));
+                }
+
+                // Explicit timeout=0ms MUST also trigger immediate Stage-2 search timeout
+                delayServer1Ms.set(5_000L);
+                String zeroTimeoutJson = """
+                    {
+                      "timeout": "0ms",
+                      "size": 3,
+                      "query": { "match": { "title": "async rescore doc" } },
+                      "rescore": {
+                        "window_size": 18,
+                        "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": false }
+                      }
+                    }
+                    """;
+                long zeroStartNs = System.nanoTime();
+                try (CapturedSearch zeroTimed = executeSearch("catalog_h3", zeroTimeoutJson)) {
+                    long zeroElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - zeroStartNs);
+                    assertTrue("Expected timeout=0ms to abort promptly, took " + zeroElapsedMs + "ms", zeroElapsedMs < 2_000L);
+                    assertTrue("Expected timed_out=true for timeout=0ms", zeroTimed.response().isTimedOut());
+                }
+            } finally {
+                client().admin()
+                    .cluster()
+                    .prepareUpdateSettings(t10, t10)
+                    .setPersistentSettings(Settings.builder().putNull("search.default_search_timeout").build())
+                    .get();
+            }
         } finally {
             delayServer1Ms.set(0L);
             client().admin()

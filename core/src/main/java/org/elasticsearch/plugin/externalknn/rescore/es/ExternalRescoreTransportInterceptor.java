@@ -23,6 +23,7 @@ import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.lucene.grouping.TopFieldGroups;
@@ -315,8 +316,11 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         }
         return (request, channel, task) -> {
             ShardSearchRequest shardReq = extractShardSearchRequest(request);
-            ShardCancellationContext cancelCtx = shardReq != null ? ShardCancellationContext.fromShardRequest(shardReq, task) : null;
             ExternalRescoreService service = serviceSupplier.get();
+            TimeValue defaultSearchTimeout = service != null ? service.defaultSearchTimeout() : null;
+            ShardCancellationContext cancelCtx = shardReq != null
+                ? ShardCancellationContext.fromShardRequest(shardReq, task, defaultSearchTimeout)
+                : null;
             InterceptionPlan plan = service != null ? planInterception(request, isQueryIdAction) : null;
             if (plan == null) {
                 if (cancelCtx == null) {
@@ -670,7 +674,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 final boolean hadSearchContext;
                 final String degradedReason;
                 try {
-                    int maxTrimSize = Math.max(0, qsr.from() + qsr.size());
+                    int maxTrimSize = safeMaxTrimSize(qsr);
                     ExternalRescoreScoring.RescoreOutcome outcome = ExternalRescoreScoring.apply(
                         pending.originalTopDocs(),
                         pending.extractedWindow(),
@@ -753,13 +757,21 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             if (qsr.topDocs() == null || qsr.topDocs().topDocs == null) {
                 return;
             }
-            int maxTrimSize = Math.max(0, qsr.from() + qsr.size());
+            int maxTrimSize = safeMaxTrimSize(qsr);
             TopDocs orig = qsr.topDocs().topDocs;
             if (orig.scoreDocs != null && orig.scoreDocs.length > maxTrimSize) {
                 TopDocs trimmed = ExternalRescoreScoring.trimTopDocsPreservingType(orig, maxTrimSize);
                 float maxScore = trimmed.scoreDocs.length == 0 ? Float.NaN : qsr.topDocs().maxScore;
                 qsr.topDocs(new TopDocsAndMaxScore(trimmed, maxScore), qsr.sortValueFormats());
             }
+        }
+
+        private static int safeMaxTrimSize(QuerySearchResult qsr) {
+            long sum = (long) qsr.from() + (long) qsr.size();
+            if (sum <= 0L) {
+                return 0;
+            }
+            return sum >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sum;
         }
 
         private void handleScoringOrProtocolError(

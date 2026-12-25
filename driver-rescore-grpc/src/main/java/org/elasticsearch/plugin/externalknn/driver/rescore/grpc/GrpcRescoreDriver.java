@@ -125,6 +125,10 @@ public final class GrpcRescoreDriver implements RescoreDriver {
         return snapshot.maxConcurrentRequests();
     }
 
+    public int activeSelectorShardCount() {
+        return snapshot.client().selectorShardCount();
+    }
+
     @Override
     @Nullable
     public Object prepareQueryContext(@Nullable float[] queryVector, Map<String, ParamValue> params) {
@@ -141,7 +145,15 @@ public final class GrpcRescoreDriver implements RescoreDriver {
         if (closed.get()) {
             return CompletableFuture.failedFuture(new ClientClosedException("GrpcRescoreDriver [" + providerName + "] is closed"));
         }
-        return snapshot.client().rescoreAsync(request);
+        AsyncHttp2GrpcClient client = snapshot.client();
+        CompletableFuture<RescoreResponse> future = client.rescoreAsync(request);
+        if (client.isRetired() && closed.get() == false && future.isCompletedExceptionally()) {
+            AsyncHttp2GrpcClient refreshed = snapshot.client();
+            if (refreshed != client) {
+                return refreshed.rescoreAsync(request);
+            }
+        }
+        return future;
     }
 
     @Override
@@ -207,7 +219,7 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             retiringClients.add(oldClient);
         }
         if (oldClient != null) {
-            scheduleClientClose(oldClient, prevTimeoutNanos);
+            retireOldClient(oldClient, prevTimeoutNanos);
         }
     }
 
@@ -254,7 +266,7 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             retiringClients.add(oldClient);
         }
         if (oldClient != null) {
-            scheduleClientClose(oldClient, prevTimeoutNanos);
+            retireOldClient(oldClient, prevTimeoutNanos);
         }
     }
 
@@ -351,39 +363,57 @@ public final class GrpcRescoreDriver implements RescoreDriver {
         }
     }
 
-    private void scheduleClientClose(AsyncHttp2GrpcClient oldClient, long prevTimeoutNanos) {
+    private void retireOldClient(AsyncHttp2GrpcClient oldClient, long prevTimeoutNanos) {
         if (closed.get()) {
-            oldClient.close();
-            retiringClients.remove(oldClient);
+            closeRetiringClientNow(oldClient);
+            return;
+        }
+        AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
+        AtomicBoolean closeInitiated = new AtomicBoolean(false);
+        Runnable closeTask = () -> {
+            if (closeInitiated.compareAndSet(false, true) == false) {
+                return;
+            }
+            ScheduledFuture<?> f = futureRef.getAndSet(null);
+            if (f != null) {
+                f.cancel(false);
+                retirementFutures.remove(f);
+            }
+            closeRetiringClientNow(oldClient);
+        };
+        Runnable closeAsyncOnDrain = () -> {
+            if (closeInitiated.get()) {
+                return;
+            }
+            try {
+                driverContext.executor().execute(closeTask);
+            } catch (RejectedExecutionException ignored) {
+                closeTask.run();
+            }
+        };
+
+        // If no RPCs are in flight on oldClient, close immediately so selector permits are freed
+        // before returning from live settings updates / keystore reloads.
+        if (oldClient.retire(closeAsyncOnDrain)) {
+            closeTask.run();
+            return;
+        }
+
+        // RPCs are still in flight: drain cleanly and arm an upper-bound forced-close safety timer.
+        if (closed.get()) {
+            closeTask.run();
             return;
         }
         long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_MARGIN_MS);
-        AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
-        AtomicBoolean taskFinished = new AtomicBoolean(false);
-        Runnable closeTask = () -> {
-            try {
-                oldClient.close();
-            } catch (Throwable ex) {
-                logger.debug("Error closing retired gRPC client for provider [{}]", providerName, ex);
-            } finally {
-                retiringClients.remove(oldClient);
-                taskFinished.set(true);
-                ScheduledFuture<?> f = futureRef.get();
-                if (f != null) {
-                    retirementFutures.remove(f);
-                }
-            }
-        };
         if (driverContext.scheduler() != null) {
             try {
                 ScheduledFuture<?> f = driverContext.scheduler().schedule(closeTask, graceMs, TimeUnit.MILLISECONDS);
                 futureRef.set(f);
                 retirementFutures.add(f);
-                if (taskFinished.get()) {
-                    retirementFutures.remove(f);
-                } else if (closed.get()) {
+                if (closeInitiated.get() || f.isDone()) {
                     f.cancel(false);
                     retirementFutures.remove(f);
+                } else if (closed.get()) {
                     closeTask.run();
                 }
                 return;
@@ -396,6 +426,16 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             }
         }
         CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(closeTask);
+    }
+
+    private void closeRetiringClientNow(AsyncHttp2GrpcClient oldClient) {
+        try {
+            oldClient.close();
+        } catch (Throwable ex) {
+            logger.debug("Error closing retired gRPC client for provider [{}]", providerName, ex);
+        } finally {
+            retiringClients.remove(oldClient);
+        }
     }
 
     private record SslMaterial(SSLContext context, byte[] sha256) {}

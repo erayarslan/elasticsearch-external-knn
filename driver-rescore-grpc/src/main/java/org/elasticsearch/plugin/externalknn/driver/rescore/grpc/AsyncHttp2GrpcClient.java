@@ -141,6 +141,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     private final Semaphore concurrencyPermits;
     private final AtomicInteger endpointRr = new AtomicInteger(0);
     private final AtomicInteger[] endpointConnRr;
+    private final AtomicInteger activeDispatches = new AtomicInteger(0);
+    private final AtomicBoolean retired = new AtomicBoolean(false);
+    private final AtomicBoolean drainCallbackFired = new AtomicBoolean(false);
+    @Nullable
+    private volatile Runnable onDrained;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final SelectorShard[] shards;
 
@@ -264,11 +269,57 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         return maxConcurrentRequests;
     }
 
+    public int selectorShardCount() {
+        return shards.length;
+    }
+
+    public boolean isRetired() {
+        return retired.get();
+    }
+
+    /**
+     * Marks this client as retired so no new RPCs are accepted. Returns {@code true} if zero RPCs
+     * are currently in flight (caller may close immediately to release selector threads right away),
+     * or {@code false} if {@code onDrained} will be invoked once the final in-flight RPC finishes.
+     */
+    public boolean retire(Runnable onDrained) {
+        this.onDrained = Objects.requireNonNull(onDrained, "onDrained must not be null");
+        retired.set(true);
+        return activeDispatches.get() == 0 && drainCallbackFired.compareAndSet(false, true);
+    }
+
+    private boolean tryAcquireDispatch() {
+        while (true) {
+            if (closed.get() || retired.get()) {
+                return false;
+            }
+            int cur = activeDispatches.get();
+            if (activeDispatches.compareAndSet(cur, cur + 1)) {
+                if (closed.get() || retired.get()) {
+                    releaseDispatch();
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    private void releaseDispatch() {
+        int remaining = activeDispatches.decrementAndGet();
+        if (remaining == 0 && retired.get() && drainCallbackFired.compareAndSet(false, true)) {
+            Runnable cb = this.onDrained;
+            if (cb != null) {
+                cb.run();
+            }
+        }
+    }
+
     public CompletableFuture<RescoreResponse> rescoreAsync(RescoreRequest request) {
-        if (closed.get()) {
+        if (tryAcquireDispatch() == false) {
             return CompletableFuture.failedFuture(new ClientClosedException("gRPC rescore client [" + providerName + "] is closed"));
         }
         if (concurrencyPermits.tryAcquire() == false) {
+            releaseDispatch();
             return CompletableFuture.failedFuture(
                 new RejectedExecutionException(
                     "external_rescore provider [" + providerName + "] max_concurrent_requests [" + maxConcurrentRequests + "] reached"
@@ -281,6 +332,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             grpcFrame = RescoreProtoCodec.encodeGrpcRequestFrame(request);
         } catch (Throwable t) {
             concurrencyPermits.release();
+            releaseDispatch();
             return CompletableFuture.failedFuture(t);
         }
 
@@ -291,6 +343,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         Runnable releasePermitOnce = () -> {
             if (permitReleased.compareAndSet(false, true)) {
                 concurrencyPermits.release();
+                releaseDispatch();
             }
         };
 
@@ -353,6 +406,8 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
     @Override
     public void close() {
+        retired.set(true);
+        drainCallbackFired.set(true);
         if (closed.compareAndSet(false, true)) {
             for (SelectorShard shard : shards) {
                 shard.wakeup();
@@ -1097,7 +1152,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         boolean hasPendingWrites() {
-            return plainWriteQueue.isEmpty() == false || (netOut != null && netOut.position() > 0);
+            return plainWriteQueue.isEmpty() == false
+                || (netOut != null && netOut.position() > 0)
+                || (sslEngine != null && sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP);
         }
 
         void submitAttempt(RpcAttempt attempt) {
@@ -1376,13 +1433,28 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 advanceTlsHandshake();
             } else {
                 flushWrites();
+                if (endpoint.tls()
+                    && state != ConnState.CLOSED
+                    && netIn != null
+                    && netIn.position() > 0
+                    && (netOut == null || netOut.position() == 0)) {
+                    unwrapBufferedNetIn();
+                }
             }
         }
 
         private void readAndUnwrapTls() throws IOException {
             while (state != ConnState.CLOSED) {
-                if (state == ConnState.TLS_HANDSHAKING && netOut != null && netOut.position() > 0) {
+                if (netOut != null && netOut.position() > 0) {
                     if (drainNetOut() == false) {
+                        updateInterestOps();
+                        return;
+                    }
+                }
+                if ((state == ConnState.OPEN || state == ConnState.DRAINING)
+                    && sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                    wrapAndFlushTls();
+                    if (netOut != null && netOut.position() > 0) {
                         updateInterestOps();
                         return;
                     }
@@ -1409,7 +1481,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     continue;
                 }
                 unwrapBufferedNetIn();
-                if (read == 0) {
+                if (read == 0 || (netOut != null && netOut.position() > 0)) {
                     return;
                 }
             }
@@ -1441,9 +1513,19 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         if (res.bytesProduced() > 0) {
                             unwrappedAny = true;
                         }
-                        runDelegatedTasks(sslEngine);
+                        boolean ranTask = runDelegatedTasks(sslEngine);
+                        boolean postWrapFlushed = false;
                         if (sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                             wrapAndFlushTls();
+                            if (netOut != null && netOut.position() > 0) {
+                                // TCP send buffer full during post-handshake wrap; pause unwrapping until OP_WRITE drains.
+                                break;
+                            }
+                            postWrapFlushed = (sslEngine.getHandshakeStatus() != SSLEngineResult.HandshakeStatus.NEED_WRAP);
+                        }
+                        if (res.bytesConsumed() == 0 && res.bytesProduced() == 0 && ranTask == false && postWrapFlushed == false) {
+                            // Guard against zero-progress spin loops during post-handshake rekey/renegotiation.
+                            break;
                         }
                     }
                 }
@@ -1464,7 +1546,12 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
                 SSLEngineResult.HandshakeStatus hs = sslEngine.getHandshakeStatus();
                 switch (hs) {
-                    case NEED_TASK -> runDelegatedTasks(sslEngine);
+                    case NEED_TASK -> {
+                        if (runDelegatedTasks(sslEngine) == false) {
+                            updateInterestOps();
+                            return;
+                        }
+                    }
                     case NEED_WRAP -> {
                         SSLEngineResult res = sslEngine.wrap(EMPTY_BYTE_BUFFER, netOut);
                         if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
@@ -1482,6 +1569,10 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         }
                         if (res.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.FINISHED) {
                             onTlsHandshakeFinished();
+                            return;
+                        }
+                        if (res.bytesProduced() == 0 && sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                            updateInterestOps();
                             return;
                         }
                     }
@@ -1569,10 +1660,56 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 return;
             }
             // Handle post-handshake TLS records (e.g. TLS 1.3 KeyUpdate / alerts) even when no app frames are queued.
+            if (drainPostHandshakeTls() == false) {
+                return;
+            }
+            while (plainWriteQueue.isEmpty() == false) {
+                ByteBuffer head = plainWriteQueue.peek();
+                SSLEngineResult res = sslEngine.wrap(head, netOut);
+                if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                    netOut = growBuffer(netOut, netOut.capacity() * 2);
+                    continue;
+                }
+                if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
+                    drainNetOut();
+                    throw new IOException("SSLEngine closed during wrap");
+                }
+                if (head.hasRemaining() == false) {
+                    plainWriteQueue.poll();
+                }
+                if (drainNetOut() == false) {
+                    return;
+                }
+                boolean ranTask = false;
+                if (res.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_TASK
+                    || sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                    ranTask = runDelegatedTasks(sslEngine);
+                }
+                SSLEngineResult.HandshakeStatus hs = sslEngine.getHandshakeStatus();
+                if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                    if (drainPostHandshakeTls() == false) {
+                        return;
+                    }
+                    continue;
+                }
+                if (hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP) {
+                    // Engine requires inbound TLS records (e.g. renegotiation) before wrapping more app bytes.
+                    return;
+                }
+                if (res.bytesConsumed() == 0 && res.bytesProduced() == 0 && ranTask == false) {
+                    // Prevent selector CPU spin if SSLEngine makes zero progress on an outbound buffer.
+                    return;
+                }
+            }
+        }
+
+        private boolean drainPostHandshakeTls() throws IOException {
             while (true) {
                 SSLEngineResult.HandshakeStatus hs = sslEngine.getHandshakeStatus();
                 if (hs == SSLEngineResult.HandshakeStatus.NEED_TASK) {
-                    runDelegatedTasks(sslEngine);
+                    if (runDelegatedTasks(sslEngine) == false) {
+                        return false;
+                    }
                 } else if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                     SSLEngineResult res = sslEngine.wrap(EMPTY_BYTE_BUFFER, netOut);
                     if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
@@ -1584,27 +1721,13 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         throw new IOException("SSLEngine closed during post-handshake wrap");
                     }
                     if (drainNetOut() == false) {
-                        return;
+                        return false;
+                    }
+                    if (res.bytesProduced() == 0 && sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                        return false;
                     }
                 } else {
-                    break;
-                }
-            }
-            while (plainWriteQueue.isEmpty() == false) {
-                ByteBuffer head = plainWriteQueue.peek();
-                SSLEngineResult res = sslEngine.wrap(head, netOut);
-                if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
-                    netOut = growBuffer(netOut, netOut.capacity() * 2);
-                    continue;
-                }
-                if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
-                    throw new IOException("SSLEngine closed during wrap");
-                }
-                if (head.hasRemaining() == false) {
-                    plainWriteQueue.poll();
-                }
-                if (drainNetOut() == false) {
-                    return;
+                    return true;
                 }
             }
         }
@@ -1632,8 +1755,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 key.interestOps(SelectionKey.OP_CONNECT);
                 return;
             }
-            if (state == ConnState.TLS_HANDSHAKING && netOut != null && netOut.position() > 0) {
-                // Pause reads until outbound TLS handshake records drain to prevent unbounded netIn growth.
+            if (netOut != null
+                && netOut.position() > 0
+                && (state == ConnState.TLS_HANDSHAKING
+                    || (sslEngine != null && sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP))) {
+                // Pause reads until outbound TLS handshake / KeyUpdate records drain to prevent unbounded netIn growth.
                 key.interestOps(SelectionKey.OP_WRITE);
                 return;
             }
@@ -2128,11 +2254,14 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             }
         }
 
-        private static void runDelegatedTasks(SSLEngine engine) {
+        private static boolean runDelegatedTasks(SSLEngine engine) {
+            boolean ranAny = false;
             Runnable task;
             while ((task = engine.getDelegatedTask()) != null) {
+                ranAny = true;
                 task.run();
             }
+            return ranAny;
         }
 
         private static ByteBuffer growBuffer(ByteBuffer old, int newCap) {

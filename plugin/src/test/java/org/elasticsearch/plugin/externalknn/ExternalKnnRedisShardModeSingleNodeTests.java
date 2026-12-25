@@ -520,9 +520,10 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
             .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))
             .setPersistentSettings(Settings.builder().put("external_knn.providers.redis.timeout", "10s").build())
             .get();
-        CountDownLatch stall = new CountDownLatch(1);
+        CountDownLatch stall1 = new CountDownLatch(1);
+        CountDownLatch stall2 = new CountDownLatch(1);
         try {
-            shard1StallLatch.set(stall);
+            shard1StallLatch.set(stall1);
 
             // 1. Request-level search timeout (150ms) must unblock ES search thread promptly and report timed_out=true
             //    even when fallback_on_error=true!
@@ -554,6 +555,73 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
                     );
                 }
             );
+
+            // 1b. Cluster-level search.default_search_timeout (150ms) with NO per-request timeout must also
+            //     unblock stalled shard-mode external_knn promptly (both partial and allow_partial_search_results=false).
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))
+                .setPersistentSettings(Settings.builder().put("search.default_search_timeout", "150ms").build())
+                .get();
+            try {
+                String defaultTimedJson = """
+                    {
+                      "query": {
+                        "external_knn": {
+                          "index": "vec_shard_{shard_id}",
+                          "field": "emb",
+                          "vector": [0.1, 0.2, 0.3],
+                          "id_field": "ext_id",
+                          "k": 5,
+                          "fallback_on_error": true,
+                          "execution_mode": "shard"
+                        }
+                      }
+                    }
+                    """;
+                long defStartNs = System.nanoTime();
+                assertResponse(
+                    client().prepareSearch("catalog_cancel").setSource(parseSearchSource(defaultTimedJson)),
+                    defTimedResp -> {
+                        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - defStartNs);
+                        assertTrue(
+                            "Expected search.default_search_timeout=150ms to unblock shard external_knn promptly, took " + elapsedMs + "ms",
+                            elapsedMs < 3_000L
+                        );
+                        assertTrue(
+                            "Expected timed_out=true under search.default_search_timeout",
+                            defTimedResp.isTimedOut()
+                        );
+                    }
+                );
+
+                long defStrictStartNs = System.nanoTime();
+                Exception strictEx = expectThrows(
+                    Exception.class,
+                    () -> client().prepareSearch("catalog_cancel")
+                        .setAllowPartialSearchResults(false)
+                        .setSource(parseSearchSource(defaultTimedJson))
+                        .get()
+                );
+                long defStrictElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - defStrictStartNs);
+                assertTrue(
+                    "Expected strict search.default_search_timeout to fail promptly, took " + defStrictElapsedMs + "ms",
+                    defStrictElapsedMs < 3_000L
+                );
+                assertNotNull(strictEx);
+            } finally {
+                client().admin()
+                    .cluster()
+                    .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))
+                    .setPersistentSettings(Settings.builder().putNull("search.default_search_timeout").build())
+                    .get();
+            }
+
+            // Release prior stalled mock commands so shard 1's RESP2 pipeline is clear for the _tasks/_cancel test.
+            shard1StallLatch.set(null);
+            stall1.countDown();
+            Thread.sleep(50);
+            shard1StallLatch.set(stall2);
 
             // 2. Live _tasks/_cancel must immediately abort a blocked shard-mode external_knn search thread
             resetCounters();
@@ -602,7 +670,8 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
             assertNotNull(failure);
         } finally {
             shard1StallLatch.set(null);
-            stall.countDown();
+            stall1.countDown();
+            stall2.countDown();
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))

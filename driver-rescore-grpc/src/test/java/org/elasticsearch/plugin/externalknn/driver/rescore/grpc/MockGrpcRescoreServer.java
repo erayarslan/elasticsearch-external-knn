@@ -126,6 +126,8 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
     private final AtomicInteger pingAckCount = new AtomicInteger(0);
     private final AtomicInteger rstStreamReceivedCount = new AtomicInteger(0);
     private final AtomicInteger observedHeaderTableSize = new AtomicInteger(-1);
+    private final AtomicInteger tlsRekeyEvery = new AtomicInteger(0);
+    private final AtomicInteger tlsRekeyCount = new AtomicInteger(0);
     private final CopyOnWriteArrayList<DecodedRequest> recorded = new CopyOnWriteArrayList<>();
 
     private MockGrpcRescoreServer(ServerSocket serverSocket, String scheme, Function<DecodedRequest, MockGrpcResponse> handler) {
@@ -213,6 +215,14 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         return observedHeaderTableSize.get();
     }
 
+    public void setTlsRekeyEvery(int n) {
+        tlsRekeyEvery.set(Math.max(0, n));
+    }
+
+    public int tlsRekeyCount() {
+        return tlsRekeyCount.get();
+    }
+
     public List<DecodedRequest> recordedRequests() {
         return List.copyOf(recorded);
     }
@@ -291,7 +301,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
                         byte[] hb = contBuf.toByteArray();
                         contStream = -1;
                         contBuf.reset();
-                        onHeaders(sid, endS, hb, streamHeaders, streamData, out, writeLock);
+                        onHeaders(sid, endS, hb, streamHeaders, streamData, s, out, writeLock);
                     }
                     continue;
                 }
@@ -334,7 +344,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
                         boolean endStream = (flags & 0x1) != 0;
                         boolean endHeaders = (flags & 0x4) != 0;
                         if (endHeaders) {
-                            onHeaders(streamId, endStream, payload, streamHeaders, streamData, out, writeLock);
+                            onHeaders(streamId, endStream, payload, streamHeaders, streamData, s, out, writeLock);
                         } else {
                             contStream = streamId;
                             contEndStream = endStream;
@@ -348,7 +358,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
                         if ((flags & 0x1) != 0) {
                             Map<String, String> hdrs = streamHeaders.remove(streamId);
                             byte[] rawData = streamData.remove(streamId).toByteArray();
-                            dispatchStream(streamId, hdrs != null ? hdrs : Map.of(), rawData, out, writeLock);
+                            dispatchStream(streamId, hdrs != null ? hdrs : Map.of(), rawData, s, out, writeLock);
                         }
                     }
                     default -> { /* WINDOW_UPDATE, PRIORITY, etc. */ }
@@ -367,6 +377,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         byte[] headerBlock,
         Map<Integer, Map<String, String>> streamHeaders,
         Map<Integer, ByteArrayOutputStream> streamData,
+        Socket socket,
         OutputStream out,
         Object writeLock
     ) {
@@ -379,13 +390,20 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         if (endStream) {
             streamHeaders.remove(streamId);
             ByteArrayOutputStream data = streamData.remove(streamId);
-            dispatchStream(streamId, map, data != null ? data.toByteArray() : new byte[0], out, writeLock);
+            dispatchStream(streamId, map, data != null ? data.toByteArray() : new byte[0], socket, out, writeLock);
         }
     }
 
-    private void dispatchStream(int streamId, Map<String, String> headers, byte[] lpmFrame, OutputStream out, Object writeLock) {
+    private void dispatchStream(
+        int streamId,
+        Map<String, String> headers,
+        byte[] lpmFrame,
+        Socket socket,
+        OutputStream out,
+        Object writeLock
+    ) {
         DecodedRequest decoded = decodeGrpcRequestFrame(lpmFrame, headers);
-        requestCount.incrementAndGet();
+        int reqNum = requestCount.incrementAndGet();
         recorded.add(decoded);
 
         Runnable task = () -> {
@@ -400,6 +418,11 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
             }
             try {
                 synchronized (writeLock) {
+                    int rekeyInterval = tlsRekeyEvery.get();
+                    if (rekeyInterval > 0 && (reqNum % rekeyInterval) == 0 && socket instanceof SSLSocket sslSock) {
+                        sslSock.startHandshake();
+                        tlsRekeyCount.incrementAndGet();
+                    }
                     if (resp.sendPingBefore()) {
                         writeFrame(out, 0x6, 0, 0, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
                         out.flush();

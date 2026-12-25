@@ -35,6 +35,7 @@ import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
@@ -51,6 +52,7 @@ import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationExcepti
 import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.plugin.externalknn.spi.DriverContext;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -377,6 +379,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     private final ThreadContext threadContext;
     private final AtomicReference<String> defaultProvider;
     private final AtomicBoolean fallbackOnError;
+    private final AtomicReference<TimeValue> defaultSearchTimeout;
     private final ConcurrentHashMap<String, ManagedRescoreProvider> providers = new ConcurrentHashMap<>();
     private final Set<ManagedRescoreProvider> retiringProviders = ConcurrentHashMap.newKeySet();
     private final Set<ScheduledFuture<?>> retirementFutures = ConcurrentHashMap.newKeySet();
@@ -453,12 +456,17 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         this.threadContext = threadPool.getThreadContext();
         this.defaultProvider = new AtomicReference<>(ExternalRescoreSettings.DEFAULT_PROVIDER.get(settings));
         this.fallbackOnError = new AtomicBoolean(ExternalRescoreSettings.FALLBACK_ON_ERROR.get(settings));
+        this.defaultSearchTimeout = new AtomicReference<>(SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING.get(settings));
 
         try {
             initializeNodeProviders(settings);
             ClusterSettings clusterSettings = clusterService.getClusterSettings();
             clusterSettings.addSettingsUpdateConsumer(ExternalRescoreSettings.DEFAULT_PROVIDER, defaultProvider::set);
             clusterSettings.addSettingsUpdateConsumer(ExternalRescoreSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
+            if (clusterSettings.get(SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING.getKey())
+                == SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING) {
+                clusterSettings.addSettingsUpdateConsumer(SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING, defaultSearchTimeout::set);
+            }
             clusterSettings.addSettingsUpdateConsumer(
                 this::applyAllProviderUpdates,
                 dynamicAffixSettings,
@@ -496,6 +504,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         this.threadContext = threadContext;
         this.defaultProvider = new AtomicReference<>(defaultProvider != null ? defaultProvider : "");
         this.fallbackOnError = new AtomicBoolean(true);
+        this.defaultSearchTimeout = new AtomicReference<>(SearchService.NO_TIMEOUT);
         for (Map.Entry<String, RescoreDriver> entry : initialDrivers.entrySet()) {
             String name = entry.getKey();
             QueryValidation.validateProviderName("provider", name);
@@ -540,7 +549,15 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         Semaphore slots = new Semaphore(capacity);
         return loop -> {
             if (slots.tryAcquire() == false) {
-                throw new RejectedExecutionException("All external_rescore selector slots are in use");
+                boolean acquired = false;
+                try {
+                    acquired = slots.tryAcquire(50, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (acquired == false) {
+                    throw new RejectedExecutionException("All external_rescore selector slots are in use");
+                }
             }
             try {
                 selectors.execute(() -> {
@@ -976,6 +993,10 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     @Nullable
     public ScheduledExecutorService scheduler() {
         return driverContext != null ? driverContext.scheduler() : null;
+    }
+
+    public TimeValue defaultSearchTimeout() {
+        return defaultSearchTimeout.get();
     }
 
     /**

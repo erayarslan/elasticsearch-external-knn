@@ -49,14 +49,26 @@ public final class ShardCancellationContext {
 
     @Nullable
     public static ShardCancellationContext fromShardRequest(ShardSearchRequest shardReq, @Nullable Task task) {
+        return fromShardRequest(shardReq, task, null);
+    }
+
+    @Nullable
+    public static ShardCancellationContext fromShardRequest(
+        ShardSearchRequest shardReq,
+        @Nullable Task task,
+        @Nullable TimeValue defaultSearchTimeout
+    ) {
         CancellableTask cancellableTask = task instanceof CancellableTask ct ? ct : null;
         boolean hasDeadline = false;
         long deadlineNanos = 0L;
-        if (shardReq.scroll() == null && shardReq.source() != null) {
-            TimeValue timeout = shardReq.source().timeout();
-            if (timeout != null && SearchService.NO_TIMEOUT.equals(timeout) == false && timeout.nanos() > 0L) {
+        if (shardReq.scroll() == null) {
+            TimeValue reqTimeout = shardReq.source() != null ? shardReq.source().timeout() : null;
+            TimeValue effectiveTimeout = reqTimeout != null ? reqTimeout : defaultSearchTimeout;
+            if (effectiveTimeout != null
+                && SearchService.NO_TIMEOUT.equals(effectiveTimeout) == false
+                && effectiveTimeout.nanos() >= 0L) {
                 hasDeadline = true;
-                deadlineNanos = System.nanoTime() + timeout.nanos();
+                deadlineNanos = System.nanoTime() + effectiveTimeout.nanos();
             }
         }
         if (cancellableTask == null && hasDeadline == false) {
