@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package externalknn.rescore.v1;
+
+// Language-agnostic contract: keep go_package / java_package out of this file
+// and inject them per consumer via `buf.gen.yaml` (managed mode) or protoc flags.
+
+service RescoreEngine {
+  // Rescores a local shard's candidate window (e.g., up to 1,000 docs).
+  // Deadlines propagate via standard gRPC `grpc-timeout` header.
+  // Observability metadata propagates via gRPC headers: `x-es-index`, `x-es-shard-id`.
+  rpc Rescore(RescoreRequest) returns (RescoreResponse);
+}
+
+// Pure proto3 scalar value (zero well-known-type dependencies, identical
+// semantics in Go, Java, Rust, C++, and Python).
+message ParamValue {
+  oneof kind {
+    string string_value = 1;
+    int64 int64_value = 2;
+    double double_value = 3;
+    bool bool_value = 4;
+  }
+}
+
+message RescoreRequest {
+  // Query embedding (packed float32, 4 bytes/dim).
+  repeated float query_vector = 1;
+
+  // Candidate document IDs read from ES `long` doc_values in shard-window order.
+  // Signed int64 maps 1:1 between Go int64 and Java long with zero sign-bit ambiguity.
+  repeated int64 ids = 2;
+
+  // Optional first-phase ES scores aligned positionally with `ids`
+  // (empty when include_scores=false -> 0 bytes on the wire).
+  repeated float doc_scores = 3;
+
+  // Dynamic typed query parameters (e.g., collection/index, vector_field,
+  // model, metric, tenant, alpha).
+  map<string, ParamValue> params = 4;
+}
+
+message RescoreResponse {
+  // Positional scores aligned 1:1 with `RescoreRequest.ids`
+  // (`scores.len == request.ids.len`, packed 4 bytes/doc).
+  // By default, cosine engines return raw cosine similarity in [-1.0, 1.0].
+  // For missing docs, set 0.0f here and record their index in `missing_indices`.
+  repeated float scores = 1;
+
+  // Optional 0-based indices into `request.ids` for documents missing in the
+  // engine (0 bytes on the wire when all docs are found).
+  // Signed int32 maps directly to slice/array indices in both Go and Java.
+  repeated int32 missing_indices = 2;
+
+  // True if the engine returned partial/degraded scores (maps to ES
+  // X-External-Knn-Degraded header without failing the shard).
+  bool partial = 3;
+  string warning = 4;
+
+  // Optional server-side compute latency in microseconds (>= 0).
+  int64 engine_took_us = 5;
+}

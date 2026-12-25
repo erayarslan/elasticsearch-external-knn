@@ -1,0 +1,367 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.rescore.grpc;
+
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
+import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.GrpcRescoreSettings.GrpcEndpoint;
+import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
+import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreSettings;
+import org.elasticsearch.plugin.externalknn.rescore.model.ParamValue;
+import org.elasticsearch.plugin.externalknn.rescore.model.RescoreRequest;
+import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
+import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreDriver;
+import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
+import org.elasticsearch.plugin.externalknn.spi.DriverContext;
+
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLContext;
+
+/**
+ * Unary HTTP/2 gRPC {@link RescoreDriver} backed by {@link AsyncHttp2GrpcClient} with live dynamic
+ * settings updates, keystore credential/TLS rotation, and graceful client retirement.
+ */
+public final class GrpcRescoreDriver implements RescoreDriver {
+
+    public static final String TYPE = "grpc";
+    private static final Logger logger = LogManager.getLogger(GrpcRescoreDriver.class);
+    private static final long MIN_RETIRE_GRACE_MS = 5_000L;
+    private static final long RETIRE_MARGIN_MS = 2_000L;
+
+    private record RuntimeSnapshot(
+        AsyncHttp2GrpcClient client,
+        List<GrpcEndpoint> endpoints,
+        long timeoutNanos,
+        long connectTimeoutNanos,
+        int maxConcurrentRequests,
+        String authHeader,
+        String authScheme
+    ) {}
+
+    private final String providerName;
+    private final int connectionsPerEndpoint;
+    private final DriverContext driverContext;
+    private final Object configLock = new Object();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Set<AsyncHttp2GrpcClient> retiringClients = ConcurrentHashMap.newKeySet();
+    private final Set<ScheduledFuture<?>> retirementFutures = ConcurrentHashMap.newKeySet();
+
+    private volatile RuntimeSnapshot snapshot;
+    @Nullable
+    private String currentApiKey;
+    @Nullable
+    private SSLContext currentSslContext;
+
+    public GrpcRescoreDriver(
+        String providerName,
+        Settings nodeSettings,
+        Settings providerSettings,
+        Settings secureSettings,
+        DriverContext driverContext
+    ) {
+        this.providerName = Objects.requireNonNull(providerName, "providerName must not be null");
+        this.driverContext = Objects.requireNonNull(driverContext, "driverContext must not be null");
+        this.connectionsPerEndpoint = GrpcRescoreSettings.PROVIDER_CONNECTIONS_PER_ENDPOINT
+            .getConcreteSettingForNamespace(providerName)
+            .get(nodeSettings);
+
+        this.currentApiKey = extractOptionalApiKey(secureSettings, providerName);
+        this.currentSslContext = buildOptionalSslContext(secureSettings, providerName);
+        this.snapshot = createSnapshotLocked(providerSettings);
+    }
+
+    @Override
+    public String type() {
+        return TYPE;
+    }
+
+    @Override
+    public String providerName() {
+        return providerName;
+    }
+
+    @Override
+    public long timeoutNanos() {
+        return snapshot.timeoutNanos();
+    }
+
+    @Override
+    public int maxConcurrentRequests() {
+        return snapshot.maxConcurrentRequests();
+    }
+
+    @Override
+    @Nullable
+    public Object prepareQueryContext(@Nullable float[] queryVector, Map<String, ParamValue> params) {
+        return RescoreProtoCodec.encodeRequestStaticPrefix(queryVector, params);
+    }
+
+    @Override
+    public boolean completesOnWorkerThread() {
+        return true;
+    }
+
+    @Override
+    public CompletableFuture<RescoreResponse> rescoreAsync(RescoreRequest request) {
+        if (closed.get()) {
+            return CompletableFuture.failedFuture(new ClientClosedException("GrpcRescoreDriver [" + providerName + "] is closed"));
+        }
+        return snapshot.client().rescoreAsync(request);
+    }
+
+    @Override
+    public void updateDynamicSettings(Settings providerSettings) {
+        AsyncHttp2GrpcClient oldClient;
+        long prevTimeoutNanos;
+        synchronized (configLock) {
+            if (closed.get()) {
+                return;
+            }
+            RuntimeSnapshot prev = this.snapshot;
+            RuntimeSnapshot next = createSnapshotLocked(providerSettings);
+            this.snapshot = next;
+            oldClient = prev.client();
+            prevTimeoutNanos = prev.timeoutNanos();
+            retiringClients.add(oldClient);
+        }
+        scheduleClientClose(oldClient, prevTimeoutNanos);
+    }
+
+    @Override
+    public void reloadCredentials(Settings secureSettings) {
+        AsyncHttp2GrpcClient oldClient;
+        long prevTimeoutNanos;
+        synchronized (configLock) {
+            if (closed.get()) {
+                return;
+            }
+            String nextApiKey = extractOptionalApiKey(secureSettings, providerName);
+            SSLContext nextSslContext = buildOptionalSslContext(secureSettings, providerName);
+            RuntimeSnapshot prev = this.snapshot;
+            AsyncHttp2GrpcClient nextClient = buildClient(
+                prev.endpoints(),
+                prev.timeoutNanos(),
+                prev.connectTimeoutNanos(),
+                prev.maxConcurrentRequests(),
+                prev.authHeader(),
+                prev.authScheme(),
+                nextApiKey,
+                nextSslContext
+            );
+            this.currentApiKey = nextApiKey;
+            this.currentSslContext = nextSslContext;
+            this.snapshot = new RuntimeSnapshot(
+                nextClient,
+                prev.endpoints(),
+                prev.timeoutNanos(),
+                prev.connectTimeoutNanos(),
+                prev.maxConcurrentRequests(),
+                prev.authHeader(),
+                prev.authScheme()
+            );
+            oldClient = prev.client();
+            prevTimeoutNanos = prev.timeoutNanos();
+            retiringClients.add(oldClient);
+        }
+        scheduleClientClose(oldClient, prevTimeoutNanos);
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true) == false) {
+            return;
+        }
+        AsyncHttp2GrpcClient activeClient;
+        synchronized (configLock) {
+            for (ScheduledFuture<?> f : retirementFutures) {
+                try {
+                    f.cancel(false);
+                } catch (Throwable ignored) {}
+            }
+            retirementFutures.clear();
+            activeClient = snapshot != null ? snapshot.client() : null;
+        }
+        if (activeClient != null) {
+            activeClient.close();
+        }
+        for (AsyncHttp2GrpcClient retiring : retiringClients) {
+            try {
+                retiring.close();
+            } catch (Throwable ignored) {}
+        }
+        retiringClients.clear();
+    }
+
+    private RuntimeSnapshot createSnapshotLocked(Settings providerSettings) {
+        List<GrpcEndpoint> endpoints = GrpcRescoreSettings.parseAndValidateEndpoints(providerName, providerSettings);
+        long timeoutNanos = ExternalRescoreSettings.PROVIDER_TIMEOUT
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings)
+            .nanos();
+        long connectTimeoutNanos = ExternalRescoreSettings.PROVIDER_CONNECT_TIMEOUT
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings)
+            .nanos();
+        int maxConcurrent = ExternalRescoreSettings.PROVIDER_MAX_CONCURRENT_REQUESTS
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        String authHeader = ExternalRescoreSettings.PROVIDER_AUTH_HEADER
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        String authScheme = ExternalRescoreSettings.PROVIDER_AUTH_SCHEME
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        AsyncHttp2GrpcClient client = buildClient(
+            endpoints,
+            timeoutNanos,
+            connectTimeoutNanos,
+            maxConcurrent,
+            authHeader,
+            authScheme,
+            currentApiKey,
+            currentSslContext
+        );
+        return new RuntimeSnapshot(client, endpoints, timeoutNanos, connectTimeoutNanos, maxConcurrent, authHeader, authScheme);
+    }
+
+    private AsyncHttp2GrpcClient buildClient(
+        List<GrpcEndpoint> endpoints,
+        long timeoutNanos,
+        long connectTimeoutNanos,
+        int maxConcurrent,
+        String authHeader,
+        String authScheme,
+        @Nullable String apiKey,
+        @Nullable SSLContext sslContext
+    ) {
+        String effectiveAuthHeader = (authHeader != null && authHeader.isEmpty() == false && apiKey != null) ? authHeader : null;
+        String effectiveAuthValue = null;
+        if (effectiveAuthHeader != null) {
+            effectiveAuthValue = (authScheme != null && authScheme.isEmpty() == false) ? (authScheme + " " + apiKey) : apiKey;
+        }
+        try {
+            return new AsyncHttp2GrpcClient(
+                providerName,
+                endpoints,
+                connectionsPerEndpoint,
+                timeoutNanos,
+                connectTimeoutNanos,
+                maxConcurrent,
+                effectiveAuthHeader,
+                effectiveAuthValue,
+                sslContext,
+                driverContext.selectorExecutor(),
+                driverContext.executor()
+            );
+        } catch (IOException ex) {
+            throw new IllegalStateException("Failed to initialize gRPC rescore client for provider [" + providerName + "]", ex);
+        }
+    }
+
+    private void scheduleClientClose(AsyncHttp2GrpcClient oldClient, long prevTimeoutNanos) {
+        if (closed.get()) {
+            oldClient.close();
+            retiringClients.remove(oldClient);
+            return;
+        }
+        long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_MARGIN_MS);
+        AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
+        Runnable closeTask = () -> {
+            try {
+                oldClient.close();
+            } catch (Throwable ex) {
+                logger.debug("Error closing retired gRPC client for provider [{}]", providerName, ex);
+            } finally {
+                retiringClients.remove(oldClient);
+                ScheduledFuture<?> f = futureRef.get();
+                if (f != null) {
+                    retirementFutures.remove(f);
+                }
+            }
+        };
+        if (driverContext.scheduler() != null) {
+            try {
+                ScheduledFuture<?> f = driverContext.scheduler().schedule(closeTask, graceMs, TimeUnit.MILLISECONDS);
+                futureRef.set(f);
+                retirementFutures.add(f);
+                if (closed.get()) {
+                    f.cancel(false);
+                    retirementFutures.remove(f);
+                    closeTask.run();
+                }
+                return;
+            } catch (RejectedExecutionException ignored) {
+                closeTask.run();
+                return;
+            }
+        }
+        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(closeTask);
+    }
+
+    @Nullable
+    private static String extractOptionalApiKey(@Nullable Settings secureSettings, String providerName) {
+        if (secureSettings == null) {
+            return null;
+        }
+        try (
+            SecureString secret = ExternalRescoreSettings.PROVIDER_API_KEY
+                .getConcreteSettingForNamespace(providerName)
+                .get(secureSettings)
+        ) {
+            if (secret == null || secret.length() == 0) {
+                return null;
+            }
+            String s = secret.toString().trim();
+            return s.isEmpty() ? null : s;
+        }
+    }
+
+    @Nullable
+    private static SSLContext buildOptionalSslContext(@Nullable Settings secureSettings, String providerName) {
+        byte[] caPem = HttpClientSupport.extractOptionalPemBytes(
+            secureSettings,
+            ExternalRescoreSettings.PROVIDER_TLS_CA_CERT,
+            providerName
+        );
+        if (caPem == null) {
+            return null;
+        }
+        try {
+            return HttpClientSupport.buildSslContextFromPem(
+                caPem,
+                ExternalRescoreSettings.PROVIDERS_PREFIX + providerName + ".tls.ca_cert"
+            );
+        } finally {
+            Arrays.fill(caPem, (byte) 0);
+        }
+    }
+}

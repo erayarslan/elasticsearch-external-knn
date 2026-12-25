@@ -91,6 +91,12 @@ tasks.register('runLocalBenchmark') {
   dependsOn ':plugin:runLocalBenchmark'
 }
 
+tasks.register('runRescoreBenchmark') {
+  group = 'verification'
+  description = 'Runs the local ES native rescore vs external_rescore benchmark.'
+  dependsOn ':plugin:runRescoreBenchmark'
+}
+
 tasks.register('check') {
   group = 'verification'
   description = 'Runs all checks across core, drivers, and plugin modules.'

@@ -1,2 +1,2 @@
 ALL-UNNAMED:
-  - outbound_network # required for async TCP (Redis) and HTTP/HTTPS (Vespa, Qdrant, Milvus) connections
+  - outbound_network # required for async TCP (Redis), HTTP/HTTPS (Vespa, Qdrant, Milvus), and HTTP/2 gRPC (external_rescore) connections

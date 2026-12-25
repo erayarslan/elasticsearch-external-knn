@@ -44,12 +44,14 @@ dependencies {
   implementation project(':driver-vespa')
   implementation project(':driver-qdrant')
   implementation project(':driver-milvus')
+  implementation project(':driver-rescore-grpc')
 
   testImplementation "org.elasticsearch.plugin:transport-netty4:${elasticsearchVersion}"
   testImplementation project(':driver-redis').sourceSets.test.output
   testImplementation project(':driver-vespa').sourceSets.test.output
   testImplementation project(':driver-qdrant').sourceSets.test.output
   testImplementation project(':driver-milvus').sourceSets.test.output
+  testImplementation project(':driver-rescore-grpc').sourceSets.test.output
 }
 
 tasks.named('bundlePlugin', Zip).configure {
@@ -84,7 +86,8 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
       "external-knn-driver-redis-${ver}.jar",
       "external-knn-driver-vespa-${ver}.jar",
       "external-knn-driver-qdrant-${ver}.jar",
-      "external-knn-driver-milvus-${ver}.jar"
+      "external-knn-driver-milvus-${ver}.jar",
+      "external-knn-driver-rescore-grpc-${ver}.jar"
     ] as LinkedHashSet
     Set<String> entries = [] as LinkedHashSet
     new ZipFile(zipFile).withCloseable { zf ->
@@ -132,7 +135,8 @@ def verifyPluginBundle = tasks.register('verifyPluginBundle') {
         ("external-knn-driver-redis-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/redis/RedisDriverFactory.class',
         ("external-knn-driver-vespa-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/vespa/VespaDriverFactory.class',
         ("external-knn-driver-qdrant-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/qdrant/QdrantDriverFactory.class',
-        ("external-knn-driver-milvus-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/milvus/MilvusDriverFactory.class'
+        ("external-knn-driver-milvus-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/milvus/MilvusDriverFactory.class',
+        ("external-knn-driver-rescore-grpc-${ver}.jar"): 'org/elasticsearch/plugin/externalknn/driver/rescore/grpc/GrpcRescoreDriverFactory.class'
       ]
       requiredClassByJar.each { jarName, requiredClass ->
         byte[] jarBytes = zf.getInputStream(zf.getEntry(jarName)).readAllBytes()
@@ -238,6 +242,27 @@ tasks.register('runLocalBenchmark', JavaExec) {
   dependsOn tasks.named('testClasses')
   classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.externalknn.benchmark.ExternalVsEsKnnLocalBenchmark'
+  def benchHeap = providers.gradleProperty('benchHeap').getOrElse('4g')
+  jvmArgs(
+    "-Xms${benchHeap}",
+    "-Xmx${benchHeap}",
+    '--add-modules=jdk.incubator.vector',
+    '--enable-native-access=ALL-UNNAMED',
+    '-XX:+UseG1GC',
+    '-Des.entitlement.enableForTests=false'
+  )
+  def argsFilePath = providers.gradleProperty('benchArgsFile').orNull
+  def rawArgs = providers.gradleProperty('benchArgs').orNull
+  def rootDir = rootProject.layout.projectDirectory.asFile
+  argumentProviders.add(new BenchmarkArgsProvider(argsFilePath, rawArgs, rootDir))
+}
+
+tasks.register('runRescoreBenchmark', JavaExec) {
+  group = 'verification'
+  description = 'Runs the local benchmark comparing ES native rescore (dense_vector script_score) vs shard-local external_rescore (remote Go gRPC RescoreEngine).'
+  dependsOn tasks.named('testClasses')
+  classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
+  mainClass = 'org.elasticsearch.plugin.externalknn.benchmark.ExternalRescoreVsEsRescoreBenchmark'
   def benchHeap = providers.gradleProperty('benchHeap').getOrElse('4g')
   jvmArgs(
     "-Xms${benchHeap}",

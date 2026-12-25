@@ -16,24 +16,34 @@
 
 package org.elasticsearch.plugin.externalknn;
 
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.driver.milvus.MilvusDriverFactory;
 import org.elasticsearch.plugin.externalknn.driver.qdrant.QdrantDriverFactory;
 import org.elasticsearch.plugin.externalknn.driver.redis.RedisDriverFactory;
+import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.GrpcRescoreDriverFactory;
 import org.elasticsearch.plugin.externalknn.driver.vespa.VespaDriverFactory;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.es.ExternalKnnQueryBuilder;
 import org.elasticsearch.plugin.externalknn.es.ExternalScoreQueryBuilder;
 import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
+import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreService;
+import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreSettings;
+import org.elasticsearch.plugin.externalknn.rescore.es.ExternalRescoreBuilder;
+import org.elasticsearch.plugin.externalknn.rescore.es.ExternalRescoreTransportInterceptor;
+import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreDriverRegistry;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
+import org.elasticsearch.plugins.NetworkPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.ReloadablePlugin;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
+import org.elasticsearch.transport.TransportInterceptor;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,10 +51,12 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Elasticsearch {@link SearchPlugin} that offloads HNSW vector search to external vector backends
- * (Redis / RediSearch, self-hosted Vespa, Qdrant, and Milvus) through named providers and pluggable drivers.
+ * Elasticsearch {@link SearchPlugin} &amp; {@link NetworkPlugin} that offloads HNSW vector search
+ * ({@code external_knn}) and shard-local rescoring ({@code external_rescore}) to external backends
+ * through named providers and pluggable drivers.
  */
-public class ExternalKnnPlugin extends Plugin implements SearchPlugin, ReloadablePlugin {
+@SuppressWarnings("deprecation") // NetworkPlugin is the sole ES 9.2.1 SPI exposing TransportInterceptor
+public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPlugin, ReloadablePlugin {
 
     public static final String EXECUTOR_NAME = ExternalKnnService.EXECUTOR_NAME;
 
@@ -52,28 +64,44 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, Reloadabl
         List.of(new RedisDriverFactory(), new VespaDriverFactory(), new QdrantDriverFactory(), new MilvusDriverFactory())
     );
 
+    private static final RescoreDriverRegistry DEFAULT_RESCORE_DRIVER_REGISTRY = new RescoreDriverRegistry(
+        List.of(new GrpcRescoreDriverFactory())
+    );
+
     private final Settings settings;
     private final DriverRegistry driverRegistry;
+    private final RescoreDriverRegistry rescoreDriverRegistry;
     private final AtomicReference<ExternalKnnService> serviceRef = new AtomicReference<>();
+    private final AtomicReference<ExternalRescoreService> rescoreServiceRef = new AtomicReference<>();
 
     public ExternalKnnPlugin(Settings settings) {
-        this(settings, DEFAULT_DRIVER_REGISTRY);
+        this(settings, DEFAULT_DRIVER_REGISTRY, DEFAULT_RESCORE_DRIVER_REGISTRY);
     }
 
     ExternalKnnPlugin(Settings settings, DriverRegistry driverRegistry) {
+        this(settings, driverRegistry, DEFAULT_RESCORE_DRIVER_REGISTRY);
+    }
+
+    ExternalKnnPlugin(Settings settings, DriverRegistry driverRegistry, RescoreDriverRegistry rescoreDriverRegistry) {
         this.settings = settings;
         this.driverRegistry = driverRegistry;
+        this.rescoreDriverRegistry = rescoreDriverRegistry;
     }
 
     public static DriverRegistry defaultDriverRegistry() {
         return DEFAULT_DRIVER_REGISTRY;
     }
 
+    public static RescoreDriverRegistry defaultRescoreDriverRegistry() {
+        return DEFAULT_RESCORE_DRIVER_REGISTRY;
+    }
+
     @Override
     public List<Setting<?>> getSettings() {
-        List<Setting<?>> settings = new ArrayList<>(ExternalKnnSettings.getSettings(driverRegistry));
-        settings.add(ShardPartitioner.ROUTING_ID_FIELD);
-        return List.copyOf(settings);
+        List<Setting<?>> allSettings = new ArrayList<>(ExternalKnnSettings.getSettings(driverRegistry));
+        allSettings.add(ShardPartitioner.ROUTING_ID_FIELD);
+        allSettings.addAll(ExternalRescoreSettings.getSettings(rescoreDriverRegistry));
+        return List.copyOf(allSettings);
     }
 
     @Override
@@ -90,21 +118,33 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, Reloadabl
 
     @Override
     public Collection<Object> createComponents(PluginServices services) {
-        ExternalKnnService service = new ExternalKnnService(
+        ExternalKnnService knnService = new ExternalKnnService(
             settings,
             services.clusterService(),
             services.threadPool(),
             driverRegistry
         );
-        serviceRef.set(service);
-        return List.of(service);
+        ExternalRescoreService rescoreService = new ExternalRescoreService(
+            settings,
+            services.clusterService(),
+            services.threadPool(),
+            services.client(),
+            rescoreDriverRegistry
+        );
+        serviceRef.set(knnService);
+        rescoreServiceRef.set(rescoreService);
+        return List.of(knnService, rescoreService);
     }
 
     @Override
     public void reload(Settings settingsToLoad) {
-        ExternalKnnService service = serviceRef.get();
-        if (service != null) {
-            service.reloadCredentials(settingsToLoad);
+        ExternalKnnService knnService = serviceRef.get();
+        if (knnService != null) {
+            knnService.reloadCredentials(settingsToLoad);
+        }
+        ExternalRescoreService rescoreService = rescoreServiceRef.get();
+        if (rescoreService != null) {
+            rescoreService.reloadCredentials(settingsToLoad);
         }
     }
 
@@ -118,5 +158,21 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, Reloadabl
             ),
             new QuerySpec<>(ExternalScoreQueryBuilder.NAME, ExternalScoreQueryBuilder::new, ExternalScoreQueryBuilder::fromXContent)
         );
+    }
+
+    @Override
+    public List<RescorerSpec<?>> getRescorers() {
+        return List.of(
+            new RescorerSpec<>(
+                ExternalRescoreBuilder.NAME,
+                in -> new ExternalRescoreBuilder(in, rescoreServiceRef::get),
+                parser -> ExternalRescoreBuilder.fromXContent(parser, rescoreServiceRef::get)
+            )
+        );
+    }
+
+    @Override
+    public List<TransportInterceptor> getTransportInterceptors(NamedWriteableRegistry namedWriteableRegistry, ThreadContext threadContext) {
+        return List.of(new ExternalRescoreTransportInterceptor(threadContext, rescoreServiceRef::get));
     }
 }

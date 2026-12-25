@@ -1,0 +1,287 @@
+/*
+ * Copyright 2026 Eray Arslan and contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.elasticsearch.plugin.externalknn.driver.rescore.grpc;
+
+import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.GrpcRescoreSettings.GrpcEndpoint;
+import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.MockGrpcRescoreServer.MockGrpcResponse;
+import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
+import org.elasticsearch.plugin.externalknn.rescore.model.ParamValue;
+import org.elasticsearch.plugin.externalknn.rescore.model.RescoreRequest;
+import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
+import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
+import org.elasticsearch.test.ESTestCase;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.SSLContext;
+
+/**
+ * Unit tests for {@link AsyncHttp2GrpcClient} covering {@code h2c}, TLS ALPN {@code h2},
+ * multiplexed streams, Huffman + {@code CONTINUATION} frames, {@code PING}/{@code PING ACK},
+ * Trailers-Only {@code INVALID_ARGUMENT} (no retry), {@code UNAVAILABLE} single-hop failover,
+ * {@code GOAWAY} migration, deadline timeout + {@code RST_STREAM}, and saturation.
+ */
+public class AsyncHttp2GrpcClientTests extends ESTestCase {
+
+    private ExecutorService selectorExec;
+    private ExecutorService callbackExec;
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        selectorExec = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "test-h2-selector");
+            t.setDaemon(true);
+            return t;
+        });
+        callbackExec = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "test-h2-callback");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            selectorExec.shutdownNow();
+            callbackExec.shutdownNow();
+            selectorExec.awaitTermination(2, TimeUnit.SECONDS);
+            callbackExec.awaitTermination(2, TimeUnit.SECONDS);
+        } finally {
+            super.tearDown();
+        }
+    }
+
+    public void testMultiplexedH2cWithHuffmanContinuationAndPingAck() throws Exception {
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2c(req -> {
+                float[] scores = new float[req.ids().length];
+                for (int i = 0; i < req.ids().length; i++) {
+                    scores[i] = (req.ids()[i] % 100) / 100.0f;
+                }
+                return MockGrpcResponse.okHuffmanContinuation(new RescoreResponse(scores, null, false, null, 77L));
+            });
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "test",
+                List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                2,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                64,
+                "authorization",
+                "Bearer my-key",
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            List<CompletableFuture<RescoreResponse>> futures = new ArrayList<>();
+            for (int i = 0; i < 24; i++) {
+                RescoreRequest req = new RescoreRequest(
+                    new float[] { 0.5f, -0.5f },
+                    new long[] { 10L + i, 50L + i },
+                    null,
+                    Map.of("collection", ParamValue.ofString("products")),
+                    "products",
+                    i % 6
+                );
+                futures.add(client.rescoreAsync(req));
+            }
+            for (int i = 0; i < 24; i++) {
+                RescoreResponse resp = futures.get(i).get(5, TimeUnit.SECONDS);
+                assertEquals(2, resp.scores().length);
+                assertEquals((10L + i) / 100.0f, resp.scores()[0], 1e-6f);
+                assertEquals((50L + i) / 100.0f, resp.scores()[1], 1e-6f);
+                assertEquals(77L, resp.engineTookUs());
+            }
+            assertEquals(0, server.observedHeaderTableSize());
+            assertTrue("Expected client to reply PING ACK", server.pingAckCount() >= 1);
+            MockGrpcRescoreServer.DecodedRequest first = server.recordedRequests().get(0);
+            assertEquals("products", first.header("x-es-index"));
+            assertEquals("Bearer my-key", first.header("authorization"));
+            assertNotNull(first.header("grpc-timeout"));
+        }
+    }
+
+    public void testTlsAlpnH2WithCustomPemCa() throws Exception {
+        MockGrpcRescoreServer.TlsMaterial tls = MockGrpcRescoreServer.generateSelfSignedTls(createTempDir());
+        SSLContext clientSsl = HttpClientSupport.buildSslContextFromPem(
+            tls.caCertPem().getBytes(StandardCharsets.UTF_8),
+            "test.tls.ca_cert"
+        );
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2Tls(
+                tls.serverSslContext(),
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.88f }, null, false, null, 12L))
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "tls_test",
+                List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                clientSsl,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            RescoreResponse resp = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 99L }, null, Map.of(), "idx", 0)
+            ).get(5, TimeUnit.SECONDS);
+            assertArrayEquals(new float[] { 0.88f }, resp.scores(), 1e-6f);
+        }
+    }
+
+    public void testFailoverOnUnavailableAndNoRetryOnInvalidArgument() throws Exception {
+        try (
+            MockGrpcRescoreServer s1 = MockGrpcRescoreServer.h2c(req -> MockGrpcResponse.errorTrailersOnly(14, "replica 1 down"));
+            MockGrpcRescoreServer s2 = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.91f }, null, false, null, 5L))
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "failover",
+                List.of(GrpcEndpoint.parse(s1.endpointUrl()), GrpcEndpoint.parse(s2.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            // Attempt 1 hits s1 (UNAVAILABLE) -> single-hop failover to s2 succeeds
+            RescoreResponse resp = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 7L }, null, Map.of(), "idx", 0)
+            ).get(5, TimeUnit.SECONDS);
+            assertEquals(0.91f, resp.scores()[0], 1e-6f);
+            assertEquals(1, s1.requestCount());
+            assertEquals(1, s2.requestCount());
+        }
+
+        // INVALID_ARGUMENT (3) must NEVER failover-retry
+        try (
+            MockGrpcRescoreServer bad1 = MockGrpcRescoreServer.h2c(req -> MockGrpcResponse.errorTrailersOnly(3, "dim mismatch: 768 != 512"));
+            MockGrpcRescoreServer good2 = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.5f }, null, false, null, 1L))
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "invalid_arg",
+                List.of(GrpcEndpoint.parse(bad1.endpointUrl()), GrpcEndpoint.parse(good2.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            ExecutionException ex = expectThrows(
+                ExecutionException.class,
+                () -> client.rescoreAsync(
+                    new RescoreRequest(new float[] { 1.0f }, new long[] { 1L }, null, Map.of(), "idx", 0)
+                ).get(5, TimeUnit.SECONDS)
+            );
+            assertTrue(ex.getCause() instanceof RescoreValidationException);
+            assertTrue(ex.getCause().getMessage().contains("dim mismatch"));
+            assertEquals(1, bad1.requestCount());
+            assertEquals(0, good2.requestCount());
+        }
+    }
+
+    public void testGoAwayRetryTimeoutRstStreamAndSaturation() throws Exception {
+        AtomicInteger calls = new AtomicInteger(0);
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2c(req -> {
+                if (calls.getAndIncrement() == 0) {
+                    return MockGrpcResponse.goAwayRefuse();
+                }
+                return MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.42f }, null, false, null, 3L));
+            });
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "goaway",
+                List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            RescoreResponse resp = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 5L }, null, Map.of(), "idx", 0)
+            ).get(5, TimeUnit.SECONDS);
+            assertEquals(0.42f, resp.scores()[0], 1e-6f);
+            assertEquals(2, server.requestCount());
+        }
+
+        // Timeout + saturation test
+        try (
+            MockGrpcRescoreServer slow = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.okDelayed(new RescoreResponse(new float[] { 0.5f }, null, false, null, 1L), 1000L)
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "timeout_sat",
+                List.of(GrpcEndpoint.parse(slow.endpointUrl())),
+                1,
+                TimeUnit.MILLISECONDS.toNanos(120),
+                TimeUnit.SECONDS.toNanos(2),
+                1, // max_concurrent_requests = 1
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            CompletableFuture<RescoreResponse> f1 = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 1L }, null, Map.of(), "idx", 0)
+            );
+            CompletableFuture<RescoreResponse> f2 = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 2L }, null, Map.of(), "idx", 0)
+            );
+            ExecutionException sat = expectThrows(ExecutionException.class, () -> f2.get(2, TimeUnit.SECONDS));
+            assertTrue(sat.getCause() instanceof RejectedExecutionException);
+
+            ExecutionException to = expectThrows(ExecutionException.class, () -> f1.get(2, TimeUnit.SECONDS));
+            assertTrue(to.getCause() instanceof TimeoutException);
+        }
+    }
+}

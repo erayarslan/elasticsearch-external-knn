@@ -6,7 +6,8 @@
 
 - **Multi-Provider Registry:** Run Redis, Qdrant, Milvus, and Vespa side-by-side—even in the same `bool.should` query—with dynamic `PUT /_cluster/settings` hot-reload and live keystore updates.
 - **Dual Execution Modes:** Choose **`coordinator`** (async global top-`k` with optional shard partitioning) or **`shard`** (1-hop per-shard local top-`k`, up to `N × k` candidates across `N` shards).
-- **Zero Third-Party Dependencies:** Six isolated Gradle modules assembled into one verified ZIP (`external-knn-9.2.1.zip`) with least-privilege `outbound_network` entitlement only.
+- **Shard-Local `external_rescore` (gRPC):** Offload per-shard cosine/custom rescoring (`window_size` per shard) to a remote Go/Java gRPC service with two-stage async `TransportInterceptor` handoff (0 ES `search` threads blocked on multi-shard searches) and zero-heap `long` `doc_values` ID extraction — see [docs/EXTERNAL_RESCORE.md](docs/EXTERNAL_RESCORE.md).
+- **Zero Third-Party Dependencies:** Seven isolated Gradle modules assembled into one verified ZIP (`external-knn-9.2.1.zip`) with least-privilege `outbound_network` entitlement only.
 - **Native Lucene ID lookup** supports indexed `long` (BKD `PointValues`), indexed `keyword` (`TermsEnum.seekExact`), and native `_id` (`TermsEnum.seekExact` with `Uid.encodeId`) directly with zero extra heap cache. Queries use fresh backend scores and support Block-Max WAND, `bool`, `aggs`, `rescore`, and `sort`.
 - **Graceful degradation** lets other clauses return results during a backend outage. To fail the entire search on a shard outage, combine `"fallback_on_error": false` with [`?allow_partial_search_results=false`](docs/CONFIGURATION.md#requiring-a-complete-search).
 
@@ -126,6 +127,7 @@ See the [full results and reproduction steps](benchmark/README.md) for both mode
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Global/provider settings, multi-provider setup, dynamic reload, TLS/keystore entitlements, error semantics & ops |
 | [docs/QUERY_REFERENCE.md](docs/QUERY_REFERENCE.md) | ES index mapping, common `external_knn` query parameters, multi-driver combined queries |
 | [docs/REDIS.md](docs/REDIS.md) · [docs/QDRANT.md](docs/QDRANT.md) · [docs/MILVUS.md](docs/MILVUS.md) · [docs/VESPA.md](docs/VESPA.md) | Driver-specific topologies, settings, backend schemas, query examples, pre-filters & ES score parity |
+| [docs/EXTERNAL_RESCORE.md](docs/EXTERNAL_RESCORE.md) | Shard-local `external_rescore` setup, `long` `doc_values` recipes, gRPC contract, Go example & ES rescore benchmark |
 | [benchmark/README.md](benchmark/README.md) | Complete 5-engine dual-mode benchmark methodology, charts, tables & scripts |
 
 ---
@@ -134,8 +136,9 @@ See the [full results and reproduction steps](benchmark/README.md) for both mode
 
 ```bash
 ./gradlew verifyPluginBundle                                                       # Build & verify zero-dependency ZIP
-./gradlew :core:test :driver-redis:test :driver-qdrant:test :driver-milvus:test :driver-vespa:test :plugin:test
-./benchmark/run-benchmark.sh && python3 benchmark/generate-charts.py               # Run sequential benchmark & charts
+./gradlew :core:test :driver-redis:test :driver-qdrant:test :driver-milvus:test :driver-vespa:test :driver-rescore-grpc:test :plugin:test
+./benchmark/run-benchmark.sh && python3 benchmark/generate-charts.py               # Run sequential KNN benchmark & charts
+./benchmark/run-rescore-benchmark.sh                                               # Run ES native vs external_rescore (Go gRPC) benchmark
 ```
 
 Licensed under the [Apache License, Version 2.0](LICENSE.txt).
