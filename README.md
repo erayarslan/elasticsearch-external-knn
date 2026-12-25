@@ -87,7 +87,7 @@ GET /catalog/_search
 
 ## Benchmarks (Sequential Isolated 5-Engine Production Suite)
 
-We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32** vectors with three shards, `M=16` and `ef=100`. Both modes in all six configurations achieved **100% Recall@10** on 50 unseen queries. The largest reported absolute score difference on overlapping hits was `1.04e-07`.
+We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32** vectors with three shards, `M=16` and `ef=100`. Native ES (6c and 12c), Redis, Qdrant, and Milvus achieved **100.00% Recall@10** on 50 unseen queries in both modes, while Vespa achieved **99.20% Recall@10**. The largest reported absolute score difference on overlapping hits was `1.04e-07`.
 
 ![Production Search Throughput Comparison — Coordinator vs. Shard Mode](benchmark/charts/throughput-comparison.svg)
 
@@ -104,16 +104,16 @@ We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32*
 
 | Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live | Heavy 10s (`k=1000`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 331.1 | 431.9 | 617.7 | 366.4 | 281.4 | 241.5 | 115.6 |
-| ES 12c | 537.9 | 610.0 | 1183.8 | 522.7 | 376.7 | 405.4 | 211.5 |
-| Redis | 801.0 | 1065.6 | 397.7 | 838.0 | 522.6 | 505.9 | 170.2 |
-| Qdrant | 565.0 | 582.6 | 710.7 | 601.3 | 438.4 | 296.6 | 163.0 |
-| Milvus | 410.0 | 514.6 | 611.7 | 482.5 | 352.1 | 221.8 | 39.1 |
-| Vespa | 656.8 | 658.3 | 582.6 | 643.9 | 474.4 | 413.0 | 129.2 |
+| ES 6c | 394.4 | 476.0 | 570.1 | 357.5 | 296.4 | 253.9 | 112.0 |
+| ES 12c | 502.8 | 595.0 | 1037.8 | 485.6 | 401.1 | 391.9 | 211.5 |
+| Redis | 1028.5 | 861.7 | 360.2 | 807.2 | 578.1 | 511.8 | 174.8 |
+| Qdrant | 488.2 | 597.9 | 668.3 | 341.2 | 444.9 | 290.5 | 163.5 |
+| Milvus | 403.3 | 221.5 | 536.9 | 459.4 | 326.8 | 277.9 | 40.8 |
+| Vespa | 668.9 | 700.9 | 603.9 | 583.2 | 511.9 | 396.9 | 132.0 |
 
-At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,183.8` QPS coordinator / `1,126.2` QPS shard) and the 10-shard Heavy Hybrid workload (`211.5` QPS; **Redis** led external backends at `170.2` QPS, `1.47×` ES 6c, closely followed by **Qdrant** at `163.0` QPS and **Vespa** at `129.2` QPS).
+At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,037.8` QPS coordinator / `1,146.5` QPS shard) and the 10-shard Heavy Hybrid workload (`211.5` QPS; **Redis** led external backends at `174.8` QPS, `1.56×` ES 6c, closely followed by **Qdrant** at `163.5` QPS and **Vespa** at `132.0` QPS).
 
-Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.7 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 55.50–58.80 upserts/s across configurations.
+Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.7 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 52.60–58.01 upserts/s across configurations.
 
 See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 
