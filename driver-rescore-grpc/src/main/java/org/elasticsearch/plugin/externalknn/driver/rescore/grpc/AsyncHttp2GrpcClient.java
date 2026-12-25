@@ -329,6 +329,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
         attempt.activeShard = target;
         if (attempt.cancelled || attempt.resultFuture.isDone()) {
+            attempt.finished.set(true);
             attempt.releasePermitOnce.run();
             return;
         }
@@ -553,6 +554,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     dispatchAttempt(pd.attempt(), pd.epIdx(), pd.flatSlot());
                 } catch (Throwable t) {
                     logger.debug("Error dispatching gRPC attempt for [{}]", providerName, t);
+                    pd.attempt().completeExceptionally(t);
                 }
             }
         }
@@ -584,7 +586,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
                 if (a.cancelled) {
                     it.remove();
-                    a.cancelOnSelector();
+                    a.cancelOnSelector(this);
                     continue;
                 }
                 long rem = a.deadlineNanos - now;
@@ -607,7 +609,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             Iterator<H2Connection> it = drainingConnections.iterator();
             while (it.hasNext()) {
                 H2Connection conn = it.next();
-                boolean drainExpired = conn.drainDeadlineNanos > 0L && now >= conn.drainDeadlineNanos;
+                boolean drainExpired = conn.hasDrainDeadline && (now - conn.drainDeadlineNanos) >= 0L;
                 if (conn.isClosed()
                     || drainExpired
                     || (conn.activeStreams.isEmpty() && conn.queuedAttempts.isEmpty() && conn.hasPendingWrites() == false)) {
@@ -627,6 +629,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         void dispatchAttempt(RpcAttempt attempt, int epIdx, int flatSlot) {
             if (closed.get() || exited) {
                 attempt.completeExceptionally(new ClientClosedException("gRPC rescore client [" + providerName + "] is closed"));
+                return;
+            }
+            if (attempt.activeShard != this) {
                 return;
             }
             if (attempt.cancelled || attempt.finished.get() || attempt.resultFuture.isDone()) {
@@ -856,16 +861,26 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             cancelled = true;
             SelectorShard shard = activeShard;
             if (shard != null) {
-                shard.enqueue(this::cancelOnSelector);
+                shard.enqueue(() -> cancelOnSelector(shard));
             }
         }
 
-        void cancelOnSelector() {
+        void cancelOnSelector(SelectorShard currentShard) {
+            if (finished.get()) {
+                return;
+            }
+            SelectorShard owner = this.activeShard;
+            if (owner != currentShard) {
+                if (owner != null && owner.isExited() == false) {
+                    owner.enqueue(() -> cancelOnSelector(owner));
+                }
+                return;
+            }
             if (finished.compareAndSet(false, true) == false) {
                 return;
             }
             H2Connection conn = this.connection;
-            if (conn != null) {
+            if (conn != null && conn.shard == currentShard) {
                 conn.cancelStream(this);
                 this.connection = null;
             }
@@ -944,6 +959,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         @Nullable
         SelectionKey key;
         ConnState state;
+        boolean hasDrainDeadline;
         long drainDeadlineNanos;
 
         @Nullable
@@ -1025,7 +1041,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             if (closed.get() || shard.isExited() || state != ConnState.RESOLVING_DNS) {
                 return;
             }
-            if (System.nanoTime() >= connectDeadlineNanos) {
+            if ((System.nanoTime() - connectDeadlineNanos) >= 0L) {
                 failConnection(
                     new TimeoutException("Timed out resolving gRPC endpoint [" + endpoint.authority() + "]"),
                     true
@@ -2030,6 +2046,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         private void transitionToDraining() {
             if (state == ConnState.OPEN) {
                 state = ConnState.DRAINING;
+                hasDrainDeadline = true;
                 drainDeadlineNanos = System.nanoTime() + Math.max(timeoutNanos, TimeUnit.SECONDS.toNanos(5));
                 shard.detachConnection(flatSlot, this);
                 shard.drainingConnections.add(this);

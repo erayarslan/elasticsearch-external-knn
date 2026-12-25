@@ -29,7 +29,7 @@ import org.elasticsearch.plugin.externalknn.spi.DriverQueryOptions;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /**
  * Lazy shard-local Lucene {@link Query} returned by {@link ExternalKnnQueryBuilder#doToQuery} when
@@ -58,7 +58,7 @@ final class ExternalShardKnnQuery extends Query {
     private final boolean allowFallback;
     @Nullable
     private final DriverQueryOptions driverOptions;
-    private final Supplier<Query> executor;
+    private final Function<IndexSearcher, Query> executor;
 
     ExternalShardKnnQuery(
         String resolvedField,
@@ -73,7 +73,7 @@ final class ExternalShardKnnQuery extends Query {
         @Nullable DistanceMetric distanceMetric,
         boolean allowFallback,
         @Nullable DriverQueryOptions driverOptions,
-        Supplier<Query> executor
+        Function<IndexSearcher, Query> executor
     ) {
         this.resolvedField = Objects.requireNonNull(resolvedField, "resolvedField must not be null");
         this.provider = provider;
@@ -92,7 +92,7 @@ final class ExternalShardKnnQuery extends Query {
 
     @Override
     public Query rewrite(IndexSearcher indexSearcher) throws IOException {
-        Query rewritten = executor.get();
+        Query rewritten = executor.apply(indexSearcher);
         return rewritten != null ? rewritten : new MatchNoDocsQuery("empty external_knn shard [" + shardId + "] result");
     }
 

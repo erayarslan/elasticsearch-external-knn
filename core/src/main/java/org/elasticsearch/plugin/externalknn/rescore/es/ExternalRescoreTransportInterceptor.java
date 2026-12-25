@@ -26,6 +26,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.lucene.grouping.TopFieldGroups;
+import org.elasticsearch.plugin.externalknn.es.ShardCancellationContext;
 import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreService;
 import org.elasticsearch.plugin.externalknn.rescore.es.ExternalRescoreAsyncHandoff.PendingAsyncRescore;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
@@ -38,6 +39,7 @@ import org.elasticsearch.search.fetch.QueryFetchSearchResult;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.query.SearchTimeoutException;
 import org.elasticsearch.search.rescore.RescorerBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -66,6 +68,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -309,10 +314,19 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             return actualHandler;
         }
         return (request, channel, task) -> {
+            ShardSearchRequest shardReq = extractShardSearchRequest(request);
+            ShardCancellationContext cancelCtx = shardReq != null ? ShardCancellationContext.fromShardRequest(shardReq, task) : null;
             ExternalRescoreService service = serviceSupplier.get();
             InterceptionPlan plan = service != null ? planInterception(request, isQueryIdAction) : null;
             if (plan == null) {
-                actualHandler.messageReceived(request, channel, task);
+                if (cancelCtx == null) {
+                    actualHandler.messageReceived(request, channel, task);
+                    return;
+                }
+                try (ThreadContext.StoredContext ignored = threadContext.newStoredContextPreservingResponseHeaders()) {
+                    threadContext.putTransient(ShardCancellationContext.THREAD_CONTEXT_KEY, cancelCtx);
+                    actualHandler.messageReceived(request, channel, task);
+                }
                 return;
             }
             ExternalRescoreAsyncHandoff handoff = new ExternalRescoreAsyncHandoff(plan.shardRequest(), plan.asyncEligible());
@@ -322,11 +336,16 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 service,
                 threadContext,
                 handoff,
+                cancelCtx,
+                plan.shardRequest().allowPartialSearchResults(),
                 plan.ownsErrorReaderContext(),
                 plan.ownsEmptiedSuccessContext()
             );
             try (ThreadContext.StoredContext ignored = threadContext.newStoredContextPreservingResponseHeaders()) {
                 threadContext.putTransient(ExternalRescoreAsyncHandoff.THREAD_CONTEXT_KEY, handoff);
+                if (cancelCtx != null) {
+                    threadContext.putTransient(ShardCancellationContext.THREAD_CONTEXT_KEY, cancelCtx);
+                }
                 actualHandler.messageReceived(request, wrappedChannel, task);
             }
         };
@@ -389,6 +408,9 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         private final ExternalRescoreService service;
         private final ThreadContext threadContext;
         private final ExternalRescoreAsyncHandoff handoff;
+        @Nullable
+        private final ShardCancellationContext cancelCtx;
+        private final boolean allowPartialSearchResults;
         private final boolean ownsErrorReaderContext;
         private final boolean ownsEmptiedSuccessContext;
         private final AtomicBoolean responded = new AtomicBoolean(false);
@@ -399,6 +421,8 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             ExternalRescoreService service,
             ThreadContext threadContext,
             ExternalRescoreAsyncHandoff handoff,
+            @Nullable ShardCancellationContext cancelCtx,
+            boolean allowPartialSearchResults,
             boolean ownsErrorReaderContext,
             boolean ownsEmptiedSuccessContext
         ) {
@@ -407,6 +431,8 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             this.service = service;
             this.threadContext = threadContext;
             this.handoff = handoff;
+            this.cancelCtx = cancelCtx;
+            this.allowPartialSearchResults = allowPartialSearchResults;
             this.ownsErrorReaderContext = ownsErrorReaderContext;
             this.ownsEmptiedSuccessContext = ownsEmptiedSuccessContext;
         }
@@ -454,6 +480,12 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 return;
             }
 
+            if (cancelCtx != null && cancelCtx.isTimedOut()) {
+                qsr.incRef();
+                finishWithSearchTimeout(qsr, pending, restorableContext);
+                return;
+            }
+
             // Fast zero-RPC path when Stage 1 found 0 doc_values in the window (handles missing_score_policy=drop
             // cleanly post-RescorePhase without risking ArrayIndexOutOfBoundsException in RescorePhase.execute).
             if (pending.request() == null) {
@@ -467,10 +499,12 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             qsr.incRef();
 
             CompletableFuture<RescoreResponse> rpcFuture = null;
+            Runnable cancelSearchTimeoutTimer = () -> {};
             try {
                 rpcFuture = service.rescoreAsync(pending.provider(), pending.request());
                 final CompletableFuture<RescoreResponse> boundFuture = rpcFuture;
                 final AtomicBoolean cancelledByTask = new AtomicBoolean(false);
+                final AtomicBoolean timedOutBySearchTimeout = new AtomicBoolean(false);
 
                 if (task instanceof CancellableTask ct) {
                     ct.addListener(() -> {
@@ -483,10 +517,31 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     }
                 }
 
+                if (cancelCtx != null && cancelCtx.hasDeadline()) {
+                    long remainingNanos = cancelCtx.remainingTimeoutNanos();
+                    cancelSearchTimeoutTimer = scheduleSearchTimeout(remainingNanos, () -> {
+                        if (responded.get() == false && timedOutBySearchTimeout.compareAndSet(false, true)) {
+                            Runnable onTimeout = () -> {
+                                boundFuture.cancel(true);
+                                finishWithSearchTimeout(qsr, pending, restorableContext);
+                            };
+                            try {
+                                service.completionExecutor().execute(onTimeout);
+                            } catch (RejectedExecutionException ignored) {
+                                onTimeout.run();
+                            }
+                        }
+                    });
+                }
+
+                final Runnable stopTimer = cancelSearchTimeoutTimer;
                 final boolean driverUsesWorkerThread = pending.provider().driver().completesOnWorkerThread();
                 boundFuture.whenComplete((rescoreResponse, error) -> {
+                    stopTimer.run();
                     Runnable finish = () -> {
-                        if (error != null) {
+                        if (timedOutBySearchTimeout.get()) {
+                            finishWithSearchTimeout(qsr, pending, restorableContext);
+                        } else if (error != null) {
                             finishWithFailure(qsr, pending, unwrap(error), restorableContext);
                         } else {
                             finishWithSuccess(qsr, pending, rescoreResponse, restorableContext);
@@ -496,7 +551,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     // triggered synchronously on a canceller/scheduler thread; otherwise offload to
                     // completionExecutor with guaranteed fallback on RejectedExecutionException so
                     // qsr.decRef() and delegate.sendResponse() ALWAYS execute.
-                    if (driverUsesWorkerThread && cancelledByTask.get() == false) {
+                    if (driverUsesWorkerThread && cancelledByTask.get() == false && timedOutBySearchTimeout.get() == false) {
                         finish.run();
                     } else {
                         try {
@@ -507,11 +562,32 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     }
                 });
             } catch (Throwable t) {
+                cancelSearchTimeoutTimer.run();
                 if (rpcFuture != null) {
                     rpcFuture.cancel(true);
                 }
                 finishWithFailure(qsr, pending, t, restorableContext);
             }
+        }
+
+        private Runnable scheduleSearchTimeout(long delayNanos, Runnable onTimeout) {
+            long clamped = Math.max(1L, delayNanos);
+            ScheduledExecutorService scheduler = service.scheduler();
+            if (scheduler != null) {
+                try {
+                    ScheduledFuture<?> future = scheduler.schedule(onTimeout, clamped, TimeUnit.NANOSECONDS);
+                    return () -> future.cancel(false);
+                } catch (RejectedExecutionException ignored) {
+                    // Fall through to CompletableFuture.delayedExecutor
+                }
+            }
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            CompletableFuture.delayedExecutor(clamped, TimeUnit.NANOSECONDS, service.completionExecutor()).execute(() -> {
+                if (cancelled.get() == false) {
+                    onTimeout.run();
+                }
+            });
+            return () -> cancelled.set(true);
         }
 
         @Override
@@ -580,7 +656,6 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             Supplier<ThreadContext.StoredContext> restorableContext
         ) {
             if (responded.compareAndSet(false, true) == false) {
-                qsr.decRef();
                 return;
             }
             try {
@@ -643,13 +718,47 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             Supplier<ThreadContext.StoredContext> restorableContext
         ) {
             if (responded.compareAndSet(false, true) == false) {
-                qsr.decRef();
                 return;
             }
             try {
                 handleScoringOrProtocolError(qsr, pending, error, restorableContext);
             } finally {
                 qsr.decRef();
+            }
+        }
+
+        private void finishWithSearchTimeout(
+            QuerySearchResult qsr,
+            PendingAsyncRescore pending,
+            Supplier<ThreadContext.StoredContext> restorableContext
+        ) {
+            if (responded.compareAndSet(false, true) == false) {
+                return;
+            }
+            try {
+                trimQueryResultToFromPlusSize(qsr);
+                try {
+                    SearchTimeoutException.handleTimeout(allowPartialSearchResults, qsr.getSearchShardTarget(), qsr);
+                } catch (SearchTimeoutException ste) {
+                    freeContextAndSendError(qsr, ste, restorableContext);
+                    return;
+                }
+                sendQueryResultWithContext(qsr, restorableContext, null, false);
+            } finally {
+                qsr.decRef();
+            }
+        }
+
+        private static void trimQueryResultToFromPlusSize(QuerySearchResult qsr) {
+            if (qsr.topDocs() == null || qsr.topDocs().topDocs == null) {
+                return;
+            }
+            int maxTrimSize = Math.max(0, qsr.from() + qsr.size());
+            TopDocs orig = qsr.topDocs().topDocs;
+            if (orig.scoreDocs != null && orig.scoreDocs.length > maxTrimSize) {
+                TopDocs trimmed = ExternalRescoreScoring.trimTopDocsPreservingType(orig, maxTrimSize);
+                float maxScore = trimmed.scoreDocs.length == 0 ? Float.NaN : qsr.topDocs().maxScore;
+                qsr.topDocs(new TopDocsAndMaxScore(trimmed, maxScore), qsr.sortValueFormats());
             }
         }
 
@@ -684,6 +793,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     pending.shardId(),
                     cause.getMessage()
                 );
+                trimQueryResultToFromPlusSize(qsr);
                 String reason = "external_rescore provider ["
                     + pending.provider().name()
                     + "] shard ["

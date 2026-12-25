@@ -32,6 +32,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugin.externalknn.es.ExternalScoreQueryBuilder;
+import org.elasticsearch.plugin.externalknn.es.ShardCancellationContext;
 import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 import org.elasticsearch.plugin.externalknn.model.ExecutionMode;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
@@ -1124,6 +1125,11 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         return sb.toString().trim();
     }
 
+    @Nullable
+    public ThreadContext threadContext() {
+        return threadContext;
+    }
+
     /**
      * Executes a targeted single-shard search for {@code execution_mode=shard} without cross-shard
      * scatter-gather and returns sorted, deduplicated hits ready for {@code ExternalSliceQuery}.
@@ -1133,8 +1139,26 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         ShardContext shard,
         KnnSearchRequest request
     ) throws Exception {
+        return searchShardBlocking(provider, shard, request, null, null);
+    }
+
+    /**
+     * Executes a targeted single-shard search for {@code execution_mode=shard} with cooperative
+     * task-cancellation and request-timeout checks so blackholed backends never pin ES {@code search}
+     * threads past {@code _tasks/_cancel} or {@code ?timeout=...}.
+     */
+    public ShardPartitioner.PartitionedHits searchShardBlocking(
+        ManagedProvider provider,
+        ShardContext shard,
+        KnnSearchRequest request,
+        @Nullable Runnable cancellationChecker,
+        @Nullable ShardCancellationContext cancelCtx
+    ) throws Exception {
         if (stopped.get()) {
             throw new ClientClosedException("ExternalKnnService is stopped");
+        }
+        if (cancellationChecker != null) {
+            cancellationChecker.run();
         }
         ManagedProvider active = provider;
         if (active.tryAcquireDispatch() == false) {
@@ -1155,36 +1179,77 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         };
         KnnDriver driver = boundProvider.driver();
         CompletableFuture<KnnHitList> future = new CompletableFuture<>();
-        try {
-            driver.searchShard(shard, request, new ActionListener<>() {
-                @Override
-                public void onResponse(KnnHitList hits) {
-                    releaseOnce.run();
-                    future.complete(hits);
-                }
+        if (cancelCtx != null) {
+            cancelCtx.addCancelListener(
+                () -> future.completeExceptionally(
+                    cancelCtx.newCancelledException(
+                        "Cancelled waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
+                    )
+                )
+            );
+        }
+        if (future.isDone() == false) {
+            try {
+                driver.searchShard(shard, request, new ActionListener<>() {
+                    @Override
+                    public void onResponse(KnnHitList hits) {
+                        releaseOnce.run();
+                        future.complete(hits);
+                    }
 
-                @Override
-                public void onFailure(Exception e) {
-                    releaseOnce.run();
-                    future.completeExceptionally(e);
-                }
-            });
-        } catch (Throwable t) {
+                    @Override
+                    public void onFailure(Exception e) {
+                        releaseOnce.run();
+                        future.completeExceptionally(e);
+                    }
+                });
+            } catch (Throwable t) {
+                releaseOnce.run();
+                throw t;
+            }
+        } else {
             releaseOnce.run();
-            throw t;
         }
         long outerWaitNanos = Math.max(TimeUnit.SECONDS.toNanos(1), driver.timeoutNanos() + TimeUnit.SECONDS.toNanos(2));
-        final KnnHitList hits;
+        if (cancelCtx != null && cancelCtx.hasDeadline()) {
+            outerWaitNanos = Math.min(outerWaitNanos, cancelCtx.remainingTimeoutNanos());
+        }
+        long deadlineNanos = System.nanoTime() + Math.max(0L, outerWaitNanos);
+        long pollSliceNanos = TimeUnit.MILLISECONDS.toNanos(25);
+        KnnHitList hits;
         try {
-            hits = future.get(outerWaitNanos, TimeUnit.NANOSECONDS);
+            while (true) {
+                if (cancellationChecker != null) {
+                    cancellationChecker.run();
+                }
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    if (cancellationChecker != null) {
+                        cancellationChecker.run();
+                    }
+                    throw new TimeoutException(
+                        "Timed out waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
+                    );
+                }
+                long wait = cancellationChecker != null ? Math.min(remaining, pollSliceNanos) : remaining;
+                try {
+                    hits = future.get(wait, TimeUnit.NANOSECONDS);
+                    break;
+                } catch (TimeoutException sliceTimeout) {
+                    if (cancellationChecker == null || (deadlineNanos - System.nanoTime()) <= 0L) {
+                        if (cancellationChecker != null) {
+                            cancellationChecker.run();
+                        }
+                        throw new TimeoutException(
+                            "Timed out waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
+                        );
+                    }
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new TaskCancelledException(
                 "Interrupted waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
-            );
-        } catch (TimeoutException e) {
-            throw new TimeoutException(
-                "Timed out waiting for external_knn provider [" + provider.name() + "] shard [" + shard.shardId() + "] search"
             );
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();

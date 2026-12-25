@@ -1472,9 +1472,10 @@ final class RedisEventLoop implements Closeable {
                     drainReads();
                 }
             } catch (IOException e) {
+                // Every command on RedisEventLoop is read-only and idempotent (FT.SEARCH, CLUSTER SLOTS,
+                // MODULE LIST, SENTINEL ...); retry pipelined in-flight & pending commands once when a
+                // previously healthy TCP connection drops (idle keepalive timeout or rolling restart).
                 boolean allowStaleRetry = receivedAnyReplySinceConnect
-                    && inFlight.size() <= 1
-                    && hasWrittenCurrentHead == false
                     && (e instanceof Resp2Codec.RedisProtocolException) == false;
                 resetConnection(e, allowStaleRetry);
             } catch (Exception e) {
@@ -1561,7 +1562,7 @@ final class RedisEventLoop implements Closeable {
                 }
                 updateInterestOps(SelectionKey.OP_READ);
             } catch (IOException e) {
-                boolean allowStaleRetry = receivedAnyReplySinceConnect && inFlight.size() <= 1;
+                boolean allowStaleRetry = receivedAnyReplySinceConnect;
                 resetConnection(e, allowStaleRetry);
             }
         }

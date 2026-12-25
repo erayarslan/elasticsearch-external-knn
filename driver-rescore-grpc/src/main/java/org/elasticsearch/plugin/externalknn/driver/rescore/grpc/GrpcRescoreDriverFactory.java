@@ -51,10 +51,14 @@ public final class GrpcRescoreDriverFactory implements RescoreDriverFactory {
 
     @Override
     public int selectorSlotsRequired(String providerName, Settings providerSettings) {
+        return selectorSlotsRequired(providerName, providerSettings, providerSettings);
+    }
+
+    @Override
+    public int selectorSlotsRequired(String providerName, Settings nodeSettings, Settings providerSettings) {
         List<GrpcRescoreSettings.GrpcEndpoint> endpoints = GrpcRescoreSettings.parseAndValidateEndpoints(providerName, providerSettings);
-        int connsPerEp = GrpcRescoreSettings.PROVIDER_CONNECTIONS_PER_ENDPOINT
-            .getConcreteSettingForNamespace(providerName)
-            .get(providerSettings);
+        var connsSetting = GrpcRescoreSettings.PROVIDER_CONNECTIONS_PER_ENDPOINT.getConcreteSettingForNamespace(providerName);
+        int connsPerEp = connsSetting.exists(nodeSettings) ? connsSetting.get(nodeSettings) : connsSetting.get(providerSettings);
         long totalConns = (long) endpoints.size() * connsPerEp;
         return (int) Math.max(1L, Math.min(4L, totalConns));
     }

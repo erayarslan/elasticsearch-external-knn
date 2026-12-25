@@ -22,7 +22,9 @@ import org.elasticsearch.plugin.externalknn.driver.redis.RedisEndpoint;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 import org.elasticsearch.plugin.externalknn.es.ShardPartitioner;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
@@ -43,9 +45,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.closeTo;
@@ -71,6 +77,7 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
     private static List<List<String>> shardSeenIndices;
     private static List<List<Long>> shardExtIds;
     private static AtomicBoolean failShard1;
+    private static AtomicReference<CountDownLatch> shard1StallLatch;
 
     @BeforeClass
     public static void startRedisShards() throws Exception {
@@ -79,6 +86,7 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
         shardSeenIndices = new ArrayList<>(NUM_SHARDS);
         shardExtIds = new ArrayList<>(NUM_SHARDS);
         failShard1 = new AtomicBoolean(false);
+        shard1StallLatch = new AtomicReference<>();
 
         for (int s = 0; s < NUM_SHARDS; s++) {
             final int shardIdx = s;
@@ -89,8 +97,18 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
                 shardCallCounts[shardIdx].incrementAndGet();
                 String idxName = new String(args.get(1), StandardCharsets.UTF_8);
                 shardSeenIndices.get(shardIdx).add(idxName);
-                if (shardIdx == 1 && failShard1.get()) {
-                    return MockRedisServer.errorReply("ERR 10.99.88.77:6379 secret_backend_detail");
+                if (shardIdx == 1) {
+                    CountDownLatch stall = shard1StallLatch.get();
+                    if (stall != null) {
+                        try {
+                            stall.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    if (failShard1.get()) {
+                        return MockRedisServer.errorReply("ERR 10.99.88.77:6379 secret_backend_detail");
+                    }
                 }
                 List<Long> ids = shardExtIds.get(shardIdx);
                 long[] idArr = new long[ids.size()];
@@ -453,6 +471,143 @@ public class ExternalKnnRedisShardModeSingleNodeTests extends ESSingleNodeTestCa
             );
         } finally {
             failShard1.set(false);
+        }
+    }
+
+    public void testShardModeHonorsSearchTimeoutAndTaskCancellation() throws Exception {
+        failShard1.set(false);
+        shard1StallLatch.set(null);
+        resetCounters();
+        for (int s = 0; s < NUM_SHARDS; s++) {
+            shardExtIds.get(s).clear();
+        }
+
+        String mapping = """
+            {
+              "properties": {
+                "ext_id": { "type": "long" },
+                "title": { "type": "text" }
+              }
+            }
+            """;
+        client().admin()
+            .indices()
+            .prepareCreate("catalog_cancel")
+            .setSettings(Settings.builder().put("index.number_of_shards", NUM_SHARDS).put("index.number_of_replicas", 0))
+            .setMapping(mapping)
+            .get();
+
+        IndexMetadata meta = ShardPartitioner.resolvePartitionableIndex(
+            getInstanceFromNode(ClusterService.class).state(),
+            "catalog_cancel"
+        );
+        assertNotNull(meta);
+        int found = 0;
+        for (long candidate = 500L; found < NUM_SHARDS && candidate < 10_000L; candidate++) {
+            int shard = ShardPartitioner.computeShardId(meta, Long.toString(candidate));
+            if (shardExtIds.get(shard).isEmpty()) {
+                shardExtIds.get(shard).add(candidate);
+                found++;
+                String src = "{\"ext_id\":" + candidate + ",\"title\":\"doc" + shard + "\"}";
+                client().prepareIndex("catalog_cancel").setId(Long.toString(candidate)).setSource(src, XContentType.JSON).get();
+            }
+        }
+        client().admin().indices().prepareRefresh("catalog_cancel").get();
+
+        // Raise provider timeout to 10s so without cooperative cancellation/timeout checks, ES search threads would block for 10s.
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))
+            .setPersistentSettings(Settings.builder().put("external_knn.providers.redis.timeout", "10s").build())
+            .get();
+        CountDownLatch stall = new CountDownLatch(1);
+        try {
+            shard1StallLatch.set(stall);
+
+            // 1. Request-level search timeout (150ms) must unblock ES search thread promptly and report timed_out=true
+            //    even when fallback_on_error=true!
+            String timedQueryJson = """
+                {
+                  "timeout": "150ms",
+                  "query": {
+                    "external_knn": {
+                      "index": "vec_shard_{shard_id}",
+                      "field": "emb",
+                      "vector": [0.1, 0.2, 0.3],
+                      "id_field": "ext_id",
+                      "k": 5,
+                      "fallback_on_error": true,
+                      "execution_mode": "shard"
+                    }
+                  }
+                }
+                """;
+            long startNs = System.nanoTime();
+            assertResponse(
+                client().prepareSearch("catalog_cancel").setSource(parseSearchSource(timedQueryJson)),
+                timedResp -> {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                    assertTrue("Expected search ?timeout=150ms to return promptly, took " + elapsedMs + "ms", elapsedMs < 3_000L);
+                    assertTrue(
+                        "Expected ES search response timed_out=true when shard external_knn hits search timeout",
+                        timedResp.isTimedOut()
+                    );
+                }
+            );
+
+            // 2. Live _tasks/_cancel must immediately abort a blocked shard-mode external_knn search thread
+            resetCounters();
+            String cancelQueryJson = """
+                {
+                  "query": {
+                    "external_knn": {
+                      "index": "vec_shard_{shard_id}",
+                      "field": "emb",
+                      "vector": [0.1, 0.2, 0.3],
+                      "id_field": "ext_id",
+                      "k": 5,
+                      "fallback_on_error": false,
+                      "execution_mode": "shard"
+                    }
+                  }
+                }
+                """;
+            CompletableFuture<SearchResponse> inFlight = new CompletableFuture<>();
+            client().prepareSearch("catalog_cancel")
+                .setAllowPartialSearchResults(false)
+                .setSource(parseSearchSource(cancelQueryJson))
+                .execute(ActionListener.wrap(
+                    resp -> {
+                        if (resp != null) {
+                            resp.decRef();
+                        }
+                        inFlight.complete(resp);
+                    },
+                    inFlight::completeExceptionally
+                ));
+
+            // Wait until shard 1 has entered the stalled Redis call
+            long waitStart = System.nanoTime();
+            while (shardCallCounts[1].get() < 1 && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStart) < 3_000L) {
+                Thread.sleep(10);
+            }
+            assertTrue("Shard 1 should have dispatched FT.SEARCH", shardCallCounts[1].get() >= 1);
+
+            long cancelStartNs = System.nanoTime();
+            client().admin().cluster().prepareCancelTasks().setActions("indices:data/read/search*").get();
+
+            Throwable failure = expectThrows(Exception.class, () -> inFlight.get(3, TimeUnit.SECONDS));
+            long cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs);
+            assertTrue("Expected _tasks/_cancel to unblock shard search promptly, took " + cancelElapsedMs + "ms", cancelElapsedMs < 3_000L);
+            assertNotNull(failure);
+        } finally {
+            shard1StallLatch.set(null);
+            stall.countDown();
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(30))
+                .setPersistentSettings(Settings.builder().putNull("external_knn.providers.redis.timeout").build())
+                .get();
         }
     }
 

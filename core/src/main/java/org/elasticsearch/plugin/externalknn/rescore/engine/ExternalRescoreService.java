@@ -80,6 +80,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -703,7 +704,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             if (type.isEmpty() == false) {
                 activeCount++;
                 RescoreDriverFactory factory = driverRegistry.requireFactory(type);
-                totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, settings));
+                totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, nodeSettings, settings));
             }
         }
         if (activeCount > ExternalRescoreSettings.MAX_PROVIDERS) {
@@ -761,7 +762,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                         factory.validateProviderSettings(name, merged);
                         factory.validateSecureSettings(name, secureView);
                     }
-                    totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, merged));
+                    totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, nodeSettings, merged));
                 } else {
                     if (existing != null && type.equals(existing.type()) && merged.equals(existing.appliedSettings())) {
                         continue;
@@ -972,6 +973,11 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         return completionExecutor;
     }
 
+    @Nullable
+    public ScheduledExecutorService scheduler() {
+        return driverContext != null ? driverContext.scheduler() : null;
+    }
+
     /**
      * Releases an ephemeral shard {@code ReaderContext} owned by a multi-shard {@code query_then_fetch}
      * {@link QuerySearchResult} when Stage 2 async rescoring aborts (or drops 100% of hits so
@@ -1093,19 +1099,28 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         if (stopped.get()) {
             return CompletableFuture.failedFuture(new ClientClosedException("ExternalRescoreService is stopped"));
         }
-        if (provider.tryAcquireDispatch() == false) {
-            return CompletableFuture.failedFuture(
-                new ClientClosedException("external_rescore provider [" + provider.name() + "] was replaced or removed")
-            );
+        ManagedRescoreProvider active = provider;
+        if (active.tryAcquireDispatch() == false) {
+            // Re-resolve once in case a live settings or keystore reload swapped the provider concurrently
+            // between Stage 1 (innerBuildContext) and Stage 2 (async transport dispatch).
+            ManagedRescoreProvider refreshed = providers.get(provider.name());
+            if (refreshed != null && refreshed != active && refreshed.type().equals(active.type()) && refreshed.tryAcquireDispatch()) {
+                active = refreshed;
+            } else {
+                return CompletableFuture.failedFuture(
+                    new ClientClosedException("external_rescore provider [" + provider.name() + "] was replaced or removed")
+                );
+            }
         }
+        final ManagedRescoreProvider boundProvider = active;
         AtomicBoolean released = new AtomicBoolean(false);
         Runnable releaseOnce = () -> {
             if (released.compareAndSet(false, true)) {
-                provider.releaseDispatch();
+                boundProvider.releaseDispatch();
             }
         };
         try {
-            CompletableFuture<RescoreResponse> driverFuture = provider.driver().rescoreAsync(request);
+            CompletableFuture<RescoreResponse> driverFuture = boundProvider.driver().rescoreAsync(request);
             CompletableFuture<RescoreResponse> outer = new CompletableFuture<>();
             driverFuture.whenComplete((resp, err) -> {
                 releaseOnce.run();

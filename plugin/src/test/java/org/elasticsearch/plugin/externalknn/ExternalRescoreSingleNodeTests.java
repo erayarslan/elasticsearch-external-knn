@@ -930,6 +930,142 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         );
     }
 
+    public void testStage2AsyncSearchTimeoutHotSwapRetryAndFallbackTrimming() throws Exception {
+        createMappedIndex(
+            "catalog_h3",
+            Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build(),
+            """
+            {
+              "_source": { "enabled": false },
+              "properties": {
+                "doc_id": { "type": "long", "index": false, "doc_values": true },
+                "title":  { "type": "text" }
+              }
+            }
+            """
+        );
+        for (int i = 1; i <= 18; i++) {
+            client().prepareIndex("catalog_h3")
+                .setId(Integer.toString(i))
+                .setSource("doc_id", (long) i, "title", "async rescore doc")
+                .get();
+        }
+        client().admin().indices().prepareRefresh("catalog_h3").get();
+
+        TimeValue t10 = TimeValue.timeValueSeconds(10);
+        // 1. Stage-2 async request-level ?timeout=150ms MUST abort stalled 5s gRPC RPC promptly (with provider timeout=10s)
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(t10, t10)
+            .setPersistentSettings(Settings.builder().put("external_rescore.providers.cosine_prod.timeout", "10s").build())
+            .get();
+        try {
+            delayServer1Ms.set(5_000L);
+            grpcServer1.resetCounts();
+
+            String timedAsyncJson = """
+                {
+                  "timeout": "150ms",
+                  "size": 3,
+                  "query": { "match": { "title": "async rescore doc" } },
+                  "rescore": {
+                    "window_size": 18,
+                    "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": false }
+                  }
+                }
+                """;
+            long startNs = System.nanoTime();
+            try (CapturedSearch timed = executeSearch("catalog_h3", timedAsyncJson)) {
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                assertTrue("Expected Stage-2 async ?timeout=150ms to return promptly, took " + elapsedMs + "ms", elapsedMs < 3_000L);
+                assertTrue("Expected ES search timed_out=true", timed.response().isTimedOut());
+                assertThat(timed.response().getFailedShards(), equalTo(0));
+                assertThat(timed.response().getHits().getHits().length, equalTo(3));
+            }
+
+            // allow_partial_search_results=false MUST fail promptly on Stage-2 search timeout without leaking ReaderContexts
+            long strictStartNs = System.nanoTime();
+            SearchPhaseExecutionException timeoutEx = expectThrows(
+                SearchPhaseExecutionException.class,
+                () -> client().prepareSearch("catalog_h3")
+                    .setAllowPartialSearchResults(false)
+                    .setSource(parseSearchSource(timedAsyncJson))
+                    .get()
+            );
+            long strictElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - strictStartNs);
+            assertTrue("Strict Stage-2 search timeout took " + strictElapsedMs + "ms", strictElapsedMs < 3_000L);
+            assertNotNull(timeoutEx);
+        } finally {
+            delayServer1Ms.set(0L);
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(t10, t10)
+                .setPersistentSettings(Settings.builder().putNull("external_rescore.providers.cosine_prod.timeout").build())
+                .get();
+        }
+
+        // 2. Stage-2 fallback_on_error=true trims window_size=18 down to size=2 cleanly on outage
+        failServer1.set(true);
+        try (
+            CapturedSearch fallbackTrim = executeSearch(
+                "catalog_h3",
+                """
+                {
+                  "size": 2,
+                  "query": { "match": { "title": "async rescore doc" } },
+                  "rescore": {
+                    "window_size": 18,
+                    "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": true }
+                  }
+                }
+                """
+            )
+        ) {
+            assertThat(fallbackTrim.response().getFailedShards(), equalTo(0));
+            assertThat(fallbackTrim.response().getHits().getHits().length, equalTo(2));
+            assertThat(fallbackTrim.responseHeaders().get(ExternalKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+        } finally {
+            failServer1.set(false);
+        }
+
+        // 3. Stale ManagedRescoreProvider reference captured right before a live cluster settings hot-swap
+        //    must re-resolve transparently in ExternalRescoreService.rescoreAsync instead of throwing ClientClosedException!
+        ExternalRescoreService rescoreService = getInstanceFromNode(ExternalRescoreService.class);
+        ExternalRescoreService.ManagedRescoreProvider staleProviderRef = rescoreService.resolveProvider("cosine_prod");
+        try {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(t10, t10)
+                .setPersistentSettings(
+                    Settings.builder()
+                        .putList("external_rescore.providers.cosine_prod.endpoints", List.of(grpcServer2.endpointUrl()))
+                        .build()
+                )
+                .get();
+
+            grpcServer2.resetCounts();
+            RescoreResponse reResolved = rescoreService.rescoreAsync(
+                staleProviderRef,
+                new org.elasticsearch.plugin.externalknn.rescore.model.RescoreRequest(
+                    new float[] { 0.1f, 0.9f },
+                    new long[] { 18L, 1L },
+                    null,
+                    Map.of(),
+                    "catalog_h3",
+                    0
+                )
+            ).get(5, TimeUnit.SECONDS);
+            assertThat(reResolved.scores().length, equalTo(2));
+            assertThat("Re-resolved RPC must hit replacement endpoint grpcServer2", grpcServer2.requestCount(), equalTo(1));
+        } finally {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(t10, t10)
+                .setPersistentSettings(Settings.builder().putNull("external_rescore.providers.cosine_prod.endpoints").build())
+                .get();
+        }
+    }
+
     private void createMappedIndex(String index, Settings settings, String mappingJson) {
         client().admin().indices()
             .prepareCreate(index)

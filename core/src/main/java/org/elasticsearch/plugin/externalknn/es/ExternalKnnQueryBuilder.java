@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn.es;
 
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.SetOnce;
@@ -47,6 +48,7 @@ import org.elasticsearch.plugin.externalknn.spi.DriverQueryOptions;
 import org.elasticsearch.plugin.externalknn.spi.DriverQueryValidationException;
 import org.elasticsearch.plugin.externalknn.spi.DriverRegistry;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriverFactory;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -65,6 +67,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -1230,17 +1233,33 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
             distanceMetric,
             allowFallback,
             driverOptions,
-            () -> executeShardQuery(context, resolvedField, resolvedProviderName, shardContext, shardRequest)
+            indexSearcher -> executeShardQuery(context, indexSearcher, resolvedField, resolvedProviderName, shardContext, shardRequest)
         );
     }
 
     private Query executeShardQuery(
         SearchExecutionContext context,
+        @Nullable IndexSearcher indexSearcher,
         ExternalScoreQueryBuilder.ResolvedIdField resolvedField,
         @Nullable String resolvedProviderName,
         ShardContext shardContext,
         KnnSearchRequest shardRequest
     ) {
+        ExternalKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
+        ShardCancellationContext cancelCtx = service != null ? ShardCancellationContext.fromThreadContext(service.threadContext()) : null;
+        Runnable cancellationChecker = (cancelCtx != null || indexSearcher instanceof ContextIndexSearcher)
+            ? () -> {
+                if (cancelCtx != null) {
+                    cancelCtx.checkCancelledOrTimedOut(indexSearcher);
+                } else if (indexSearcher instanceof ContextIndexSearcher cis && cis.timeExceeded()) {
+                    cis.throwTimeExceededException();
+                }
+            }
+            : null;
+        if (cancellationChecker != null) {
+            cancellationChecker.run();
+        }
+
         ShardExecutionState execState = getOrCreateShardExecutionState(context);
         QueryDedupKey dedupKey = new QueryDedupKey(this, resolvedProviderName, ExecutionMode.SHARD);
         ShardReservation reservation = execState.reserveOrJoin(dedupKey);
@@ -1248,7 +1267,7 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
         final ShardPartitioner.PartitionedHits hits;
         if (reservation.owner() == false) {
             try {
-                hits = slot.get();
+                hits = awaitShardSlot(slot, cancellationChecker);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 throw new TaskCancelledException(
@@ -1269,7 +1288,6 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
             Throwable failure = null;
             boolean removeSlotOnFailure = false;
             try {
-                ExternalKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
                 if (service == null) {
                     boolean allowFallback = resolveFallbackOnError(null, null);
                     Exception unavailable = new ElasticsearchException("ExternalKnnService unavailable for index [{}]", shardRequest.index());
@@ -1308,9 +1326,9 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
                 }
                 boolean allowFallback = resolveFallbackOnError(service, execProvider);
                 try {
-                    computed = service.searchShardBlocking(execProvider, shardContext, shardRequest);
+                    computed = service.searchShardBlocking(execProvider, shardContext, shardRequest, cancellationChecker, cancelCtx);
                     slot.complete(computed);
-                } catch (DriverQueryValidationException | TaskCancelledException ex) {
+                } catch (DriverQueryValidationException | TaskCancelledException | ContextIndexSearcher.TimeExceededException ex) {
                     removeSlotOnFailure = true;
                     throw ex;
                 } catch (SocketTimeoutException ex) {
@@ -1366,6 +1384,23 @@ public final class ExternalKnnQueryBuilder extends AbstractQueryBuilder<External
             return new MatchNoDocsQuery("empty external_knn shard [" + shardContext.shardId() + "] result");
         }
         return ExternalSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length);
+    }
+
+    private static ShardPartitioner.PartitionedHits awaitShardSlot(
+        CompletableFuture<ShardPartitioner.PartitionedHits> slot,
+        @Nullable Runnable cancellationChecker
+    ) throws InterruptedException, ExecutionException {
+        if (cancellationChecker == null) {
+            return slot.get();
+        }
+        while (true) {
+            cancellationChecker.run();
+            try {
+                return slot.get(25, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+                // Loop and re-check task cancellation / search timeout
+            }
+        }
     }
 
     private Query handleShardError(

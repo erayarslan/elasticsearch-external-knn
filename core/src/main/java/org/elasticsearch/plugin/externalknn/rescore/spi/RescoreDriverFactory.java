@@ -56,6 +56,15 @@ public interface RescoreDriverFactory {
         return 0;
     }
 
+    /**
+     * Number of dedicated NIO selector threads required by a provider, with access to both static
+     * {@code nodeSettings} (e.g. {@code NodeScope}-only tuning like {@code connections_per_endpoint})
+     * and merged dynamic {@code providerSettings}.
+     */
+    default int selectorSlotsRequired(String providerName, Settings nodeSettings, Settings providerSettings) {
+        return selectorSlotsRequired(providerName, providerSettings);
+    }
+
     RescoreDriver create(
         String providerName,
         Settings nodeSettings,

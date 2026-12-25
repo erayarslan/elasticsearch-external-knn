@@ -91,6 +91,31 @@ public final class ExternalRescoreScoring {
         return new TopDocs(originalTopDocs.totalHits, new ScoreDoc[0]);
     }
 
+    public static TopDocs trimTopDocsPreservingType(TopDocs originalTopDocs, int maxTrimSize) {
+        if (originalTopDocs == null
+            || originalTopDocs.scoreDocs == null
+            || maxTrimSize < 0
+            || originalTopDocs.scoreDocs.length <= maxTrimSize) {
+            return originalTopDocs;
+        }
+        if (maxTrimSize == 0) {
+            return emptyTopDocsPreservingType(originalTopDocs);
+        }
+        if (originalTopDocs instanceof TopFieldGroups origTfg) {
+            FieldDoc[] trimmedDocs = Arrays.copyOf((FieldDoc[]) origTfg.scoreDocs, maxTrimSize);
+            Object[] trimmedGroups = origTfg.groupValues != null
+                ? Arrays.copyOf(origTfg.groupValues, Math.min(origTfg.groupValues.length, maxTrimSize))
+                : null;
+            return new TopFieldGroups(origTfg.field, origTfg.totalHits, trimmedDocs, origTfg.fields, trimmedGroups);
+        }
+        if (originalTopDocs instanceof TopFieldDocs origTfd) {
+            FieldDoc[] trimmedDocs = Arrays.copyOf((FieldDoc[]) origTfd.scoreDocs, maxTrimSize);
+            return new TopFieldDocs(origTfd.totalHits, trimmedDocs, origTfd.fields);
+        }
+        ScoreDoc[] trimmedDocs = Arrays.copyOf(originalTopDocs.scoreDocs, maxTrimSize);
+        return new TopDocs(originalTopDocs.totalHits, trimmedDocs);
+    }
+
     public static RescoreOutcome apply(
         TopDocs originalTopDocs,
         ShardDocIdExtractor.ExtractedWindow extracted,

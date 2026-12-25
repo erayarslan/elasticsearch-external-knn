@@ -27,7 +27,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -688,6 +692,149 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             assertTrue("live queued host-d must drain and resolve", resolvedHosts.contains("host-d"));
         } finally {
             releaseDns.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testPipelinedBatchRetriesCleanlyOnAbruptConnectionDrop() throws Exception {
+        final int batchSize = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AtomicInteger acceptedConns = new AtomicInteger(0);
+        CountDownLatch dropHandled = new CountDownLatch(1);
+        ExecutorService serverExec = Executors.newCachedThreadPool();
+
+        try (ServerSocket ss = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+            serverExec.execute(() -> {
+                while (ss.isClosed() == false) {
+                    final Socket sock;
+                    try {
+                        sock = ss.accept();
+                    } catch (IOException ignored) {
+                        return;
+                    }
+                    int connNum = acceptedConns.incrementAndGet();
+                    serverExec.execute(() -> {
+                        try (Socket s = sock) {
+                            InputStream in = s.getInputStream();
+                            OutputStream out = s.getOutputStream();
+                            Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder();
+                            byte[] buf = new byte[4096];
+                            int served = 0;
+                            while (true) {
+                                int n = in.read(buf);
+                                if (n < 0) {
+                                    return;
+                                }
+                                dec.append(buf, 0, n);
+                                while (true) {
+                                    Object frame = dec.tryDecode();
+                                    if (frame == Resp2Codec.INCOMPLETE) {
+                                        break;
+                                    }
+                                    @SuppressWarnings("unchecked")
+                                    List<byte[]> args = (List<byte[]>) frame;
+                                    String idx = new String(args.get(1), StandardCharsets.UTF_8);
+                                    if (connNum == 1 && served == 0) {
+                                        // Serve warmup request so connection is established & healthy
+                                        served++;
+                                        out.write(MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 999L }, new float[] { 0.1f }));
+                                        out.flush();
+                                    } else if (connNum == 1) {
+                                        // Simulate idle TCP drop / rolling restart right after pipelined burst arrives
+                                        dropHandled.countDown();
+                                        return;
+                                    } else {
+                                        long reqId = Long.parseLong(idx.substring("drop_".length()));
+                                        out.write(
+                                            MockRedisServer.encodeFtSearchReply("ext_id", new long[] { reqId }, new float[] { 0.2f })
+                                        );
+                                        out.flush();
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    });
+                }
+            });
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    ss.getLocalPort(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(5),
+                    1,
+                    1, // single channel so all 8 concurrent searches pipeline into inFlight on conn 1
+                    64,
+                    false,
+                    TimeValue.timeValueSeconds(30),
+                    true,
+                    RedisReadFrom.MASTER,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                // Warmup connection 1
+                CountDownLatch warmLatch = new CountDownLatch(1);
+                AtomicReference<Exception> warmErr = new AtomicReference<>();
+                client.searchKnn(
+                    "warmup",
+                    "emb",
+                    new float[] { 1.0f },
+                    "ext_id",
+                    1,
+                    "*",
+                    DistanceMetric.COSINE,
+                    ActionListener.wrap(h -> warmLatch.countDown(), e -> {
+                        warmErr.set(e);
+                        warmLatch.countDown();
+                    })
+                );
+                assertTrue(warmLatch.await(3, TimeUnit.SECONDS));
+                assertNull(warmErr.get());
+
+                // Fire 8 pipelined searches onto the single established socket -> conn 1 drops abruptly ->
+                // all 8 must transparently reconnect on conn 2 and succeed with exact IDs!
+                CountDownLatch batchLatch = new CountDownLatch(batchSize);
+                long[] receivedIds = new long[batchSize];
+                AtomicReference<Exception> batchErr = new AtomicReference<>();
+                for (int i = 0; i < batchSize; i++) {
+                    final int reqId = i;
+                    client.searchKnn(
+                        "drop_" + reqId,
+                        "emb",
+                        new float[] { 1.0f },
+                        "ext_id",
+                        1,
+                        "*",
+                        DistanceMetric.COSINE,
+                        ActionListener.wrap(h -> {
+                            receivedIds[reqId] = h.size() == 1 ? h.ids()[0] : -1L;
+                            batchLatch.countDown();
+                        }, e -> {
+                            batchErr.compareAndSet(null, e);
+                            batchLatch.countDown();
+                        })
+                    );
+                }
+
+                assertTrue("Server should have dropped connection 1", dropHandled.await(3, TimeUnit.SECONDS));
+                assertTrue("Timed out waiting for retried pipelined batch", batchLatch.await(5, TimeUnit.SECONDS));
+                assertNull("Pipelined read-only batch must survive abrupt TCP drop without error: " + batchErr.get(), batchErr.get());
+                for (int i = 0; i < batchSize; i++) {
+                    assertThat("Mismatched ID after reconnect retry for index " + i, receivedIds[i], equalTo((long) i));
+                }
+                assertThat("Expected reconnect onto connection 2", acceptedConns.get(), equalTo(2));
+            }
+        } finally {
+            terminate(serverExec);
             terminate(executor);
         }
     }

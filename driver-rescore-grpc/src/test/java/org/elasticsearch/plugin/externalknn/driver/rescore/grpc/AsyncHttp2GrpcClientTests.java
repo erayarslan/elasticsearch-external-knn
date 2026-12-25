@@ -319,6 +319,14 @@ public class AsyncHttp2GrpcClientTests extends ESTestCase {
             .put("external_rescore.providers.p1.connections_per_endpoint", 4)
             .build();
         assertEquals(4, factory.selectorSlotsRequired("p1", cappedFour));
+        // Static nodeSettings connections_per_endpoint must be honored even when dynamic merged settings omit it
+        Settings staticNode = Settings.builder()
+            .put("external_rescore.providers.p1.connections_per_endpoint", 4)
+            .build();
+        Settings dynamicOnly = Settings.builder()
+            .putList("external_rescore.providers.p1.endpoints", List.of("http://127.0.0.1:50051"))
+            .build();
+        assertEquals(4, factory.selectorSlotsRequired("p1", staticNode, dynamicOnly));
 
         // Concurrent close() while RPCs are in flight and being cancelled must complete every future cleanly
         try (
@@ -353,6 +361,98 @@ public class AsyncHttp2GrpcClientTests extends ESTestCase {
             for (int i = 2; i < futures.size(); i++) {
                 CompletableFuture<RescoreResponse> f = futures.get(i);
                 expectThrows(ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    public void testCrossSelectorFailoverAndConcurrentCancellationPreservesPermitsAndConnections() throws Exception {
+        AtomicInteger s1Calls = new AtomicInteger(0);
+        try (
+            // Endpoint 1 forces cross-selector failover (UNAVAILABLE / GOAWAY) to endpoint 2.
+            MockGrpcRescoreServer s1 = MockGrpcRescoreServer.h2c(req -> {
+                int n = s1Calls.getAndIncrement();
+                return (n % 2 == 0)
+                    ? MockGrpcResponse.errorTrailersOnly(14, "transient replica failure")
+                    : MockGrpcResponse.goAwayRefuse();
+            });
+            // Endpoint 2 introduces small latency so cancellation races directly with failover dispatch.
+            MockGrpcRescoreServer s2 = MockGrpcRescoreServer.h2c(req -> {
+                float[] scores = new float[req.ids().length];
+                for (int i = 0; i < req.ids().length; i++) {
+                    scores[i] = (req.ids()[i] % 100) / 100.0f;
+                }
+                return MockGrpcResponse.okDelayed(new RescoreResponse(scores, null, false, null, 7L), 15L);
+            });
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "chaos_cancel_failover",
+                List.of(GrpcEndpoint.parse(s1.endpointUrl()), GrpcEndpoint.parse(s2.endpointUrl())),
+                2, // 2 endpoints * 2 conns = 4 distinct selector shards
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                32,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            List<CompletableFuture<RescoreResponse>> storm = new ArrayList<>();
+            for (int i = 0; i < 120; i++) {
+                RescoreRequest req = new RescoreRequest(
+                    new float[] { 1.0f, 0.0f },
+                    new long[] { 10L + (i % 50) },
+                    null,
+                    Map.of(),
+                    "idx",
+                    i % 8
+                );
+                CompletableFuture<RescoreResponse> f = client.rescoreAsync(req);
+                storm.add(f);
+                if ((i % 2) == 0) {
+                    // Race cancel() from worker thread right during UNAVAILABLE/GOAWAY cross-shard migration
+                    final CompletableFuture<RescoreResponse> toCancel = f;
+                    final long sleepMs = i % 5;
+                    callbackExec.execute(() -> {
+                        if (sleepMs > 0) {
+                            try {
+                                Thread.sleep(sleepMs);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        toCancel.cancel(true);
+                    });
+                }
+                if ((i % 16) == 15) {
+                    Thread.sleep(10);
+                }
+            }
+
+            // Wait for every storm future to terminate (either success, cancel, or transient saturation)
+            for (CompletableFuture<RescoreResponse> f : storm) {
+                try {
+                    f.get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            }
+
+            // Give async RST_STREAM cancellations a brief beat to settle on selectors
+            Thread.sleep(50);
+
+            // Prove ZERO permits leaked and ZERO HTTP/2 connections/selectors corrupted by filling
+            // all 32 concurrency permits simultaneously and asserting every single RPC succeeds!
+            List<CompletableFuture<RescoreResponse>> verify = new ArrayList<>(32);
+            for (int i = 0; i < 32; i++) {
+                verify.add(
+                    client.rescoreAsync(
+                        new RescoreRequest(new float[] { 1.0f, 0.0f }, new long[] { 20L + i }, null, Map.of(), "idx", i % 4)
+                    )
+                );
+            }
+            for (int i = 0; i < 32; i++) {
+                RescoreResponse resp = verify.get(i).get(5, TimeUnit.SECONDS);
+                assertEquals(1, resp.scores().length);
+                assertEquals(((20L + i) % 100) / 100.0f, resp.scores()[0], 1e-6f);
             }
         }
     }
