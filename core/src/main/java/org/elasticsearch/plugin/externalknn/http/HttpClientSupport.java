@@ -178,6 +178,7 @@ public final class HttpClientSupport {
         }
         long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_TIMEOUT_MARGIN_MS);
         AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
+        AtomicBoolean taskFinished = new AtomicBoolean(false);
         Runnable forceClose = () -> {
             try {
                 if (oldClient.isTerminated() == false) {
@@ -187,6 +188,7 @@ public final class HttpClientSupport {
                 logger.debug("Error forcing shutdown of retired HTTP client for provider [{}]", providerName, ex);
             } finally {
                 retiringClients.remove(oldClient);
+                taskFinished.set(true);
                 ScheduledFuture<?> f = futureRef.get();
                 if (f != null && retirementFutures != null) {
                     retirementFutures.remove(f);
@@ -199,7 +201,7 @@ public final class HttpClientSupport {
                 futureRef.set(future);
                 if (retirementFutures != null) {
                     retirementFutures.add(future);
-                    if (future.isDone()) {
+                    if (taskFinished.get() || future.isDone()) {
                         retirementFutures.remove(future);
                     }
                 }

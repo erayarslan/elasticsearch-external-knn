@@ -47,6 +47,15 @@ public interface RescoreDriverFactory {
 
     default void validateSecureSettings(String providerName, Settings secureSettings) {}
 
+    /**
+     * Number of dedicated NIO selector threads required by a provider with the given settings.
+     * Used by {@code ExternalRescoreService} to enforce bounded selector-pool capacity at cluster
+     * settings validation time (with 2x headroom for live reloads/hot-swaps).
+     */
+    default int selectorSlotsRequired(String providerName, Settings providerSettings) {
+        return 0;
+    }
+
     RescoreDriver create(
         String providerName,
         Settings nodeSettings,

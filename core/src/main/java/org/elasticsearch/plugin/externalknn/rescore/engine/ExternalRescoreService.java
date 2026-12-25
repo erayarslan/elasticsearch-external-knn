@@ -50,6 +50,8 @@ import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreDriverRegistry;
 import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
 import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.plugin.externalknn.spi.DriverContext;
+import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -95,10 +97,21 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
 
     private static final Logger logger = LogManager.getLogger(ExternalRescoreService.class);
 
+    public static final String SELECTOR_EXECUTOR_NAME = "external_rescore_selector";
+
     private static final long MIN_PROVIDER_RETIRE_GRACE_MS = 5_000L;
     private static final long PROVIDER_RETIRE_TIMEOUT_MARGIN_MS = 2_000L;
     private static final int RESERVED_CALLBACK_THREADS = 3;
     private static final int MAX_DEGRADED_REASON_HEADERS = 3;
+
+    /**
+     * Dedicated scaling selector pool size for {@code external_rescore} NIO drivers (isolated from
+     * {@code external_knn_selector} so gRPC rescore providers can never starve Redis KNN providers),
+     * provisioned with 2x headroom for live provider hot-swaps and credential reloads.
+     */
+    public static int selectorPoolSize(int maxWorkerThreads) {
+        return 2 * Math.min(32, Math.max(4, maxWorkerThreads));
+    }
 
     private static final class SecureSettingsSnapshot implements SecureSettings {
         private final Map<String, char[]> entries;
@@ -351,6 +364,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     private final List<AffixSetting<SecureString>> secureAffixSettings;
     private final Settings nodeSettings;
     private final int searchPoolMax;
+    private final int maxSelectorSlots;
     private final AtomicReference<SecureSettingsSnapshot> latestSecureSnapshot;
     @Nullable
     private final DriverContext driverContext;
@@ -401,16 +415,32 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         this.completionExecutor = threadPool.generic();
         this.retirementExecutor = threadPool.generic();
         this.nodeClient = nodeClient;
-        ThreadPool.Info selectorPool = threadPool.info(ExternalKnnService.SELECTOR_EXECUTOR_NAME);
-        Executor workers = selectorPool == null ? threadPool.generic() : threadPool.executor(ExternalKnnService.EXECUTOR_NAME);
+        ThreadPool.Info rescoreSelectorPool = threadPool.info(SELECTOR_EXECUTOR_NAME);
+        ThreadPool.Info knnSelectorPool = threadPool.info(ExternalKnnService.SELECTOR_EXECUTOR_NAME);
+        Executor workers = (rescoreSelectorPool == null && knnSelectorPool == null)
+            ? threadPool.generic()
+            : (threadPool.info(ExternalKnnService.EXECUTOR_NAME) != null
+                ? threadPool.executor(ExternalKnnService.EXECUTOR_NAME)
+                : threadPool.generic());
+        int selectorLimit;
         Executor boundedSelectors;
         if (sharedBoundedSelectorExecutor != null) {
+            selectorLimit = rescoreSelectorPool != null
+                ? Math.max(1, rescoreSelectorPool.getMax())
+                : (knnSelectorPool != null ? Math.max(1, knnSelectorPool.getMax()) : Math.max(1, maxWorkerThreads));
             boundedSelectors = sharedBoundedSelectorExecutor;
+        } else if (rescoreSelectorPool != null) {
+            selectorLimit = Math.max(1, rescoreSelectorPool.getMax());
+            boundedSelectors = boundedSelectorExecutor(threadPool.executor(SELECTOR_EXECUTOR_NAME), selectorLimit);
+        } else if (knnSelectorPool != null) {
+            selectorLimit = Math.max(1, knnSelectorPool.getMax());
+            boundedSelectors = boundedSelectorExecutor(threadPool.executor(ExternalKnnService.SELECTOR_EXECUTOR_NAME), selectorLimit);
         } else {
-            Executor selectors = selectorPool == null ? threadPool.generic() : threadPool.executor(ExternalKnnService.SELECTOR_EXECUTOR_NAME);
-            int selectorLimit = selectorPool == null ? maxWorkerThreads : selectorPool.getMax();
-            boundedSelectors = boundedSelectorExecutor(selectors, Math.max(1, selectorLimit));
+            selectorLimit = Math.max(1, maxWorkerThreads);
+            boundedSelectors = boundedSelectorExecutor(threadPool.generic(), selectorLimit);
         }
+        // Reserve 2x headroom so simultaneous live updates or credential reloads never exhaust selector permits.
+        this.maxSelectorSlots = Math.max(1, selectorLimit / 2);
         this.driverContext = new DriverContext(
             workers,
             threadPool.getThreadContext(),
@@ -456,6 +486,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         this.secureAffixSettings = ExternalRescoreSettings.getSecureProviderAffixSettings(driverRegistry);
         this.nodeSettings = Settings.EMPTY;
         this.searchPoolMax = Math.max(1, searchPoolMax);
+        this.maxSelectorSlots = Integer.MAX_VALUE;
         this.latestSecureSnapshot = new AtomicReference<>(SecureSettingsSnapshot.empty());
         this.driverContext = null;
         this.completionExecutor = Runnable::run;
@@ -666,15 +697,27 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
 
     private void validateProviderCount(Set<String> namespaces, Settings settings) {
         int activeCount = 0;
+        int totalSelectorSlots = 0;
         for (String name : namespaces) {
             String type = ExternalRescoreSettings.PROVIDER_TYPE.getConcreteSettingForNamespace(name).get(settings);
             if (type.isEmpty() == false) {
                 activeCount++;
+                RescoreDriverFactory factory = driverRegistry.requireFactory(type);
+                totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, settings));
             }
         }
         if (activeCount > ExternalRescoreSettings.MAX_PROVIDERS) {
             throw new IllegalArgumentException(
                 "Configured external_rescore providers [" + activeCount + "] exceed maximum [" + ExternalRescoreSettings.MAX_PROVIDERS + "]"
+            );
+        }
+        if (totalSelectorSlots > maxSelectorSlots) {
+            throw new IllegalArgumentException(
+                "Configured external_rescore providers require ["
+                    + totalSelectorSlots
+                    + "] selector slots, exceeding available active budget ["
+                    + maxSelectorSlots
+                    + "] (increase external_knn.max_worker_threads or reduce providers/connections_per_endpoint)"
             );
         }
     }
@@ -688,6 +731,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         Map<String, Settings> mergedByName = new LinkedHashMap<>();
         Map<String, String> typeByName = new LinkedHashMap<>();
         int activeCount = 0;
+        int totalSelectorSlots = 0;
         for (String name : namespaces) {
             QueryValidation.validateProviderName("provider", name);
             Settings merged = extractPlainDynamicProviderSettings(effectiveSettings, name);
@@ -711,20 +755,32 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                 Settings merged = mergedByName.get(name);
                 String type = typeByName.get(name);
                 ManagedRescoreProvider existing = providers.get(name);
-                if (existing != null && type.equals(existing.type()) && merged.equals(existing.appliedSettings())) {
-                    continue;
-                }
-                if (type.isEmpty()) {
+                if (type.isEmpty() == false) {
+                    RescoreDriverFactory factory = driverRegistry.requireFactory(type);
+                    if (existing == null || type.equals(existing.type()) == false || merged.equals(existing.appliedSettings()) == false) {
+                        factory.validateProviderSettings(name, merged);
+                        factory.validateSecureSettings(name, secureView);
+                    }
+                    totalSelectorSlots += Math.max(0, factory.selectorSlotsRequired(name, merged));
+                } else {
+                    if (existing != null && type.equals(existing.type()) && merged.equals(existing.appliedSettings())) {
+                        continue;
+                    }
                     if (merged.isEmpty() == false) {
                         throw new IllegalArgumentException(
                             "Rescore provider [" + name + "] requires [" + ExternalRescoreSettings.PROVIDERS_PREFIX + name + ".type]"
                         );
                     }
-                    continue;
                 }
-                RescoreDriverFactory factory = driverRegistry.requireFactory(type);
-                factory.validateProviderSettings(name, merged);
-                factory.validateSecureSettings(name, secureView);
+            }
+            if (totalSelectorSlots > maxSelectorSlots) {
+                throw new IllegalArgumentException(
+                    "Configured external_rescore providers require ["
+                        + totalSelectorSlots
+                        + "] selector slots, exceeding available active budget ["
+                        + maxSelectorSlots
+                        + "] (increase external_knn.max_worker_threads or reduce providers/connections_per_endpoint)"
+                );
             }
         } finally {
             if (snap != null) {
@@ -926,9 +982,19 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         if (nodeClient == null || qsr == null || qsr.getContextId() == null) {
             return;
         }
+        QuerySearchResult localTemp = null;
         try {
+            SearchPhaseResult targetResult = qsr;
+            SearchShardTarget origTarget = qsr.getSearchShardTarget();
+            // Strip any CCS clusterAlias so ClearScrollController closes the local shard context directly
+            // without attempting a remote-cluster lookup on a CCS data node.
+            if (origTarget != null && origTarget.getClusterAlias() != null) {
+                SearchShardTarget localTarget = new SearchShardTarget(origTarget.getNodeId(), origTarget.getShardId(), null);
+                localTemp = new QuerySearchResult(qsr.getContextId(), localTarget, null);
+                targetResult = localTemp;
+            }
             BytesReference encoded = SearchContextId.encode(
-                List.of(qsr),
+                List.of(targetResult),
                 Map.of(),
                 TransportVersion.current(),
                 ShardSearchFailure.EMPTY_ARRAY
@@ -943,6 +1009,10 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             );
         } catch (Throwable t) {
             logger.debug("Best-effort free of abandoned external_rescore reader context failed", t);
+        } finally {
+            if (localTemp != null) {
+                localTemp.decRef();
+            }
         }
     }
 
@@ -1170,15 +1240,67 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         }
     }
 
-    public void reloadCredentials(Settings settingsToLoad) {
+    /**
+     * Two-phase reload transaction handle enabling cross-service atomic keystore reload with
+     * rollback while keeping the prior {@link SecureSettingsSnapshot} intact until {@link #commit()}.
+     */
+    public final class ReloadHandle {
+        private final SecureSettingsSnapshot previousSnapshot;
+        private final SecureSettingsSnapshot nextSnapshot;
+        private final List<ManagedRescoreProvider> rotated;
+        private final AtomicBoolean finalized = new AtomicBoolean(false);
+
+        private ReloadHandle(
+            @Nullable SecureSettingsSnapshot previousSnapshot,
+            SecureSettingsSnapshot nextSnapshot,
+            List<ManagedRescoreProvider> rotated
+        ) {
+            this.previousSnapshot = previousSnapshot;
+            this.nextSnapshot = nextSnapshot;
+            this.rotated = rotated;
+        }
+
+        public void commit() {
+            if (finalized.compareAndSet(false, true) == false) {
+                return;
+            }
+            if (previousSnapshot != null) {
+                previousSnapshot.release();
+            }
+        }
+
+        public void rollback() {
+            if (finalized.compareAndSet(false, true) == false) {
+                return;
+            }
+            synchronized (providerLifecycleLock) {
+                Settings previousSecureView = previousSnapshot != null ? previousSnapshot.asSettings() : Settings.EMPTY;
+                for (ManagedRescoreProvider managed : rotated) {
+                    try {
+                        managed.driver().reloadCredentials(previousSecureView);
+                    } catch (Throwable rollbackEx) {
+                        logger.error(
+                            "Failed to roll back credentials for external_rescore provider [{}] after cross-service reload failure",
+                            managed.name(),
+                            rollbackEx
+                        );
+                    }
+                }
+                latestSecureSnapshot.compareAndSet(nextSnapshot, previousSnapshot);
+                nextSnapshot.release();
+            }
+        }
+    }
+
+    public ReloadHandle beginCredentialsReload(Settings settingsToLoad) {
         Objects.requireNonNull(settingsToLoad, "settingsToLoad must not be null");
         synchronized (providerLifecycleLock) {
             if (stopped.get()) {
-                return;
+                return null;
             }
             SecureSettingsSnapshot nextSnapshot = snapshotSecureSettings(settingsToLoad);
             Settings nextSecureView = nextSnapshot.asSettings();
-            boolean committed = false;
+            boolean handedOff = false;
             try {
                 for (ManagedRescoreProvider managed : providers.values()) {
                     RescoreDriverFactory factory = driverRegistry.requireFactory(managed.type());
@@ -1193,10 +1315,8 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                         rotated.add(managed);
                     }
                     latestSecureSnapshot.set(nextSnapshot);
-                    committed = true;
-                    if (previousSnapshot != null) {
-                        previousSnapshot.release();
-                    }
+                    handedOff = true;
+                    return new ReloadHandle(previousSnapshot, nextSnapshot, rotated);
                 } catch (Throwable ex) {
                     for (ManagedRescoreProvider managed : rotated) {
                         try {
@@ -1213,10 +1333,17 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                     throw ex;
                 }
             } finally {
-                if (committed == false) {
+                if (handedOff == false) {
                     nextSnapshot.release();
                 }
             }
+        }
+    }
+
+    public void reloadCredentials(Settings settingsToLoad) {
+        ReloadHandle handle = beginCredentialsReload(settingsToLoad);
+        if (handle != null) {
+            handle.commit();
         }
     }
 

@@ -75,11 +75,65 @@ public final class RedisDriverFactory implements KnnDriverFactory {
                     + ".nodes] instead"
             );
         }
+        if (ExternalKnnSettings.PROVIDER_ALLOW_PARTIAL_RESULTS.getConcreteSettingForNamespace(providerName).exists(providerSettings)) {
+            throw new IllegalArgumentException(
+                "Provider ["
+                    + providerName
+                    + "] (type=redis) does not support [allow_partial_results]; configure [external_knn.providers."
+                    + providerName
+                    + ".cluster.allow_partial_results] instead"
+            );
+        }
+        if (ExternalKnnSettings.PROVIDER_SCATTER_GATHER.getConcreteSettingForNamespace(providerName).exists(providerSettings)) {
+            throw new IllegalArgumentException(
+                "Provider ["
+                    + providerName
+                    + "] (type=redis) does not support [scatter_gather]; use [cluster.enabled], [sentinel.enabled], or [execution_mode] instead"
+            );
+        }
+        rejectUnsupportedSharedSetting(providerName, providerSettings, ExternalKnnSettings.PROVIDER_HTTP_VERSION, "http_version");
+        rejectUnsupportedSharedSetting(
+            providerName,
+            providerSettings,
+            ExternalKnnSettings.PROVIDER_CONNECT_TIMEOUT,
+            "connect_timeout (use connection_timeout)"
+        );
+        rejectUnsupportedSharedSetting(
+            providerName,
+            providerSettings,
+            ExternalKnnSettings.PROVIDER_MAX_CONCURRENT_REQUESTS,
+            "max_concurrent_requests (use max_in_flight_per_connection)"
+        );
+        rejectUnsupportedSharedSetting(
+            providerName,
+            providerSettings,
+            ExternalKnnSettings.PROVIDER_AUTH_HEADER,
+            "auth_header (use username/password)"
+        );
+        rejectUnsupportedSharedSetting(
+            providerName,
+            providerSettings,
+            ExternalKnnSettings.PROVIDER_AUTH_SCHEME,
+            "auth_scheme (use username/password)"
+        );
         boolean clusterEnabled = RedisDriverSettings.CLUSTER_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);
         boolean sentinelEnabled = RedisDriverSettings.SENTINEL_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);
         if (clusterEnabled && sentinelEnabled) {
             throw new IllegalArgumentException(
                 "Provider [" + providerName + "]: cluster.enabled and sentinel.enabled cannot both be true"
+            );
+        }
+    }
+
+    private static void rejectUnsupportedSharedSetting(
+        String providerName,
+        Settings providerSettings,
+        Setting.AffixSetting<?> affix,
+        String label
+    ) {
+        if (affix.getConcreteSettingForNamespace(providerName).exists(providerSettings)) {
+            throw new IllegalArgumentException(
+                "Provider [" + providerName + "] (type=redis) uses RESP2 TCP and does not support [" + label + "]"
             );
         }
     }

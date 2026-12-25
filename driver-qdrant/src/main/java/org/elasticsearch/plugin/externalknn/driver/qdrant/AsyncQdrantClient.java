@@ -373,6 +373,10 @@ public final class AsyncQdrantClient implements AutoCloseable {
         }
     }
 
+    public boolean defaultIdFromPointId() {
+        return configRef.get().defaultIdFromPointId();
+    }
+
     public void searchGlobal(
         String collection,
         String vectorField,

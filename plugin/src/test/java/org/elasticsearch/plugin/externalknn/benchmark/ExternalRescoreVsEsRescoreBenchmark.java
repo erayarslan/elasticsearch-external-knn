@@ -184,36 +184,66 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
             int maxConc = 512;
 
             for (int i = 0; i < args.length; i++) {
-                String a = args[i];
-                if ("--docs".equals(a) && i + 1 < args.length) {
-                    docs = Integer.parseInt(args[++i]);
-                } else if ("--dims".equals(a) && i + 1 < args.length) {
-                    dims = Integer.parseInt(args[++i]);
-                } else if ("--shards".equals(a) && i + 1 < args.length) {
-                    shards = Integer.parseInt(args[++i]);
-                } else if ("--window-size".equals(a) && i + 1 < args.length) {
-                    windowSize = Integer.parseInt(args[++i]);
-                } else if ("--warmup".equals(a) && i + 1 < args.length) {
-                    warmup = Integer.parseInt(args[++i]);
-                } else if ("--queries".equals(a) && i + 1 < args.length) {
-                    timed = Integer.parseInt(args[++i]);
-                } else if ("--seed".equals(a) && i + 1 < args.length) {
-                    seed = Long.parseLong(args[++i]);
-                } else if ("--rescore-endpoint".equals(a) && i + 1 < args.length) {
-                    endpoint = args[++i];
-                } else if ("--ready-url".equals(a) && i + 1 < args.length) {
-                    readyUrl = args[++i];
-                } else if ("--connections".equals(a) && i + 1 < args.length) {
-                    conns = Integer.parseInt(args[++i]);
-                } else if ("--max-concurrent".equals(a) && i + 1 < args.length) {
-                    maxConc = Integer.parseInt(args[++i]);
+                String raw = args[i];
+                String key;
+                String val;
+                int eq = raw.indexOf('=');
+                if (eq > 0 && raw.startsWith("--")) {
+                    key = raw.substring(0, eq);
+                    val = raw.substring(eq + 1);
+                } else {
+                    key = raw;
+                    if (i + 1 >= args.length) {
+                        throw new IllegalArgumentException("Missing value for argument [" + raw + "]");
+                    }
+                    val = args[++i];
                 }
+                switch (key) {
+                    case "--docs" -> docs = Integer.parseInt(val);
+                    case "--dims" -> dims = Integer.parseInt(val);
+                    case "--shards" -> shards = Integer.parseInt(val);
+                    case "--window-size" -> windowSize = Integer.parseInt(val);
+                    case "--warmup" -> warmup = Integer.parseInt(val);
+                    case "--queries" -> timed = Integer.parseInt(val);
+                    case "--seed" -> seed = Long.parseLong(val);
+                    case "--rescore-endpoint" -> endpoint = val;
+                    case "--ready-url" -> readyUrl = val;
+                    case "--connections" -> conns = Integer.parseInt(val);
+                    case "--max-concurrent" -> maxConc = Integer.parseInt(val);
+                    default -> throw new IllegalArgumentException("Unknown benchmark argument [" + key + "]");
+                }
+            }
+            if (docs <= 0) {
+                throw new IllegalArgumentException("--docs must be > 0, got [" + docs + "]");
+            }
+            if (dims <= 0) {
+                throw new IllegalArgumentException("--dims must be > 0, got [" + dims + "]");
+            }
+            if (shards <= 0) {
+                throw new IllegalArgumentException("--shards must be > 0, got [" + shards + "]");
+            }
+            if (windowSize <= 0) {
+                throw new IllegalArgumentException("--window-size must be > 0, got [" + windowSize + "]");
+            }
+            if (warmup < 0) {
+                throw new IllegalArgumentException("--warmup must be >= 0, got [" + warmup + "]");
+            }
+            if (timed <= 0) {
+                throw new IllegalArgumentException("--queries must be > 0, got [" + timed + "]");
+            }
+            if (conns <= 0) {
+                throw new IllegalArgumentException("--connections must be > 0, got [" + conns + "]");
+            }
+            if (maxConc <= 0) {
+                throw new IllegalArgumentException("--max-concurrent must be > 0, got [" + maxConc + "]");
             }
             return new BenchConfig(docs, dims, shards, windowSize, queryPool, warmup, timed, seed, endpoint, readyUrl, conns, maxConc);
         }
     }
 
     private record BenchStats(String scenario, String engine, int concurrency, int totalQueries, double qps, double p50Ms, double p95Ms, double p99Ms, double avgMs) {}
+
+    private record BatchResult(long[] latenciesNanos, double wallSec) {}
 
     private record HitSummary(List<String> ids, List<Double> scores, long totalHits) {}
 
@@ -230,53 +260,54 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
             .connectTimeout(Duration.ofSeconds(10))
             .version(HttpClient.Version.HTTP_1_1)
             .build();
-
-        if (cfg.readyUrl().isEmpty() == false) {
-            waitForHttpReady(http, cfg.readyUrl());
-        }
-
-        Path tempRoot = Files.createTempDirectory("es-rescore-bench-");
-        Path homeDir = Files.createDirectories(tempRoot.resolve("home"));
-        Path dataDir = Files.createDirectories(tempRoot.resolve("data"));
-        Path logsDir = Files.createDirectories(tempRoot.resolve("logs"));
-        Path configDir = Files.createDirectories(tempRoot.resolve("config"));
-        LogConfigurator.configureWithoutConfig(
-            Settings.builder()
-                .put("path.home", homeDir.toString())
-                .put("path.logs", logsDir.toString())
-                .build()
-        );
-
-        Settings nodeSettings = Settings.builder()
-            .put("cluster.name", "rescore-bench-cluster")
-            .put("node.name", "rescore-bench-node-0")
-            .put("path.home", homeDir.toString())
-            .put("path.data", dataDir.toString())
-            .put("path.logs", logsDir.toString())
-            .put("discovery.type", "single-node")
-            .put("http.host", "127.0.0.1")
-            .put("http.port", "0")
-            .put("transport.host", "127.0.0.1")
-            .put("transport.port", "0")
-            .put("http.type", "netty4")
-            .put("transport.type", "netty4")
-            .put("external_rescore.default_provider", "go_cosine")
-            .put("external_rescore.providers.go_cosine.type", "grpc")
-            .putList("external_rescore.providers.go_cosine.endpoints", List.of(cfg.rescoreEndpoint()))
-            .put("external_rescore.providers.go_cosine.id_field", "doc_id")
-            .put("external_rescore.providers.go_cosine.timeout", "5s")
-            .put("external_rescore.providers.go_cosine.connections_per_endpoint", cfg.connectionsPerEndpoint())
-            .put("external_rescore.providers.go_cosine.max_concurrent_requests", cfg.maxConcurrentRequests())
-            .put("external_rescore.providers.go_cosine.score_normalization", "cosine_es")
-            .put("external_rescore.fallback_on_error", false)
-            .build();
-
-        Node node = new BenchmarkNode(
-            nodeSettings,
-            configDir,
-            List.of(Netty4Plugin.class, NativeCosineScriptPlugin.class, ExternalKnnPlugin.class)
-        );
+        Path tempRoot = null;
+        Node node = null;
         try {
+            if (cfg.readyUrl().isEmpty() == false) {
+                waitForHttpReady(http, cfg.readyUrl());
+            }
+
+            tempRoot = Files.createTempDirectory("es-rescore-bench-");
+            Path homeDir = Files.createDirectories(tempRoot.resolve("home"));
+            Path dataDir = Files.createDirectories(tempRoot.resolve("data"));
+            Path logsDir = Files.createDirectories(tempRoot.resolve("logs"));
+            Path configDir = Files.createDirectories(tempRoot.resolve("config"));
+            LogConfigurator.configureWithoutConfig(
+                Settings.builder()
+                    .put("path.home", homeDir.toString())
+                    .put("path.logs", logsDir.toString())
+                    .build()
+            );
+
+            Settings nodeSettings = Settings.builder()
+                .put("cluster.name", "rescore-bench-cluster")
+                .put("node.name", "rescore-bench-node-0")
+                .put("path.home", homeDir.toString())
+                .put("path.data", dataDir.toString())
+                .put("path.logs", logsDir.toString())
+                .put("discovery.type", "single-node")
+                .put("http.host", "127.0.0.1")
+                .put("http.port", "0")
+                .put("transport.host", "127.0.0.1")
+                .put("transport.port", "0")
+                .put("http.type", "netty4")
+                .put("transport.type", "netty4")
+                .put("external_rescore.default_provider", "go_cosine")
+                .put("external_rescore.providers.go_cosine.type", "grpc")
+                .putList("external_rescore.providers.go_cosine.endpoints", List.of(cfg.rescoreEndpoint()))
+                .put("external_rescore.providers.go_cosine.id_field", "doc_id")
+                .put("external_rescore.providers.go_cosine.timeout", "5s")
+                .put("external_rescore.providers.go_cosine.connections_per_endpoint", cfg.connectionsPerEndpoint())
+                .put("external_rescore.providers.go_cosine.max_concurrent_requests", cfg.maxConcurrentRequests())
+                .put("external_rescore.providers.go_cosine.score_normalization", "cosine_es")
+                .put("external_rescore.fallback_on_error", false)
+                .build();
+
+            node = new BenchmarkNode(
+                nodeSettings,
+                configDir,
+                List.of(Netty4Plugin.class, NativeCosineScriptPlugin.class, ExternalKnnPlugin.class)
+            );
             node.start();
             HttpServerTransport httpTransport = node.injector().getInstance(HttpServerTransport.class);
             int httpPort = httpTransport.boundAddress().publishAddress().getPort();
@@ -358,11 +389,20 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
 
             printSummaryTable(results);
         } finally {
-            IOUtils.closeWhileHandlingException(node);
+            if (node != null) {
+                IOUtils.closeWhileHandlingException(node);
+                try {
+                    node.awaitClose(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable ignored) {}
+            }
             try {
                 http.close();
             } catch (Throwable ignored) {}
-            deleteTreeQuietly(tempRoot);
+            if (tempRoot != null) {
+                deleteTreeQuietly(tempRoot);
+            }
         }
     }
 
@@ -551,11 +591,13 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
         ExecutorService pool = Executors.newFixedThreadPool(concurrency);
         try {
             // Warmup
-            executeBatch(http, pool, url, payloads, concurrency, warmupQueries);
+            if (warmupQueries > 0) {
+                executeBatch(http, pool, url, payloads, concurrency, warmupQueries);
+            }
             // Timed
-            long startWall = System.nanoTime();
-            long[] latenciesNanos = executeBatch(http, pool, url, payloads, concurrency, timedQueries);
-            double wallSec = (System.nanoTime() - startWall) / 1e9d;
+            BatchResult batch = executeBatch(http, pool, url, payloads, concurrency, timedQueries);
+            long[] latenciesNanos = batch.latenciesNanos();
+            double wallSec = batch.wallSec();
 
             Arrays.sort(latenciesNanos);
             double sumMs = 0.0;
@@ -580,7 +622,7 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
         }
     }
 
-    private static long[] executeBatch(
+    private static BatchResult executeBatch(
         HttpClient http,
         ExecutorService pool,
         String url,
@@ -605,18 +647,21 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
                     }
                     String body = payloads[idx % payloads.length];
                     long t0 = System.nanoTime();
-                    postSearchChecked(http, url, body);
+                    HttpResponse<String> resp = sendSearch(http, url, body);
                     long elapsed = System.nanoTime() - t0;
+                    verifySearchResponse(url, resp);
                     latencies[idx] = elapsed;
                 }
             }));
         }
         ready.await();
+        long startWall = System.nanoTime();
         go.countDown();
         for (Future<?> f : futures) {
             f.get();
         }
-        return latencies;
+        double wallSec = Math.max(1e-9d, (System.nanoTime() - startWall) / 1e9d);
+        return new BatchResult(latencies, wallSec);
     }
 
     private static void printSummaryTable(List<BenchStats> results) {
@@ -761,9 +806,8 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
         return resp.body();
     }
 
-    @SuppressWarnings("unchecked")
-    private static String postSearchChecked(HttpClient http, String url, String body) throws Exception {
-        HttpResponse<String> resp = http.send(
+    private static HttpResponse<String> sendSearch(HttpClient http, String url, String body) throws Exception {
+        return http.send(
             HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(60))
                 .header("Content-Type", "application/json")
@@ -771,6 +815,9 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
                 .build(),
             HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
         );
+    }
+
+    private static String verifySearchResponse(String url, HttpResponse<String> resp) throws Exception {
         if (resp.statusCode() >= 300) {
             throw new IOException("POST " + url + " failed (" + resp.statusCode() + "): " + resp.body());
         }
@@ -780,17 +827,52 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
             );
         }
         String json = resp.body();
+        // Lightweight streaming header check stopping immediately after timed_out + _shards (avoids DOM parsing 1000 hits).
+        boolean sawTimedOut = false;
+        boolean sawShards = false;
         try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
-            Map<String, Object> root = parser.map();
-            if (Boolean.TRUE.equals(root.get("timed_out"))) {
-                throw new IOException("Search timed out: " + json.substring(0, Math.min(400, json.length())));
+            if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
+                throw new IOException("Invalid JSON search response: " + json.substring(0, Math.min(400, json.length())));
             }
-            Map<String, Object> shards = (Map<String, Object>) root.get("_shards");
-            if (shards == null || ((Number) shards.getOrDefault("failed", 1)).intValue() != 0) {
-                throw new IOException("Search returned failed shards: " + json.substring(0, Math.min(400, json.length())));
+            while (parser.nextToken() != XContentParser.Token.END_OBJECT) {
+                String field = parser.currentName();
+                XContentParser.Token tok = parser.nextToken();
+                if ("timed_out".equals(field)) {
+                    sawTimedOut = true;
+                    if (parser.booleanValue()) {
+                        throw new IOException("Search timed out: " + json.substring(0, Math.min(400, json.length())));
+                    }
+                } else if ("_shards".equals(field) && tok == XContentParser.Token.START_OBJECT) {
+                    sawShards = true;
+                    int failed = -1;
+                    while (parser.nextToken() != XContentParser.Token.END_OBJECT) {
+                        String sf = parser.currentName();
+                        XContentParser.Token st = parser.nextToken();
+                        if ("failed".equals(sf)) {
+                            failed = parser.intValue();
+                        } else if (st == XContentParser.Token.START_OBJECT || st == XContentParser.Token.START_ARRAY) {
+                            parser.skipChildren();
+                        }
+                    }
+                    if (failed != 0) {
+                        throw new IOException("Search returned failed shards (" + failed + "): " + json.substring(0, Math.min(400, json.length())));
+                    }
+                } else if (tok == XContentParser.Token.START_OBJECT || tok == XContentParser.Token.START_ARRAY) {
+                    parser.skipChildren();
+                }
+                if (sawTimedOut && sawShards) {
+                    break;
+                }
             }
         }
+        if (sawShards == false) {
+            throw new IOException("Search response missing _shards block: " + json.substring(0, Math.min(400, json.length())));
+        }
         return json;
+    }
+
+    private static String postSearchChecked(HttpClient http, String url, String body) throws Exception {
+        return verifySearchResponse(url, sendSearch(http, url, body));
     }
 
     private static String postJson(HttpClient http, String url, String body) throws Exception {

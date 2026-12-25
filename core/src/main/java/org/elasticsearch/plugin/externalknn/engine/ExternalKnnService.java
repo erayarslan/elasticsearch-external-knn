@@ -416,7 +416,14 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         if (sharedBoundedSelectorExecutor != null) {
             boundedSelectors = sharedBoundedSelectorExecutor;
         } else {
-            Executor selectors = selectorPool == null ? threadPool.executor(EXECUTOR_NAME) : threadPool.executor(SELECTOR_EXECUTOR_NAME);
+            Executor selectors;
+            if (selectorPool != null) {
+                selectors = threadPool.executor(SELECTOR_EXECUTOR_NAME);
+            } else if (threadPool.info(EXECUTOR_NAME) != null) {
+                selectors = threadPool.executor(EXECUTOR_NAME);
+            } else {
+                selectors = threadPool.generic();
+            }
             boundedSelectors = boundedSelectorExecutor(selectors, Math.max(1, selectorLimit));
         }
         // Reserve 2x selector slot headroom for live provider hot-swap overlaps when selector pool is configured.
@@ -1310,21 +1317,74 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
     }
 
     /**
+     * Two-phase reload transaction handle enabling cross-service atomic keystore reload with
+     * rollback while keeping the prior {@link SecureSettingsSnapshot} intact until {@link #commit()}.
+     */
+    public final class ReloadHandle {
+        private final SecureSettingsSnapshot previousSnapshot;
+        private final SecureSettingsSnapshot nextSnapshot;
+        private final List<ManagedProvider> rotated;
+        private final AtomicBoolean finalized = new AtomicBoolean(false);
+
+        private ReloadHandle(
+            @Nullable SecureSettingsSnapshot previousSnapshot,
+            SecureSettingsSnapshot nextSnapshot,
+            List<ManagedProvider> rotated
+        ) {
+            this.previousSnapshot = previousSnapshot;
+            this.nextSnapshot = nextSnapshot;
+            this.rotated = rotated;
+        }
+
+        public void commit() {
+            if (finalized.compareAndSet(false, true) == false) {
+                return;
+            }
+            if (previousSnapshot != null) {
+                previousSnapshot.release();
+            }
+        }
+
+        public void rollback() {
+            if (finalized.compareAndSet(false, true) == false) {
+                return;
+            }
+            synchronized (providerLifecycleLock) {
+                Settings previousSecureView = previousSnapshot != null ? previousSnapshot.asSettings() : Settings.EMPTY;
+                for (ManagedProvider managed : rotated) {
+                    try {
+                        managed.driver().reloadCredentials(previousSecureView);
+                    } catch (Throwable rollbackEx) {
+                        logger.error(
+                            "Failed to roll back credentials for external_knn provider [{}] after cross-service reload failure",
+                            managed.name(),
+                            rollbackEx
+                        );
+                    }
+                }
+                latestSecureSnapshot.compareAndSet(nextSnapshot, previousSnapshot);
+                nextSnapshot.release();
+            }
+        }
+    }
+
+    /**
      * Two-phase reload of secure keystore credentials: snapshots registered secure entries before
      * Elasticsearch closes {@code KeyStoreWrapper}, validates ALL active providers first so invalid
      * certificates or secrets fail {@code POST /_nodes/reload_secure_settings} without poisoning
-     * {@link #latestSecureSnapshot} or partially applying credentials, and rolls back safely against
-     * the previous owned snapshot if any driver fails during rotation.
+     * {@link #latestSecureSnapshot} or partially applying credentials, and returns a {@link ReloadHandle}
+     * keeping the prior snapshot alive until {@link ReloadHandle#commit()} or {@link ReloadHandle#rollback()}.
      */
-    public void reloadCredentials(Settings settingsToLoad) {
+    @Nullable
+    public ReloadHandle beginCredentialsReload(Settings settingsToLoad) {
         Objects.requireNonNull(settingsToLoad, "settingsToLoad must not be null");
         synchronized (providerLifecycleLock) {
             if (stopped.get()) {
-                return;
+                return null;
             }
             SecureSettingsSnapshot nextSnapshot = snapshotSecureSettings(settingsToLoad);
             Settings nextSecureView = nextSnapshot.asSettings();
-            boolean committed = false;
+            boolean handedOff = false;
             try {
                 for (ManagedProvider managed : providers.values()) {
                     KnnDriverFactory factory = driverRegistry.requireFactory(managed.type());
@@ -1339,10 +1399,8 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                         rotated.add(managed);
                     }
                     latestSecureSnapshot.set(nextSnapshot);
-                    committed = true;
-                    if (previousSnapshot != null) {
-                        previousSnapshot.release();
-                    }
+                    handedOff = true;
+                    return new ReloadHandle(previousSnapshot, nextSnapshot, rotated);
                 } catch (Throwable ex) {
                     for (ManagedProvider managed : rotated) {
                         try {
@@ -1359,10 +1417,17 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                     throw ex;
                 }
             } finally {
-                if (committed == false) {
+                if (handedOff == false) {
                     nextSnapshot.release();
                 }
             }
+        }
+    }
+
+    public void reloadCredentials(Settings settingsToLoad) {
+        ReloadHandle handle = beginCredentialsReload(settingsToLoad);
+        if (handle != null) {
+            handle.commit();
         }
     }
 

@@ -3164,17 +3164,22 @@ public class AsyncRedisKnnClient implements Closeable {
             ? maxAttempts
             : Math.min(primary.size(), Math.max(1, maxAttempts - 1));
         int primaryStartIdx = Math.floorMod(clusterNodeRoundRobinCounter.getAndIncrement(), primary.size());
+        List<PoolKey> plan = new ArrayList<>(maxAttempts);
+        for (int i = 0; i < primaryAttempts; i++) {
+            plan.add(primary.get((primaryStartIdx + i) % primary.size()));
+        }
+        int fallbackAttempts = maxAttempts - primaryAttempts;
+        if (fallbackAttempts > 0 && fallback.isEmpty() == false) {
+            int fallbackStartIdx = Math.floorMod(clusterFallbackRoundRobinCounter.getAndIncrement(), fallback.size());
+            for (int i = 0; i < fallbackAttempts; i++) {
+                plan.add(fallback.get((fallbackStartIdx + i) % fallback.size()));
+            }
+        }
         tryBuiltInClusterTarget(
-            primary,
-            fallback,
-            null,
+            plan,
+            0,
             false,
             partialCoverageMsg,
-            primaryStartIdx,
-            -1,
-            primaryAttempts,
-            0,
-            maxAttempts,
             commandBuffer,
             decodeSpec,
             keyIdPrefix,
@@ -3186,16 +3191,10 @@ public class AsyncRedisKnnClient implements Closeable {
     }
 
     private void tryBuiltInClusterTarget(
-        List<PoolKey> primaryTargets,
-        List<PoolKey> fallbackTargets,
-        @Nullable PoolKey redirectOverride,
+        List<PoolKey> plan,
+        int attempt,
         boolean followedRedirect,
         @Nullable String partialCoverageMsg,
-        int primaryStartIdx,
-        int fallbackStartIdx,
-        int primaryAttempts,
-        int attempt,
-        int maxAttempts,
         ByteBuffer commandBuffer,
         Resp2Codec.FtSearchDecodeSpec decodeSpec,
         @Nullable String keyIdPrefix,
@@ -3209,23 +3208,9 @@ public class AsyncRedisKnnClient implements Closeable {
             return;
         }
         long now = System.nanoTime();
-        int remainingAttempts = Math.max(1, maxAttempts - attempt + (redirectOverride != null ? 1 : 0));
+        int remainingAttempts = Math.max(1, plan.size() - attempt);
         long attemptDeadlineNanos = computeBuiltInClusterAttemptDeadline(now, deadlineNanos, remainingAttempts);
-        final PoolKey target;
-        final int effectiveFallbackStart;
-        if (redirectOverride != null) {
-            target = redirectOverride;
-            effectiveFallbackStart = fallbackStartIdx;
-        } else if (attempt < primaryAttempts) {
-            target = primaryTargets.get((primaryStartIdx + attempt) % primaryTargets.size());
-            effectiveFallbackStart = fallbackStartIdx;
-        } else {
-            effectiveFallbackStart = fallbackStartIdx >= 0
-                ? fallbackStartIdx
-                : Math.floorMod(clusterFallbackRoundRobinCounter.getAndIncrement(), fallbackTargets.size());
-            int fallbackOffset = attempt - primaryAttempts;
-            target = fallbackTargets.get((effectiveFallbackStart + fallbackOffset) % fallbackTargets.size());
-        }
+        final PoolKey target = plan.get(attempt);
         eventLoop.sendFtSearch(target, commandBuffer.duplicate(), decodeSpec, attemptDeadlineNanos, new ActionListener<>() {
             @Override
             public void onResponse(Object reply) {
@@ -3265,17 +3250,20 @@ public class AsyncRedisKnnClient implements Closeable {
                     if (followedRedirect == false && AsyncRedisKnnClient.this.readFrom != RedisReadFrom.REPLICA_ONLY) {
                         RedisEndpoint redirectEp = tryParseClusterMovedEndpoint(e, target.endpoint().host());
                         if (redirectEp != null && redirectEp.equals(target.endpoint()) == false) {
+                            PoolKey redirectKey = new PoolKey(redirectEp, ConnectionRole.DATA_MASTER);
+                            List<PoolKey> redirectPlan = new ArrayList<>(Math.max(1, plan.size() - attempt));
+                            redirectPlan.add(redirectKey);
+                            for (int i = attempt + 1; i < plan.size(); i++) {
+                                PoolKey cand = plan.get(i);
+                                if (cand.endpoint().equals(redirectEp) == false) {
+                                    redirectPlan.add(cand);
+                                }
+                            }
                             tryBuiltInClusterTarget(
-                                primaryTargets,
-                                fallbackTargets,
-                                new PoolKey(redirectEp, ConnectionRole.DATA_MASTER),
+                                redirectPlan,
+                                0,
                                 true,
                                 partialCoverageMsg,
-                                primaryStartIdx,
-                                effectiveFallbackStart,
-                                primaryAttempts,
-                                attempt + 1,
-                                maxAttempts,
                                 commandBuffer,
                                 decodeSpec,
                                 keyIdPrefix,
@@ -3287,19 +3275,12 @@ public class AsyncRedisKnnClient implements Closeable {
                             return;
                         }
                     }
-                    int nextAttempt = redirectOverride != null ? attempt : (attempt + 1);
-                    if (nextAttempt < maxAttempts) {
+                    if (attempt + 1 < plan.size()) {
                         tryBuiltInClusterTarget(
-                            primaryTargets,
-                            fallbackTargets,
-                            null,
+                            plan,
+                            attempt + 1,
                             followedRedirect,
                             partialCoverageMsg,
-                            primaryStartIdx,
-                            effectiveFallbackStart,
-                            primaryAttempts,
-                            nextAttempt,
-                            maxAttempts,
                             commandBuffer,
                             decodeSpec,
                             keyIdPrefix,

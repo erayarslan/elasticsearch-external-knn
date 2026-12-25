@@ -16,6 +16,8 @@
 
 package org.elasticsearch.plugin.externalknn.driver.rescore.grpc;
 
+import org.elasticsearch.common.settings.MockSecureSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.GrpcRescoreSettings.GrpcEndpoint;
 import org.elasticsearch.plugin.externalknn.driver.rescore.grpc.MockGrpcRescoreServer.MockGrpcResponse;
 import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
@@ -282,6 +284,76 @@ public class AsyncHttp2GrpcClientTests extends ESTestCase {
 
             ExecutionException to = expectThrows(ExecutionException.class, () -> f1.get(2, TimeUnit.SECONDS));
             assertTrue(to.getCause() instanceof TimeoutException);
+        }
+    }
+
+    public void testIpLiteralSettingsValidationSelectorSlotsAndCloseUnderLoad() throws Exception {
+        // Strict IP literal validation (prevents blocking DNS on malformed IPv4 strings)
+        assertTrue(AsyncHttp2GrpcClient.isIpLiteral("127.0.0.1"));
+        assertTrue(AsyncHttp2GrpcClient.isIpLiteral("10.20.30.40"));
+        assertTrue(AsyncHttp2GrpcClient.isIpLiteral("::1"));
+        assertTrue(AsyncHttp2GrpcClient.isIpLiteral("2001:db8::1"));
+        assertFalse(AsyncHttp2GrpcClient.isIpLiteral("1..2.3"));
+        assertFalse(AsyncHttp2GrpcClient.isIpLiteral("1.2.3."));
+        assertFalse(AsyncHttp2GrpcClient.isIpLiteral(".1.2.3"));
+        assertFalse(AsyncHttp2GrpcClient.isIpLiteral("999.0.0.1"));
+        assertFalse(AsyncHttp2GrpcClient.isIpLiteral("rescore.internal"));
+
+        // API key CRLF / non-ASCII rejection
+        MockSecureSettings crlfSecure = new MockSecureSettings();
+        crlfSecure.setString("external_rescore.providers.p1.api_key", "bad\r\nheader");
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> GrpcRescoreSettings.validateSecureSettings("p1", Settings.builder().setSecureSettings(crlfSecure).build())
+        );
+
+        // Selector slots quota accounting
+        GrpcRescoreDriverFactory factory = new GrpcRescoreDriverFactory();
+        Settings twoConns = Settings.builder()
+            .putList("external_rescore.providers.p1.endpoints", List.of("http://127.0.0.1:50051"))
+            .put("external_rescore.providers.p1.connections_per_endpoint", 2)
+            .build();
+        assertEquals(2, factory.selectorSlotsRequired("p1", twoConns));
+        Settings cappedFour = Settings.builder()
+            .putList("external_rescore.providers.p1.endpoints", List.of("http://127.0.0.1:50051", "http://127.0.0.1:50052"))
+            .put("external_rescore.providers.p1.connections_per_endpoint", 4)
+            .build();
+        assertEquals(4, factory.selectorSlotsRequired("p1", cappedFour));
+
+        // Concurrent close() while RPCs are in flight and being cancelled must complete every future cleanly
+        try (
+            MockGrpcRescoreServer slow = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.okDelayed(new RescoreResponse(new float[] { 0.5f }, null, false, null, 1L), 1500L)
+            )
+        ) {
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "close_race",
+                List.of(GrpcEndpoint.parse(slow.endpointUrl())),
+                2,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                32,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            );
+            List<CompletableFuture<RescoreResponse>> futures = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+                futures.add(
+                    client.rescoreAsync(
+                        new RescoreRequest(new float[] { 1.0f }, new long[] { i + 1L }, null, Map.of(), "idx", i % 4)
+                    )
+                );
+            }
+            futures.get(0).cancel(true);
+            futures.get(1).cancel(true);
+            client.close();
+            for (int i = 2; i < futures.size(); i++) {
+                CompletableFuture<RescoreResponse> f = futures.get(i);
+                expectThrows(ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+            }
         }
     }
 }

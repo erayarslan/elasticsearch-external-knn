@@ -359,6 +359,7 @@ public final class GrpcRescoreDriver implements RescoreDriver {
         }
         long graceMs = Math.max(MIN_RETIRE_GRACE_MS, TimeUnit.NANOSECONDS.toMillis(Math.max(0L, prevTimeoutNanos)) + RETIRE_MARGIN_MS);
         AtomicReference<ScheduledFuture<?>> futureRef = new AtomicReference<>();
+        AtomicBoolean taskFinished = new AtomicBoolean(false);
         Runnable closeTask = () -> {
             try {
                 oldClient.close();
@@ -366,6 +367,7 @@ public final class GrpcRescoreDriver implements RescoreDriver {
                 logger.debug("Error closing retired gRPC client for provider [{}]", providerName, ex);
             } finally {
                 retiringClients.remove(oldClient);
+                taskFinished.set(true);
                 ScheduledFuture<?> f = futureRef.get();
                 if (f != null) {
                     retirementFutures.remove(f);
@@ -377,15 +379,20 @@ public final class GrpcRescoreDriver implements RescoreDriver {
                 ScheduledFuture<?> f = driverContext.scheduler().schedule(closeTask, graceMs, TimeUnit.MILLISECONDS);
                 futureRef.set(f);
                 retirementFutures.add(f);
-                if (closed.get()) {
+                if (taskFinished.get()) {
+                    retirementFutures.remove(f);
+                } else if (closed.get()) {
                     f.cancel(false);
                     retirementFutures.remove(f);
                     closeTask.run();
                 }
                 return;
             } catch (RejectedExecutionException ignored) {
-                closeTask.run();
-                return;
+                if (closed.get()) {
+                    closeTask.run();
+                    return;
+                }
+                // Scheduler saturated during live reload: fall through to delayedExecutor to preserve drain grace.
             }
         }
         CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(closeTask);

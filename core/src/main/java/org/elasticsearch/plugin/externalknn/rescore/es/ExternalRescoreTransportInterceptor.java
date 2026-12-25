@@ -25,6 +25,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.lucene.grouping.TopFieldGroups;
 import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreService;
 import org.elasticsearch.plugin.externalknn.rescore.es.ExternalRescoreAsyncHandoff.PendingAsyncRescore;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
@@ -54,6 +55,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +67,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -92,20 +95,33 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
     private record InterceptionPlan(
         ShardSearchRequest shardRequest,
         boolean asyncEligible,
-        boolean ownsShardReaderContext
+        boolean ownsErrorReaderContext,
+        boolean ownsEmptiedSuccessContext
     ) {}
 
     /**
      * Coordinator-side aggregator ensuring shard-level {@code X-External-Knn-Degraded} /
      * {@code X-External-Knn-Degraded-Reason} / {@code Warning} headers from any degraded shard survive
-     * onto whichever shard finishes last and drives {@code AbstractSearchAsyncAction.onPhaseDone()}.
+     * onto whichever shard finishes last and drives {@code AbstractSearchAsyncAction.onPhaseDone()},
+     * as well as across subsequent {@code FETCH_ID_ACTION_NAME} responses.
      */
     private static final class DegradationAggregator {
+        private final ReentrantLock deliveryLock = new ReentrantLock();
         private volatile boolean degraded;
         private final Set<String> reasons = new LinkedHashSet<>();
         private final Set<String> warnings = new LinkedHashSet<>();
 
         DegradationAggregator() {}
+
+        void mergeAndDeliver(ThreadContext tc, Runnable delivery) {
+            deliveryLock.lock();
+            try {
+                mergeAndPropagate(tc);
+                delivery.run();
+            } finally {
+                deliveryLock.unlock();
+            }
+        }
 
         void mergeAndPropagate(ThreadContext tc) {
             Map<String, List<String>> hdrs = tc.getResponseHeaders();
@@ -188,8 +204,42 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 TransportRequestOptions options,
                 TransportResponseHandler<T> handler
             ) {
-                if (SearchTransportService.QUERY_ACTION_NAME.equals(action) == false
-                    && SearchTransportService.QUERY_ID_ACTION_NAME.equals(action) == false) {
+                boolean isFetchAction = SearchTransportService.FETCH_ID_ACTION_NAME.equals(action);
+                boolean isQueryAction = SearchTransportService.QUERY_ACTION_NAME.equals(action)
+                    || SearchTransportService.QUERY_ID_ACTION_NAME.equals(action);
+                if (isQueryAction == false && isFetchAction == false) {
+                    sender.sendRequest(connection, action, request, options, handler);
+                    return;
+                }
+                if (isFetchAction) {
+                    Object existingFetch = threadContext.getTransient(DEGRADATION_AGGREGATOR_KEY);
+                    if (existingFetch instanceof DegradationAggregator da) {
+                        TransportResponseHandler<T> fetchHandler = new TransportResponseHandler<>() {
+                            @Override
+                            public T read(StreamInput in) throws IOException {
+                                return handler.read(in);
+                            }
+
+                            @Override
+                            public void handleResponse(T response) {
+                                da.mergeAndPropagate(threadContext);
+                                handler.handleResponse(response);
+                            }
+
+                            @Override
+                            public void handleException(TransportException exp) {
+                                da.mergeAndPropagate(threadContext);
+                                handler.handleException(exp);
+                            }
+
+                            @Override
+                            public Executor executor() {
+                                return handler.executor();
+                            }
+                        };
+                        sender.sendRequest(connection, action, request, options, fetchHandler);
+                        return;
+                    }
                     sender.sendRequest(connection, action, request, options, handler);
                     return;
                 }
@@ -217,14 +267,12 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
 
                     @Override
                     public void handleResponse(T response) {
-                        aggregator.mergeAndPropagate(threadContext);
-                        handler.handleResponse(response);
+                        aggregator.mergeAndDeliver(threadContext, () -> handler.handleResponse(response));
                     }
 
                     @Override
                     public void handleException(TransportException exp) {
-                        aggregator.mergeAndPropagate(threadContext);
-                        handler.handleException(exp);
+                        aggregator.mergeAndDeliver(threadContext, () -> handler.handleException(exp));
                     }
 
                     @Override
@@ -274,7 +322,8 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 service,
                 threadContext,
                 handoff,
-                plan.ownsShardReaderContext()
+                plan.ownsErrorReaderContext(),
+                plan.ownsEmptiedSuccessContext()
             );
             try (ThreadContext.StoredContext ignored = threadContext.newStoredContextPreservingResponseHeaders()) {
                 threadContext.putTransient(ExternalRescoreAsyncHandoff.THREAD_CONTEXT_KEY, handoff);
@@ -316,9 +365,14 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             return null;
         }
 
-        // Only ephemeral query_then_fetch (non-PIT, non-query/id) creates a shard ReaderContext owned by
-        // this phase execution. PIT requests carry shardReq.readerId() != null and MUST NOT be closed on error.
-        boolean ownsShardReaderContext = (isQueryIdAction == false && shardReq.readerId() == null);
+        // PIT requests carry shardReq.readerId() != null and MUST NOT be closed by this interceptor.
+        // For non-PIT queries:
+        // - On errors: only QUERY_ACTION_NAME owns the ephemeral ReaderContext (DfsQueryPhase releases QUERY_ID_ACTION_NAME on failure).
+        // - On emptied-success (100% hit drop flipping hasSearchContext() true->false): BOTH QUERY_ACTION_NAME and
+        //   QUERY_ID_ACTION_NAME must free the ephemeral ReaderContext because the coordinator skips free_context.
+        boolean isPitSearch = shardReq.readerId() != null;
+        boolean ownsErrorReaderContext = (isQueryIdAction == false && isPitSearch == false);
+        boolean ownsEmptiedSuccessContext = (isPitSearch == false);
 
         boolean asyncEligible = (isQueryIdAction || shardReq.numberOfShards() > 1)
             && Boolean.TRUE.equals(source.explain()) == false
@@ -326,7 +380,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             && source.profile() == false
             && (rescores.get(rescores.size() - 1) instanceof ExternalRescoreBuilder);
 
-        return new InterceptionPlan(shardReq, asyncEligible, ownsShardReaderContext);
+        return new InterceptionPlan(shardReq, asyncEligible, ownsErrorReaderContext, ownsEmptiedSuccessContext);
     }
 
     private static final class AsyncRescoreTransportChannel implements TransportChannel {
@@ -335,7 +389,8 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         private final ExternalRescoreService service;
         private final ThreadContext threadContext;
         private final ExternalRescoreAsyncHandoff handoff;
-        private final boolean ownsShardReaderContext;
+        private final boolean ownsErrorReaderContext;
+        private final boolean ownsEmptiedSuccessContext;
         private final AtomicBoolean responded = new AtomicBoolean(false);
 
         AsyncRescoreTransportChannel(
@@ -344,14 +399,16 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             ExternalRescoreService service,
             ThreadContext threadContext,
             ExternalRescoreAsyncHandoff handoff,
-            boolean ownsShardReaderContext
+            boolean ownsErrorReaderContext,
+            boolean ownsEmptiedSuccessContext
         ) {
             this.delegate = delegate;
             this.task = task;
             this.service = service;
             this.threadContext = threadContext;
             this.handoff = handoff;
-            this.ownsShardReaderContext = ownsShardReaderContext;
+            this.ownsErrorReaderContext = ownsErrorReaderContext;
+            this.ownsEmptiedSuccessContext = ownsEmptiedSuccessContext;
         }
 
         @Override
@@ -366,12 +423,16 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
 
         @Override
         public void sendResponse(TransportResponse response) {
-            PendingAsyncRescore pending = handoff.consume();
             boolean syncEmptyDrop = handoff.consumeSyncEmptyDrop();
+            PendingAsyncRescore pending = handoff.consume();
 
-            if (pending == null || !(response instanceof QuerySearchResult qsr)) {
+            // Prioritize syncEmptyDrop so an upstream rescorer's 100% drop can never be resurrected
+            // by a downstream rescorer publishing a pending async task on the 1-doc placeholder.
+            if (syncEmptyDrop || pending == null || !(response instanceof QuerySearchResult qsr)) {
                 if (syncEmptyDrop) {
                     applySyncEmptyDropCleanup(response);
+                } else {
+                    normalizeCollapsedGroupValues(response);
                 }
                 if (responded.compareAndSet(false, true)) {
                     delegate.sendResponse(response);
@@ -462,6 +523,35 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             }
         }
 
+        /**
+         * ES 9.2.1 {@code RescorePhase.rewriteTopFieldGroups} allocates {@code new Object[orig.groupValues.length]}
+         * even when {@code missing_score_policy: "drop"} shrinks {@code scoreDocs.length}. Trim trailing null
+         * slots so {@code groupValues.length == scoreDocs.length} before cross-node serialization/merge.
+         */
+        private static void normalizeCollapsedGroupValues(TransportResponse response) {
+            QuerySearchResult qsr = null;
+            if (response instanceof QuerySearchResult q) {
+                qsr = q;
+            } else if (response instanceof QueryFetchSearchResult qfsr) {
+                qsr = qfsr.queryResult();
+            }
+            if (qsr == null || qsr.topDocs() == null) {
+                return;
+            }
+            if (qsr.topDocs().topDocs instanceof TopFieldGroups tfg
+                && tfg.groupValues != null
+                && tfg.groupValues.length > tfg.scoreDocs.length) {
+                TopFieldGroups trimmed = new TopFieldGroups(
+                    tfg.field,
+                    tfg.totalHits,
+                    tfg.scoreDocs,
+                    tfg.fields,
+                    Arrays.copyOf(tfg.groupValues, tfg.scoreDocs.length)
+                );
+                qsr.topDocs(new TopDocsAndMaxScore(trimmed, qsr.topDocs().maxScore), qsr.sortValueFormats());
+            }
+        }
+
         private void applySyncEmptyDropCleanup(TransportResponse response) {
             if (response instanceof QueryFetchSearchResult qfsr) {
                 QuerySearchResult qsr = qfsr.queryResult();
@@ -476,7 +566,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 boolean hadSearchContext = qsr.hasSearchContext();
                 TopDocs empty = ExternalRescoreScoring.emptyTopDocsPreservingType(qsr.topDocs().topDocs);
                 qsr.topDocs(new TopDocsAndMaxScore(empty, Float.NaN), qsr.sortValueFormats());
-                if (ownsShardReaderContext && hadSearchContext && qsr.hasSearchContext() == false) {
+                if (ownsEmptiedSuccessContext && hadSearchContext && qsr.hasSearchContext() == false) {
                     service.freeAbandonedQueryContext(qsr);
                     qsr.clearContextId();
                 }
@@ -539,7 +629,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                 // If missing_score_policy=drop removed all hits on this shard, qsr.hasSearchContext()
                 // flips to false so the coordinator will skip free_context; release it proactively
                 // under the restored caller ThreadContext.
-                boolean releaseEmptiedContext = ownsShardReaderContext && hadSearchContext && qsr.hasSearchContext() == false;
+                boolean releaseEmptiedContext = ownsEmptiedSuccessContext && hadSearchContext && qsr.hasSearchContext() == false;
                 sendQueryResultWithContext(qsr, restorableContext, degradedReason, releaseEmptiedContext);
             } finally {
                 qsr.decRef();
@@ -625,7 +715,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             Supplier<ThreadContext.StoredContext> restorableContext
         ) {
             try (ThreadContext.StoredContext ignored = restorableContext.get()) {
-                if (ownsShardReaderContext && qsr.getContextId() != null) {
+                if (ownsErrorReaderContext && qsr.getContextId() != null) {
                     service.freeAbandonedQueryContext(qsr);
                     qsr.clearContextId();
                 }

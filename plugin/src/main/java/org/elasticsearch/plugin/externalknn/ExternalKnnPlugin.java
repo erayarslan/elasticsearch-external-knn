@@ -48,7 +48,6 @@ import org.elasticsearch.transport.TransportInterceptor;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -74,6 +73,7 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
     private final RescoreDriverRegistry rescoreDriverRegistry;
     private final AtomicReference<ExternalKnnService> serviceRef = new AtomicReference<>();
     private final AtomicReference<ExternalRescoreService> rescoreServiceRef = new AtomicReference<>();
+    private final Object reloadLock = new Object();
 
     public ExternalKnnPlugin(Settings settings) {
         this(settings, DEFAULT_DRIVER_REGISTRY, DEFAULT_RESCORE_DRIVER_REGISTRY);
@@ -113,22 +113,20 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
             new ScalingExecutorBuilder(EXECUTOR_NAME, 0, maxThreads, keepAlive, false),
             new ScalingExecutorBuilder(
                 ExternalKnnService.SELECTOR_EXECUTOR_NAME, 0, ExternalKnnService.selectorPoolSize(maxThreads), keepAlive, true
+            ),
+            new ScalingExecutorBuilder(
+                ExternalRescoreService.SELECTOR_EXECUTOR_NAME, 0, ExternalRescoreService.selectorPoolSize(maxThreads), keepAlive, true
             )
         );
     }
 
     @Override
     public Collection<Object> createComponents(PluginServices services) {
-        Executor sharedBoundedSelectorExecutor = ExternalKnnService.createSharedBoundedSelectorExecutor(
-            services.threadPool(),
-            settings
-        );
         ExternalKnnService knnService = new ExternalKnnService(
             settings,
             services.clusterService(),
             services.threadPool(),
-            driverRegistry,
-            sharedBoundedSelectorExecutor
+            driverRegistry
         );
         ExternalRescoreService rescoreService;
         try {
@@ -137,8 +135,7 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
                 services.clusterService(),
                 services.threadPool(),
                 services.client(),
-                rescoreDriverRegistry,
-                sharedBoundedSelectorExecutor
+                rescoreDriverRegistry
             );
         } catch (Throwable t) {
             try {
@@ -157,18 +154,42 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
     public void reload(Settings settingsToLoad) {
         ExternalKnnService knnService = serviceRef.get();
         ExternalRescoreService rescoreService = rescoreServiceRef.get();
-        // Pre-validate both services before rotating either so invalid keystore entries fail atomically.
-        if (knnService != null) {
-            knnService.validateCredentials(settingsToLoad);
-        }
-        if (rescoreService != null) {
-            rescoreService.validateCredentials(settingsToLoad);
-        }
-        if (knnService != null) {
-            knnService.reloadCredentials(settingsToLoad);
-        }
-        if (rescoreService != null) {
-            rescoreService.reloadCredentials(settingsToLoad);
+        // Coordinate two-phase reload across both services so a failure in rescoreService rolls back
+        // knnService against its still-intact prior SecureSettingsSnapshot before releasing secrets.
+        synchronized (reloadLock) {
+            if (knnService != null) {
+                knnService.validateCredentials(settingsToLoad);
+            }
+            if (rescoreService != null) {
+                rescoreService.validateCredentials(settingsToLoad);
+            }
+            ExternalKnnService.ReloadHandle knnHandle = knnService != null ? knnService.beginCredentialsReload(settingsToLoad) : null;
+            ExternalRescoreService.ReloadHandle rescoreHandle = null;
+            try {
+                rescoreHandle = rescoreService != null ? rescoreService.beginCredentialsReload(settingsToLoad) : null;
+                if (knnHandle != null) {
+                    knnHandle.commit();
+                }
+                if (rescoreHandle != null) {
+                    rescoreHandle.commit();
+                }
+            } catch (Throwable t) {
+                if (rescoreHandle != null) {
+                    try {
+                        rescoreHandle.rollback();
+                    } catch (Throwable rbEx) {
+                        t.addSuppressed(rbEx);
+                    }
+                }
+                if (knnHandle != null) {
+                    try {
+                        knnHandle.rollback();
+                    } catch (Throwable rbEx) {
+                        t.addSuppressed(rbEx);
+                    }
+                }
+                throw t;
+            }
         }
     }
 

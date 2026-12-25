@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -387,7 +388,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         requestCount.incrementAndGet();
         recorded.add(decoded);
 
-        executor.execute(() -> {
+        Runnable task = () -> {
             MockGrpcResponse resp = handler.apply(decoded);
             if (resp.delayMs() > 0L) {
                 try {
@@ -458,7 +459,12 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
             } catch (IOException ignored) {
                 // Client disconnected or cancelled
             }
-        });
+        };
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // Mock server is shutting down concurrently with in-flight frames
+        }
     }
 
     private static void writeHeadersOrContinuation(

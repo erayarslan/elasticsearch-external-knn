@@ -11,7 +11,7 @@ Configure in `elasticsearch.yml` or dynamically via `PUT /_cluster/settings`:
 | `external_knn.default_provider` | `""` | Yes | Default provider when a query omits `provider`. When blank and exactly one provider is configured, that sole provider is auto-selected. |
 | `external_knn.execution_mode` | `coordinator` | Yes | Global default execution placement mode: `coordinator` or `shard`. |
 | `external_knn.fallback_on_error` | `true` | Yes | Use `match_none` on backend outages (`true`) or fail the coordinator request or affected shard (`false`). See [requiring a complete search](#requiring-a-complete-search). |
-| `external_knn.max_worker_threads` | `64` | No | Maximum size of the shared `external_knn` worker pool (`4..1025`, shared by `external_knn` and `external_rescore`). NIO selectors run in a separate shared pool. See [operational notes](#operational-notes). |
+| `external_knn.max_worker_threads` | `64` | No | Maximum size of the shared `external_knn` worker pool (`4..1025`, shared by `external_knn` and `external_rescore`). Redis KNN and gRPC rescore NIO selectors run in separate isolated pools (`external_knn_selector` and `external_rescore_selector`). See [operational notes](#operational-notes). |
 
 ---
 
@@ -154,7 +154,9 @@ Drivers can also accept partial responses from their own backends. To require co
 ## Operational Notes
 
 - **Worker threads** in `external_knn` are shared by `external_knn` (callbacks, DNS, and HTTP requests) and `external_rescore` (gRPC Protobuf decoding, async DNS, and Stage-2 shard completions). The configured Redis provider limit remains the smaller of `32`, `max(1, selector_max / 2)` (reserving 2× hot-swap headroom), and the runtime worker limit minus three.
-- **NIO selector threads** (`external_knn_selector`) are shared under a single bounded semaphore by Redis `external_knn` providers (1 selector per provider) and gRPC `external_rescore` providers (up to 4 selector shards per provider, gracefully degrading down to 1 under slot pressure). The pool starts at zero and defaults to `2 × min(32, external_knn.max_worker_threads - 3)` threads, providing hot-swap overlap headroom under default settings. Each live selector retains its slot until it exits; size `external_knn.max_worker_threads` or `thread_pool.external_knn_selector.max` accordingly when combining many Redis and gRPC rescore providers on the same node.
+- **NIO selector threads** are isolated into two separate scaling daemon pools (both starting at zero threads when unused) so gRPC `external_rescore` providers can never starve Redis `external_knn` providers:
+  - `external_knn_selector` (Redis KNN providers, 1 selector per provider): defaults to `2 × min(32, max(1, external_knn.max_worker_threads - 3))` threads, reserving 2× hot-swap overlap headroom.
+  - `external_rescore_selector` (gRPC `external_rescore` providers, `min(4, endpoints × connections_per_endpoint)` selectors per provider): defaults to `2 × min(32, max(4, external_knn.max_worker_threads))` threads, with active selector slots validated at `PUT /_cluster/settings` time against half the pool (`selector_max / 2`) to reserve 2× headroom for live reloads and hot-swaps.
 - **Cache Safety:** `ExternalSliceQuery`'s `Weight#isCacheable` always returns `false` (`IndicesQueryCache` is never polluted), and `shard` mode calls `context.disableCache()` (`IndicesRequestCache` is never poisoned across `size: 0` / `?request_cache=true`).
 - **Shard Alignment Helper:** Indexing pipelines preparing 1:1 shard-aligned backends for `execution_mode: "shard"` can compute exact ES shard IDs with `ShardPartitioner.computeShardId(IndexMetadata, docId)`.
 - **Clause Deduplication & Fanout Cap:** Identical `external_knn` clauses within a request share a single backend execution while preserving independent `boost` and `_name`. Up to `32` distinct clauses per search request are allowed across coordinator and shard modes combined.

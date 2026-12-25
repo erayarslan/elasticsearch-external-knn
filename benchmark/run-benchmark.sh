@@ -440,11 +440,24 @@ HAS_VESPA_ENCODING=false
 HAS_MILVUS_URLS=false
 HAS_MILVUS_METRICS_URLS=false
 HAS_SHARDS=false
+HAS_SKIP_INDEX=false
 HAS_ES_PROCESSORS=false
 HAS_CPU_PIN_INFO=false
 HAS_CHANNELS_PER_NODE=false
 HAS_TLS_CA_CERT=false
 USER_ES_PROCESSORS=""
+ORIG_PWD="$(pwd)"
+resolve_caller_path() {
+  local p="$1"
+  if [[ -z "$p" || "$p" == /* ]]; then
+    echo "$p"
+  else
+    echo "${ORIG_PWD}/${p}"
+  fi
+}
+if [[ -n "${FINAL_OUTPUT_JSON}" ]]; then
+  FINAL_OUTPUT_JSON="$(resolve_caller_path "${FINAL_OUTPUT_JSON}")"
+fi
 for (( bi = 0; bi < ${#BENCH_ARGS[@]}; bi++ )); do
   a="${BENCH_ARGS[$bi]}"
   next_a=""
@@ -462,6 +475,7 @@ for (( bi = 0; bi < ${#BENCH_ARGS[@]}; bi++ )); do
   [[ "$a" == --milvus-urls* || "$a" == --milvus-url* ]] && HAS_MILVUS_URLS=true
   [[ "$a" == --milvus-metrics-urls* ]] && HAS_MILVUS_METRICS_URLS=true
   [[ "$a" == --shards* ]] && HAS_SHARDS=true
+  [[ "$a" == "--skip-index" || "$a" == "--skip-index=true" ]] && HAS_SKIP_INDEX=true
   if [[ "$a" == --es-processors=* ]]; then
     HAS_ES_PROCESSORS=true
     USER_ES_PROCESSORS="${a#--es-processors=}"
@@ -477,10 +491,20 @@ for (( bi = 0; bi < ${#BENCH_ARGS[@]}; bi++ )); do
     HAS_CHANNELS_PER_NODE=true
     export REDIS_CHANNELS_PER_NODE="$next_a"
   fi
-  [[ "$a" == --tls-ca-cert* ]] && HAS_TLS_CA_CERT=true
+  if [[ "$a" == --tls-ca-cert=* ]]; then
+    HAS_TLS_CA_CERT=true
+    BENCH_ARGS[$bi]="--tls-ca-cert=$(resolve_caller_path "${a#--tls-ca-cert=}")"
+  elif [[ "$a" == "--tls-ca-cert" && -n "$next_a" ]]; then
+    HAS_TLS_CA_CERT=true
+    BENCH_ARGS[$((bi + 1))]="$(resolve_caller_path "$next_a")"
+  fi
 done
 if [[ "${HAS_ES_PROCESSORS}" == "true" && "${EXTERNAL_CLUSTER}" == "false" ]]; then
   echo "ERROR: --es-processors is only valid with --external-cluster; use --cpus-per-node=<N> for Docker mode." >&2
+  exit 1
+fi
+if [[ "${HAS_SKIP_INDEX}" == "true" && "${EXTERNAL_CLUSTER}" == "false" ]]; then
+  echo "ERROR: --skip-index is only valid with --external-cluster (Docker mode recreates fresh volumes on every run)." >&2
   exit 1
 fi
 

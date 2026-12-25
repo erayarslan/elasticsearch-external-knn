@@ -120,6 +120,10 @@ public final class ExternalRescoreAsyncHandoff {
         syncEmptyDrop.set(true);
     }
 
+    public boolean isSyncEmptyDrop() {
+        return syncEmptyDrop.get();
+    }
+
     public boolean consumeSyncEmptyDrop() {
         return syncEmptyDrop.getAndSet(false);
     }

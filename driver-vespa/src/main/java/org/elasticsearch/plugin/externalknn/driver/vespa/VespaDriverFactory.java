@@ -21,6 +21,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.spi.DriverContext;
 import org.elasticsearch.plugin.externalknn.spi.DriverQueryOptions;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriver;
@@ -52,6 +53,22 @@ public final class VespaDriverFactory implements KnnDriverFactory {
 
     @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
+        if (ExternalKnnSettings.PROVIDER_ALLOW_PARTIAL_RESULTS.getConcreteSettingForNamespace(providerName).exists(providerSettings)) {
+            throw new IllegalArgumentException(
+                "Provider ["
+                    + providerName
+                    + "] (type=vespa) does not support [allow_partial_results]; configure [external_knn.providers."
+                    + providerName
+                    + ".allow_partial_coverage] instead"
+            );
+        }
+        if (ExternalKnnSettings.PROVIDER_SCATTER_GATHER.getConcreteSettingForNamespace(providerName).exists(providerSettings)) {
+            throw new IllegalArgumentException(
+                "Provider ["
+                    + providerName
+                    + "] (type=vespa) does not support [scatter_gather]; Vespa container nodes perform content scatter-gather internally"
+            );
+        }
         List<String> endpoints = VespaDriverSettings.resolveEndpoints(providerName, providerSettings);
         VespaEndpoint.parseList(endpoints);
     }

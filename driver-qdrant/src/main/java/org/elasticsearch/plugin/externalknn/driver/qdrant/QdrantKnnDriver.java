@@ -116,11 +116,36 @@ public final class QdrantKnnDriver implements KnnDriver {
 
     @Override
     public void validateRequest(KnnSearchRequest request, boolean shardMode) {
+        DriverQueryOptions opts = request.driverOptions();
+        QdrantQueryOptions qdrantOpts = null;
+        if (opts != null) {
+            if (!(opts instanceof QdrantQueryOptions typedOpts)) {
+                throw new DriverQueryValidationException(
+                    "[external_knn] expected [qdrant] driver options, got [" + opts.driverType() + "]"
+                );
+            }
+            qdrantOpts = typedOpts;
+            if (shardMode == false && QueryValidation.hasShardIdPlaceholder(qdrantOpts.shardKey())) {
+                throw new DriverQueryValidationException(
+                    "[external_knn] qdrant.shard_key placeholder [" + QueryValidation.SHARD_ID_PLACEHOLDER + "] requires [execution_mode=shard]"
+                );
+            }
+        }
+
+        boolean usingDefaultVector = qdrantOpts != null && Boolean.TRUE.equals(qdrantOpts.usingDefaultVector());
+        boolean idFromPointId = (qdrantOpts != null && qdrantOpts.idFromPointId() != null)
+            ? qdrantOpts.idFromPointId()
+            : client.defaultIdFromPointId();
+
         String colToValidate = shardMode ? QueryValidation.resolveShardIdTemplate(request.index(), 0) : request.index();
         try {
             QdrantQueryOptions.validateCollectionName("index", colToValidate);
-            QdrantQueryOptions.validateCollectionName("field", request.vectorField());
-            QdrantQueryOptions.validateCollectionName("id_field", request.idField());
+            if (usingDefaultVector == false) {
+                QdrantQueryOptions.validateCollectionName("field", request.vectorField());
+            }
+            if (idFromPointId == false) {
+                QdrantQueryOptions.validateCollectionName("id_field", request.idField());
+            }
         } catch (IllegalArgumentException ex) {
             throw new DriverQueryValidationException(ex.getMessage());
         }
@@ -132,20 +157,6 @@ public final class QdrantKnnDriver implements KnnDriver {
                 QdrantQueryOptions.validateFilterJson(filterToValidate);
             } catch (IllegalArgumentException ex) {
                 throw new DriverQueryValidationException(ex.getMessage());
-            }
-        }
-
-        DriverQueryOptions opts = request.driverOptions();
-        if (opts != null) {
-            if (!(opts instanceof QdrantQueryOptions qdrantOpts)) {
-                throw new DriverQueryValidationException(
-                    "[external_knn] expected [qdrant] driver options, got [" + opts.driverType() + "]"
-                );
-            }
-            if (shardMode == false && QueryValidation.hasShardIdPlaceholder(qdrantOpts.shardKey())) {
-                throw new DriverQueryValidationException(
-                    "[external_knn] qdrant.shard_key placeholder [" + QueryValidation.SHARD_ID_PLACEHOLDER + "] requires [execution_mode=shard]"
-                );
             }
         }
     }

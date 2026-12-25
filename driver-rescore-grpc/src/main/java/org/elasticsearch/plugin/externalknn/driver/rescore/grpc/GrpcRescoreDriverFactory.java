@@ -50,6 +50,16 @@ public final class GrpcRescoreDriverFactory implements RescoreDriverFactory {
     }
 
     @Override
+    public int selectorSlotsRequired(String providerName, Settings providerSettings) {
+        List<GrpcRescoreSettings.GrpcEndpoint> endpoints = GrpcRescoreSettings.parseAndValidateEndpoints(providerName, providerSettings);
+        int connsPerEp = GrpcRescoreSettings.PROVIDER_CONNECTIONS_PER_ENDPOINT
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        long totalConns = (long) endpoints.size() * connsPerEp;
+        return (int) Math.max(1L, Math.min(4L, totalConns));
+    }
+
+    @Override
     public RescoreDriver create(
         String providerName,
         Settings nodeSettings,

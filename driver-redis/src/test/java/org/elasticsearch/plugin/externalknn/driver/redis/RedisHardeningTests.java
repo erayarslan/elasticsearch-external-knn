@@ -17,7 +17,9 @@
 package org.elasticsearch.plugin.externalknn.driver.redis;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
@@ -579,6 +581,43 @@ public class RedisHardeningTests extends ESTestCase {
             releaseDns.countDown();
             terminate(exec);
         }
+    }
+
+    public void testRedisDriverFactoryRejectsUnsupportedSharedSettings() {
+        RedisDriverFactory factory = new RedisDriverFactory();
+        for (String[] pair : new String[][] {
+            { "external_knn.providers.r1.allow_partial_results", "false" },
+            { "external_knn.providers.r1.scatter_gather", "true" },
+            { "external_knn.providers.r1.http_version", "http2" },
+            { "external_knn.providers.r1.connect_timeout", "500ms" },
+            { "external_knn.providers.r1.max_concurrent_requests", "16" },
+            { "external_knn.providers.r1.auth_header", "Authorization" },
+            { "external_knn.providers.r1.auth_scheme", "Bearer" }
+        }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> factory.validateProviderSettings("r1", Settings.builder().put(pair[0], pair[1]).build())
+            );
+        }
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> factory.validateProviderSettings(
+                "r1",
+                Settings.builder().putList("external_knn.providers.r1.endpoints", List.of("http://127.0.0.1:6379")).build()
+            )
+        );
+        MockSecureSettings caSec = new MockSecureSettings();
+        caSec.setString("external_knn.providers.r1.tls.ca_cert", "-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----");
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> factory.validateSecureSettings("r1", Settings.builder().setSecureSettings(caSec).build())
+        );
+        MockSecureSettings apiKeySec = new MockSecureSettings();
+        apiKeySec.setString("external_knn.providers.r1.api_key", "secret");
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> factory.validateSecureSettings("r1", Settings.builder().setSecureSettings(apiKeySec).build())
+        );
     }
 
     private static KnnHitList searchSync(AsyncRedisKnnClient client) throws Exception {

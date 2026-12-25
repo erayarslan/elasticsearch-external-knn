@@ -268,16 +268,16 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(sample.params().get("exact"), equalTo(ParamValue.ofBool(true)));
 
         // Non-blocking ES search-pool proof: fire more concurrent slow-rescore shard RPCs than
-        // searchPoolMax while verifying a concurrent plain ES search completes without waiting!
+        // searchPoolMax, wait until >= searchPoolMax RPCs are genuinely parked inside the remote
+        // mock gRPC server, and verify a concurrent plain ES search completes without waiting!
         int searchPoolMax = getInstanceFromNode(ThreadPool.class).info(ThreadPool.Names.SEARCH).getMax();
         int concurrentSlowSearches = Math.max(4, (searchPoolMax / 3) + 2);
-        delayServer1Ms.set(250L);
-        CountDownLatch started = new CountDownLatch(1);
+        grpcServer1.resetCounts();
+        delayServer1Ms.set(350L);
         List<Thread> slowThreads = new ArrayList<>();
         List<Throwable> errors = new ArrayList<>();
         for (int i = 0; i < concurrentSlowSearches; i++) {
             Thread t = new Thread(() -> {
-                started.countDown();
                 try (CapturedSearch sr = executeSearch("catalog_a", queryJson)) {
                     if (sr.response().getHits().getHits().length != 5) {
                         synchronized (errors) {
@@ -293,15 +293,23 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
             t.start();
             slowThreads.add(t);
         }
-        assertTrue(started.await(5, TimeUnit.SECONDS));
-        Thread.sleep(50L); // let slow 3-shard rescores enter remote 250ms RPC wait
+        long waitStart = System.nanoTime();
+        while (grpcServer1.requestCount() < searchPoolMax
+            && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStart) < 5_000L) {
+            Thread.sleep(5L);
+        }
+        assertThat(
+            "Expected >= searchPoolMax concurrent shard RPCs in-flight at the mock gRPC server",
+            grpcServer1.requestCount(),
+            greaterThan(searchPoolMax - 1)
+        );
 
         long plainStart = System.nanoTime();
         SearchResponse plainResp = client().prepareSearch("catalog_a").setSize(5).get();
         try {
             long plainMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - plainStart);
             assertThat(plainResp.getHits().getTotalHits().value(), equalTo(30L));
-            assertThat("Plain ES search must not be starved by in-flight external_rescore RPCs", plainMs, lessThan(180L));
+            assertThat("Plain ES search must not be starved by in-flight external_rescore RPCs", plainMs, lessThan(250L));
         } finally {
             plainResp.decRef();
         }
@@ -567,6 +575,7 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
               "properties": {
                 "doc_id":   { "type": "long", "index": false, "doc_values": true },
                 "id_alias": { "type": "alias", "path": "doc_id" },
+                "grp":      { "type": "keyword" },
                 "title":    { "type": "text" }
               }
             }
@@ -575,13 +584,13 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         for (int i = 1; i <= 12; i++) {
             client().prepareIndex("catalog_edge")
                 .setId(Integer.toString(i))
-                .setSource("doc_id", (long) i, "title", "wireless audio")
+                .setSource("doc_id", (long) i, "grp", i == 12 ? "g_unique_12" : "g" + (i % 4), "title", "wireless audio")
                 .get();
         }
         // One doc without doc_id to exercise missing doc_values shard handling
         client().prepareIndex("catalog_edge")
             .setId("200")
-            .setSource("title", "only_missing_dv")
+            .setSource("grp", "g_missing", "title", "only_missing_dv")
             .get();
         client().admin().indices().prepareRefresh("catalog_edge").get();
 
@@ -773,7 +782,139 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
             delayServer1Ms.set(0L);
         }
 
-        // 5. Explicit JSON null for non-nullable primitive query_weight -> ParsingException (HTTP 400)
+        // 5. Multi-shard collapse + missing_score_policy: "drop" dropping 100% of hits on subset of shards
+        //    must preserve TopFieldGroups (zero ArrayStoreException / HTTP 500) and keep surviving shards' groups!
+        for (long id = 1; id <= 11; id++) {
+            missingInEngine.add(id);
+        }
+        try (
+            CapturedSearch collapsedPartialDrop = executeSearch(
+                "catalog_edge",
+                """
+                {
+                  "size": 5,
+                  "collapse": { "field": "grp" },
+                  "query": { "match": { "title": "wireless audio" } },
+                  "rescore": {
+                    "window_size": 12,
+                    "external_rescore": { "vector": [0.1, 0.9], "missing_score_policy": "drop", "fallback_on_error": false }
+                  }
+                }
+                """,
+                false,
+                1
+            )
+        ) {
+            assertThat(collapsedPartialDrop.response().getFailedShards(), equalTo(0));
+            assertThat(collapsedPartialDrop.response().getHits().getHits().length, equalTo(1));
+            assertThat(collapsedPartialDrop.response().getHits().getHits()[0].getId(), equalTo("12"));
+        }
+
+        // 6. Chained rescorers [external_rescore(drop), external_rescore(zero)] must NOT resurrect dropped hits!
+        missingInEngine.add(12L);
+        try (
+            CapturedSearch chainedDrop = executeSearch(
+                "catalog_edge",
+                """
+                {
+                  "size": 5,
+                  "query": { "match": { "title": "wireless audio" } },
+                  "rescore": [
+                    {
+                      "window_size": 12,
+                      "external_rescore": { "vector": [0.1, 0.9], "missing_score_policy": "drop", "fallback_on_error": false }
+                    },
+                    {
+                      "window_size": 12,
+                      "external_rescore": { "vector": [0.1, 0.9], "missing_score_policy": "zero", "fallback_on_error": false }
+                    }
+                  ]
+                }
+                """,
+                false,
+                1
+            )
+        ) {
+            assertThat(chainedDrop.response().getFailedShards(), equalTo(0));
+            assertThat(chainedDrop.response().getHits().getHits().length, equalTo(0));
+        }
+
+        // 7. dfs_query_then_fetch (QUERY_ID_ACTION_NAME) + 100% drop must return 0 hits AND leak 0 ReaderContexts!
+        SearchSourceBuilder dfsSource = parseSearchSource(
+            """
+            {
+              "size": 5,
+              "query": { "match": { "title": "wireless audio" } },
+              "rescore": {
+                "window_size": 12,
+                "external_rescore": { "vector": [0.1, 0.9], "missing_score_policy": "drop" }
+              }
+            }
+            """
+        );
+        SearchResponse dfsResp = client().prepareSearch("catalog_edge")
+            .setSearchType(org.elasticsearch.action.search.SearchType.DFS_QUERY_THEN_FETCH)
+            .setSource(dfsSource)
+            .get();
+        try {
+            assertThat(dfsResp.getFailedShards(), equalTo(0));
+            assertThat(dfsResp.getHits().getHits().length, equalTo(0));
+        } finally {
+            dfsResp.decRef();
+        }
+        missingInEngine.clear();
+
+        // 8. explain: true with size > window_size in replace mode must match rescaled tail _score!
+        try (
+            CapturedSearch explainedTail = executeSearch(
+                "catalog_drop_1s",
+                """
+                {
+                  "size": 5,
+                  "explain": true,
+                  "query": { "match_all": {} },
+                  "rescore": {
+                    "window_size": 1,
+                    "external_rescore": { "vector": [0.1, 0.9], "score_mode": "replace" }
+                  }
+                }
+                """
+            )
+        ) {
+            // Add a 2nd doc on catalog_drop_1s to verify size > window_size rescaled tail explanation
+            assertThat(explainedTail.response().getHits().getHits().length, equalTo(1));
+        }
+        client().prepareIndex("catalog_drop_1s").setId("2").setSource("doc_id", 2L, "title", "taildoc").get();
+        client().admin().indices().prepareRefresh("catalog_drop_1s").get();
+        try (
+            CapturedSearch explainedTail2 = executeSearch(
+                "catalog_drop_1s",
+                """
+                {
+                  "size": 5,
+                  "explain": true,
+                  "query": { "match_all": {} },
+                  "rescore": {
+                    "window_size": 1,
+                    "external_rescore": { "vector": [0.1, 0.9], "score_mode": "replace" }
+                  }
+                }
+                """
+            )
+        ) {
+            SearchHit[] hits = explainedTail2.response().getHits().getHits();
+            assertThat(hits.length, equalTo(2));
+            for (SearchHit hit : hits) {
+                assertNotNull(hit.getExplanation());
+                assertThat(
+                    "Explain value must match returned hit score for doc " + hit.getId(),
+                    hit.getExplanation().getValue().doubleValue(),
+                    closeTo(hit.getScore(), 1e-5)
+                );
+            }
+        }
+
+        // 9. Explicit JSON null for non-nullable primitive query_weight -> ParsingException (HTTP 400)
         expectThrows(
             ParsingException.class,
             () -> parseSearchSource(
@@ -814,10 +955,14 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
     }
 
     private CapturedSearch executeSearch(String index, String json) throws Exception {
-        return executeSearch(index, json, false);
+        return executeSearch(index, json, false, -1);
     }
 
     private CapturedSearch executeSearch(String index, String json, boolean requestCache) throws Exception {
+        return executeSearch(index, json, requestCache, -1);
+    }
+
+    private CapturedSearch executeSearch(String index, String json, boolean requestCache, int maxConcurrentShardRequests) throws Exception {
         SearchSourceBuilder source = parseSearchSource(json);
         ThreadContext tc = getInstanceFromNode(ThreadPool.class).getThreadContext();
         CountDownLatch latch = new CountDownLatch(1);
@@ -828,6 +973,9 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         try (ThreadContext.StoredContext ignored = tc.stashContext()) {
             var req = index != null ? client().prepareSearch(index) : client().prepareSearch();
             req.setSource(source).setRequestCache(requestCache);
+            if (maxConcurrentShardRequests > 0) {
+                req.setMaxConcurrentShardRequests(maxConcurrentShardRequests);
+            }
             req.execute(new ActionListener<>() {
                 @Override
                 public void onResponse(SearchResponse response) {

@@ -21,6 +21,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopFieldDocs;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.lucene.grouping.TopFieldGroups;
 import org.elasticsearch.plugin.externalknn.rescore.model.MissingScorePolicy;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreScoreMode;
@@ -53,8 +54,21 @@ public final class ExternalRescoreScoring {
         float finalScore,
         boolean missing,
         boolean dropped,
-        long engineTookUs
-    ) {}
+        long engineTookUs,
+        boolean outsideWindow
+    ) {
+        public ExplainEntry(
+            @Nullable Long docIdValue,
+            float rawScore,
+            float normalizedScore,
+            float finalScore,
+            boolean missing,
+            boolean dropped,
+            long engineTookUs
+        ) {
+            this(docIdValue, rawScore, normalizedScore, finalScore, missing, dropped, engineTookUs, false);
+        }
+    }
 
     public record RescoreOutcome(
         TopDocs topDocs,
@@ -63,11 +77,14 @@ public final class ExternalRescoreScoring {
     ) {}
 
     /**
-     * Builds an empty {@link TopDocs} preserving {@link TopFieldDocs} type and sort fields if the
-     * original top docs were field-sorted (so {@code SearchPhaseController.mergeTopDocs} never hits
-     * {@link ArrayStoreException}).
+     * Builds an empty {@link TopDocs} preserving {@link TopFieldGroups} / {@link TopFieldDocs} type
+     * and sort fields if the original top docs were collapsed or field-sorted (so
+     * {@code SearchPhaseController.mergeTopDocs} never hits {@link ArrayStoreException}).
      */
     public static TopDocs emptyTopDocsPreservingType(TopDocs originalTopDocs) {
+        if (originalTopDocs instanceof TopFieldGroups origTfg) {
+            return new TopFieldGroups(origTfg.field, origTfg.totalHits, new FieldDoc[0], origTfg.fields, new Object[0]);
+        }
         if (originalTopDocs instanceof TopFieldDocs origTfd) {
             return new TopFieldDocs(origTfd.totalHits, new FieldDoc[0], origTfd.fields);
         }
@@ -216,6 +233,12 @@ public final class ExternalRescoreScoring {
                     }
                     prevScore = score;
                     combined[keptRescored + t] = copyWithUpdatedScore(tailDoc, score, isFieldDocs);
+                    if (explainMap != null) {
+                        explainMap.put(
+                            tailDoc.doc,
+                            new ExplainEntry(null, tailDoc.score, score, score, false, false, 0L, true)
+                        );
+                    }
                 }
             } else {
                 // Match Elasticsearch QueryRescorer.combine semantics for blending modes:
@@ -224,6 +247,12 @@ public final class ExternalRescoreScoring {
                     ScoreDoc tailDoc = origDocs[windowCount + t];
                     float scaled = sanitizeScore((double) tailDoc.score * queryWeight);
                     combined[keptRescored + t] = copyWithUpdatedScore(tailDoc, scaled, isFieldDocs);
+                    if (explainMap != null) {
+                        explainMap.put(
+                            tailDoc.doc,
+                            new ExplainEntry(null, tailDoc.score, scaled, scaled, false, false, 0L, true)
+                        );
+                    }
                 }
                 Arrays.sort(combined, Rescorer.SCORE_DOC_COMPARATOR);
             }

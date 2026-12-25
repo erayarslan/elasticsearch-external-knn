@@ -154,9 +154,9 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         @Nullable Boolean softTimeout
     ) {
         String normalizedProfile = normalizeOptionalIdentifier("vespa.ranking_profile", rankingProfile);
-        String normalizedTensor = normalizeOptionalIdentifier("vespa.query_tensor", queryTensor);
+        String normalizedTensor = normalizeOptionalYqlIdentifier("vespa.query_tensor", queryTensor, false);
         String normalizedSummary = normalizeOptionalIdentifier("vespa.summary", summary);
-        String normalizedIdField = normalizeOptionalIdentifier("vespa.id_field", idField);
+        String normalizedIdField = normalizeOptionalYqlIdentifier("vespa.id_field", idField, true);
         if (exploreAdditionalHits != null
             && (exploreAdditionalHits < 0 || exploreAdditionalHits > MAX_EXPLORE_ADDITIONAL_HITS)) {
             throw new IllegalArgumentException(
@@ -386,6 +386,16 @@ public final class VespaQueryOptions implements DriverQueryOptions {
         }
         String trimmed = value.trim();
         validateVespaIdentifier(fieldName, trimmed);
+        return trimmed;
+    }
+
+    @Nullable
+    private static String normalizeOptionalYqlIdentifier(String fieldName, @Nullable String value, boolean allowDots) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String trimmed = value.trim();
+        validateVespaYqlIdentifier(fieldName, trimmed, allowDots);
         return trimmed;
     }
 

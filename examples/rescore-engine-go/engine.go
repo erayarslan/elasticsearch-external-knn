@@ -274,9 +274,9 @@ func fillNormalizedVector(dst []float32, seed, key uint64) {
 		dst[i] = val
 		sumSq += float64(val) * float64(val)
 	}
-	invNorm := float32(1.0 / math.Sqrt(sumSq))
+	invNorm := 1.0 / math.Sqrt(sumSq)
 	for i := range dst {
-		dst[i] *= invNorm
+		dst[i] = float32(float64(dst[i]) * invNorm)
 	}
 }
 
@@ -288,12 +288,19 @@ func normalizeInPlace(v []float32) bool {
 		}
 		sumSq += float64(x) * float64(x)
 	}
-	if sumSq <= 0 {
+	if sumSq <= 0 || math.IsNaN(sumSq) || math.IsInf(sumSq, 0) {
 		return false
 	}
-	invNorm := float32(1.0 / math.Sqrt(sumSq))
+	invNorm := 1.0 / math.Sqrt(sumSq)
+	if math.IsNaN(invNorm) || math.IsInf(invNorm, 0) {
+		return false
+	}
 	for i := range v {
-		v[i] *= invNorm
+		scaled := float32(float64(v[i]) * invNorm)
+		if math.IsNaN(float64(scaled)) || math.IsInf(float64(scaled), 0) {
+			return false
+		}
+		v[i] = scaled
 	}
 	return true
 }

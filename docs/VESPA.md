@@ -284,7 +284,7 @@ GET /catalog/_search
 | `vespa.vector_encoding` | `string` | *(provider default)* | Per-query override of `array` or `hex` (`float32` big-endian IEEE-754). |
 | `vespa.soft_timeout` | `boolean` | *(provider `allow_partial_coverage`)* | Sets `ranking.softtimeout.enable`. Setting `true` permits soft-timeout-only (`timeout`) partial coverage even when `allow_partial_coverage: false`, while still failing on non-timeout coverage errors (`adaptive-timeout`, down nodes, or `root.errors`). |
 
-Vespa YQL `filter` validation (max length `4096`, max nesting depth `16`) enforces balanced quotes/parentheses/braces/brackets and rejects control characters, `;` statement terminators, unquoted `|` grouping pipes, YQL comments (`/*`, `*/`, `//`, `#`) outside string literals, and embedded `nearestNeighbor` / `userInput` / `userQuery` / `select` operators (HTTP 400). Schema/field/profile/summary identifiers must consist of `[a-zA-Z_][a-zA-Z0-9_-]*` segments separated by single `.` (`<= 256` chars).
+Vespa YQL `filter` validation (max length `4096`, max nesting depth `16`) enforces balanced quotes/parentheses/braces/brackets and rejects control characters, `;` statement terminators, unquoted `|` grouping pipes, YQL comments (`/*`, `*/`, `//`, `#`) outside string literals, and embedded `nearestNeighbor` / `userInput` / `userQuery` / `select` operators (HTTP 400). YQL schema (`index`, unless `*`) and `query_tensor` identifiers must match `[a-zA-Z_][a-zA-Z0-9_]*` (no `-` or `.`); YQL vector `field` and Vespa-side `id_field` identifiers must consist of `[a-zA-Z_][a-zA-Z0-9_]*` segments separated by single `.` (nested struct fields supported); `ranking_profile` and `summary` permit `[a-zA-Z_][a-zA-Z0-9_-]*` segments separated by single `.` (all `<= 256` chars).
 
 ---
 

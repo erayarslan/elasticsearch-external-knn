@@ -19,6 +19,7 @@ package org.elasticsearch.plugin.externalknn.driver.vespa;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.plugin.externalknn.model.KnnSearchRequest;
@@ -866,5 +867,71 @@ public class VespaCodecTests extends ESTestCase {
         assertThat(withErrors.partialFailureMessage(), containsString("node0"));
         assertFalse(withErrors.partialFailureMessage().contains("\r"));
         assertFalse(withErrors.partialFailureMessage().contains("\n"));
+    }
+
+    public void testYqlIdentifierHardeningNestedStructIdAndUnsupportedSharedSettings() throws Exception {
+        // Per-query vespa.query_tensor must forbid '-' and '.'
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new VespaQueryOptions(null, "q-bad", null, null, null, null, null, null, null, null, null, null)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new VespaQueryOptions(null, "a.b", null, null, null, null, null, null, null, null, null, null)
+        );
+        // Per-query vespa.id_field forbids '-' but allows dotted nested struct paths
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new VespaQueryOptions(null, null, null, null, null, "ext-id", null, null, null, null, null, null)
+        );
+        VespaQueryOptions nested = new VespaQueryOptions(null, "q_ok", null, null, null, "meta.ext_id", null, null, null, null, null, null);
+        assertThat(nested.idField(), equalTo("meta.ext_id"));
+        assertThat(nested.queryTensor(), equalTo("q_ok"));
+
+        // Nested dotted struct id_field parsing in VespaCodec
+        String nestedJson = """
+            {
+              "root": {
+                "children": [
+                  { "id": "id:ns:doc::42", "relevance": 0.9, "fields": { "meta": { "ext_id": 42 } } },
+                  { "id": "id:ns:doc::99", "relevance": 0.7, "fields": { "meta.ext_id": 99 } }
+                ]
+              }
+            }
+            """;
+        KnnHitList parsed = VespaCodec.parseSearchResponse(
+            nestedJson.getBytes(StandardCharsets.UTF_8),
+            "meta.ext_id",
+            10,
+            false,
+            ScoreNormalization.CLAMP_ZERO,
+            true
+        );
+        assertThat(parsed.size(), equalTo(2));
+        assertThat(parsed.ids()[0], equalTo(42L));
+        assertThat(parsed.ids()[1], equalTo(99L));
+
+        // VespaDriverFactory must reject unsupported shared allow_partial_results and scatter_gather
+        VespaDriverFactory factory = new VespaDriverFactory();
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> factory.validateProviderSettings(
+                "v1",
+                Settings.builder()
+                    .putList("external_knn.providers.v1.endpoints", List.of("http://127.0.0.1:8080"))
+                    .put("external_knn.providers.v1.allow_partial_results", false)
+                    .build()
+            )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> factory.validateProviderSettings(
+                "v1",
+                Settings.builder()
+                    .putList("external_knn.providers.v1.endpoints", List.of("http://127.0.0.1:8080"))
+                    .put("external_knn.providers.v1.scatter_gather", true)
+                    .build()
+            )
+        );
     }
 }

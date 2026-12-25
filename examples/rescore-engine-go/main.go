@@ -106,7 +106,7 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		log.Printf("Shutting down RescoreEngine (requests=%d, docs_scored=%d)...", rescoreSrv.RequestsTotal(), rescoreSrv.DocsScored())
-		healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+		healthSrv.Shutdown()
 		if readySrv != nil {
 			_ = readySrv.Close()
 		}

@@ -86,4 +86,71 @@ func TestRescoreEngineGrpcEndToEnd(t *testing.T) {
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument, got %v", err)
 	}
+
+	// Missing and wrong auth tokens -> UNAUTHENTICATED
+	_, err = client.Rescore(context.Background(), &pb.RescoreRequest{
+		QueryVector: []float32{1, 0, 0, 0},
+		Ids:         []int64{10},
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated for missing token, got %v", err)
+	}
+	wrongCtx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer wrong-secret")
+	_, err = client.Rescore(wrongCtx, &pb.RescoreRequest{
+		QueryVector: []float32{1, 0, 0, 0},
+		Ids:         []int64{10},
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated for wrong token, got %v", err)
+	}
+
+	// Subnormal finite float32 query vector must normalize accurately in float64 without +Inf/NaN overflow
+	subResp, err := client.Rescore(ctx, &pb.RescoreRequest{
+		QueryVector: []float32{1e-40, 0, 0, 0},
+		Ids:         []int64{10, 20},
+	})
+	if err != nil {
+		t.Fatalf("subnormal Rescore failed: %v", err)
+	}
+	if len(subResp.Scores) != 2 || math.IsNaN(float64(subResp.Scores[0])) || math.Abs(float64(subResp.Scores[0]-1.0)) > 1e-6 {
+		t.Fatalf("expected finite cosine 1.0 for subnormal query vector, got %v", subResp.Scores)
+	}
+	if math.IsNaN(float64(subResp.Scores[1])) || math.Abs(float64(subResp.Scores[1])) > 1e-6 {
+		t.Fatalf("expected finite cosine 0.0 for orthogonal subnormal query vector, got %v", subResp.Scores)
+	}
+}
+
+func TestPbWireValidationAndBounds(t *testing.T) {
+	// Invalid wire type on RescoreResponse.scores (field 1, wire type 0 varint instead of fixed32/bytes)
+	var badResp pb.RescoreResponse
+	if err := pb.UnmarshalResponse([]byte{0x08, 0x01}, &badResp); err == nil {
+		t.Fatalf("expected wire-type error for varint on RescoreResponse.scores")
+	}
+
+	// Invalid wire type on RescoreRequest.params map entry (field 4, wire type 0 instead of length-delimited)
+	var badReq pb.RescoreRequest
+	if err := pb.UnmarshalRequest([]byte{0x20, 0x01}, &badReq); err == nil {
+		t.Fatalf("expected wire-type error for varint on RescoreRequest.params")
+	}
+
+	// Round-trip request + response with all ParamValue kinds
+	origReq := &pb.RescoreRequest{
+		QueryVector: []float32{0.5, -0.5},
+		Ids:         []int64{7, 8},
+		DocScores:   []float32{1.25, 0.75},
+		Params: map[string]pb.ParamValue{
+			"s": {Kind: pb.ParamKindString, StringValue: "ok"},
+			"i": {Kind: pb.ParamKindInt64, Int64Value: -42},
+			"d": {Kind: pb.ParamKindDouble, DoubleValue: 3.5},
+			"b": {Kind: pb.ParamKindBool, BoolValue: true},
+		},
+	}
+	raw := pb.MarshalRequest(origReq)
+	var decReq pb.RescoreRequest
+	if err := pb.UnmarshalRequest(raw, &decReq); err != nil {
+		t.Fatalf("UnmarshalRequest: %v", err)
+	}
+	if len(decReq.Ids) != 2 || decReq.Ids[0] != 7 || decReq.Params["i"].Int64Value != -42 || !decReq.Params["b"].BoolValue {
+		t.Fatalf("unexpected decoded request: %+v", decReq)
+	}
 }
