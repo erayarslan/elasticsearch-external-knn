@@ -104,16 +104,16 @@ We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32*
 
 | Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live | Heavy 10s (`k=1000`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 374.7 | 440.4 | 635.7 | 365.0 | 273.2 | 248.2 | 114.2 |
-| ES 12c | 579.5 | 651.9 | 1166.8 | 506.1 | 423.1 | 389.5 | 208.7 |
-| Redis | 1043.2 | 1047.1 | 392.3 | 1061.1 | 559.1 | 502.8 | 166.3 |
-| Qdrant | 585.8 | 692.5 | 921.4 | 614.2 | 441.7 | 337.8 | 178.4 |
-| Milvus | 474.1 | 523.0 | 673.1 | 456.0 | 381.8 | 258.2 | 36.7 |
-| Vespa | 707.1 | 732.3 | 731.3 | 711.5 | 554.3 | 371.0 | 136.7 |
+| ES 6c | 392.4 | 409.5 | 573.9 | 370.4 | 270.8 | 252.1 | 106.4 |
+| ES 12c | 539.2 | 604.1 | 1161.5 | 501.2 | 383.1 | 382.0 | 200.6 |
+| Redis | 966.0 | 1154.4 | 385.2 | 775.2 | 507.1 | 437.2 | 162.8 |
+| Qdrant | 492.0 | 656.5 | 770.7 | 607.8 | 441.3 | 308.1 | 163.4 |
+| Milvus | 448.5 | 475.2 | 581.9 | 472.5 | 388.8 | 227.4 | 37.1 |
+| Vespa | 655.4 | 769.0 | 570.6 | 651.0 | 482.2 | 418.9 | 117.7 |
 
-At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,166.8` QPS coordinator / `1,146.8` QPS shard) and the 10-shard Heavy Hybrid workload (`208.7` QPS; **Qdrant** led external backends at `178.4` QPS, `1.56×` ES 6c, followed by **Redis** at `166.3` QPS and **Vespa** at `136.7` QPS).
+At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,161.5` QPS coordinator / `1,152.7` QPS shard) and the 10-shard Heavy Hybrid workload (`200.6` QPS; **Qdrant** led external backends at `163.4` QPS, `1.54×` ES 6c, closely followed by **Redis** at `162.8` QPS and **Vespa** at `117.7` QPS).
 
-Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.8 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 54.14–58.63 upserts/s across configurations.
+Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.7 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 55.63–59.97 upserts/s across configurations.
 
 See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 

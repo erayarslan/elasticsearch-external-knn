@@ -2,7 +2,7 @@
 
 We tested Elasticsearch 9.2.1 with native vector search and with Redis, Qdrant, Milvus, and Vespa. Each run used the same 250,000 vectors, 200 query vectors and seven workloads (six 3-shard dual-mode workloads plus a dedicated 10-shard heavy-hybrid coordinator workload). The two native configurations let you compare offloading with keeping six Elasticsearch CPUs or giving all twelve server CPUs to Elasticsearch.
 
-**Run started** 2026-12-21 08:37 UTC · **Host** 16 vCPUs (AMD Ryzen 9 7945HX), 47 GiB RAM · **ID lookup** native `_id` via `TermsEnum.seekExact` (no segment lookup cache). Each configuration has one completed run on a shared host. CPU pinning separates the benchmark components, but other host activity can affect timings.
+**Run started** 2026-12-25 15:50 UTC · **Host** 16 vCPUs (AMD Ryzen 9 7945HX), 47 GiB RAM · **ID lookup** native `_id` via `TermsEnum.seekExact` (no segment lookup cache). Each configuration has one completed run on a shared host. CPU pinning separates the benchmark components, but other host activity can affect timings.
 
 ![Production Search Throughput Comparison — Coordinator vs. Shard Mode](charts/throughput-comparison.svg)
 
@@ -61,22 +61,22 @@ See [Global vs. per-shard top k](../docs/ARCHITECTURE.md#global-top-k-coordinato
 
 ## Key Production Takeaways
 
-- **Coordinator throughput at concurrency 16 and 32.** Redis led five of seven coordinator workloads at both concurrency 16 and 32. At concurrency 32, Redis reached 1,043.2 QPS on Pure KNN, 1,047.1 QPS on High-K, 1,061.1 QPS on Hybrid, 559.1 QPS on Hybrid Full, and 502.8 QPS on Live Traffic. Vespa and Qdrant also outperformed Native ES 12c on Pure KNN (707.1 and 585.8 vs. 579.5 QPS), High-K (732.3 and 692.5 vs. 651.9 QPS), Hybrid (711.5 and 614.2 vs. 506.1 QPS), and Hybrid Full (554.3 and 441.7 vs. 423.1 QPS).
-- **Scenario 7 — Heavy Hybrid 10-Shard (`k=1000`, 10% filter, `rescore=1000`, `size=20`).** When Elasticsearch fans out BM25 + 3 aggregations + `rescore(window=1000)` across 10 shards, Native ES 12c led at 208.7 QPS (p99 244.27 ms) at concurrency 32 because all 12 CPUs serve ES shard execution. Among external backends (6 ES CPUs + 6 vector CPUs), **Qdrant** led at **178.4 QPS** (1.56× ES 6c, p99 299.03 ms), followed by **Redis** at **166.3 QPS** (1.46× ES 6c) and **Vespa** at **136.7 QPS** (1.20× ES 6c), while Milvus slowed to 36.7 QPS (p99 1,686.45 ms) under `k=1000` filtered HNSW concurrency.
-- **Shard mode at concurrency 32 (3-shard workloads).** Redis led three of six shard-mode workloads (966.3 QPS Pure KNN, 774.5 QPS High-K, 706.1 QPS Hybrid) and led five of six at concurrency 16, while Native ES 12c led Filtered 1% (1,146.8 QPS), Hybrid Full (482.1 QPS), and Live Traffic (435.9 QPS, p99 116.59 ms) at concurrency 32.
-- **Selective 1% filter.** Native ES 12c led the 1% multi-predicate filter across all three concurrency levels in both modes (1,166.8 QPS coordinator and 1,146.8 QPS shard at concurrency 32). Qdrant led the external backends at 921.4 QPS coordinator (1.45× ES 6c), followed by Vespa at 731.3 QPS (1.15× ES 6c) and Milvus at 673.1 QPS (1.06× ES 6c).
-- **Live search at concurrency 32.** In coordinator mode, Redis had the highest throughput (502.8 QPS, 2.03× ES 6c / 1.29× ES 12c) and lowest p99 (126.83 ms), ahead of Native ES 12c (389.5 QPS, p99 139.81 ms) and Vespa (371.0 QPS, p99 162.59 ms). In shard mode, Native ES 12c led at 435.9 QPS (p99 116.59 ms), followed by Redis at 409.1 QPS (p99 132.57 ms).
+- **Coordinator throughput at concurrency 16 and 32.** Redis led five of seven coordinator workloads at both concurrency 16 and 32. At concurrency 32, Redis reached 966.0 QPS on Pure KNN, 1,154.4 QPS on High-K, 775.2 QPS on Hybrid, 507.1 QPS on Hybrid Full, and 437.2 QPS on Live Traffic. Vespa also outperformed Native ES 12c across those same five workloads (655.4 vs. 539.2 QPS on Pure KNN, 769.0 vs. 604.1 QPS on High-K, 651.0 vs. 501.2 QPS on Hybrid, 482.2 vs. 383.1 QPS on Hybrid Full, and 418.9 vs. 382.0 QPS on Live Traffic), while Qdrant beat Native ES 12c on High-K (656.5 QPS), Hybrid (607.8 QPS), and Hybrid Full (441.3 QPS).
+- **Scenario 7 — Heavy Hybrid 10-Shard (`k=1000`, 10% filter, `rescore=1000`, `size=20`).** When Elasticsearch fans out BM25 + 3 aggregations + `rescore(window=1000)` across 10 shards, Native ES 12c led at 200.6 QPS (p99 247.92 ms) at concurrency 32 because all 12 CPUs serve ES shard execution. Among external backends (6 ES CPUs + 6 vector CPUs), **Qdrant** led at **163.4 QPS** (1.54× ES 6c, p99 375.08 ms), closely followed by **Redis** at **162.8 QPS** (1.53× ES 6c, p99 327.42 ms) and **Vespa** at **117.7 QPS** (1.11× ES 6c), while Milvus slowed to 37.1 QPS (p99 1,090.73 ms) under `k=1000` filtered HNSW concurrency.
+- **Shard mode at concurrency 32 (3-shard workloads).** Redis led four of six shard-mode workloads (710.2 QPS Pure KNN, 807.2 QPS High-K, 593.2 QPS Hybrid, and 431.1 QPS Live Traffic) and led five of six at concurrency 16, while Native ES 12c led Filtered 1% (1,152.7 QPS) and Hybrid Full (453.3 QPS) at concurrency 32.
+- **Selective 1% filter.** Native ES 12c led the 1% multi-predicate filter across all three concurrency levels in both modes (1,161.5 QPS coordinator and 1,152.7 QPS shard at concurrency 32). Qdrant led the external backends at 770.7 QPS coordinator (1.34× ES 6c), followed by Milvus at 581.9 QPS (1.01× ES 6c) and Vespa at 570.6 QPS (0.99× ES 6c).
+- **Live search at concurrency 32.** In coordinator mode, Redis led throughput (437.2 QPS, 1.73× ES 6c / 1.14× ES 12c, p99 159.45 ms), ahead of Vespa (418.9 QPS, 1.66× ES 6c / 1.10× ES 12c, p99 168.85 ms) and Native ES 12c (382.0 QPS, lowest coordinator p99 at 136.77 ms). In shard mode, Redis led throughput at 431.1 QPS (1.81× ES 6c / 1.03× ES 12c, p99 135.87 ms), ahead of Native ES 12c (420.5 QPS, lowest shard p99 at 121.47 ms).
 
 ### Heavy Hybrid 10-Shard (`k=1000`, 10% filter, `rescore=1000`, `size=20`) at concurrency 32
 
 | Configuration | Coordinator QPS | p50 (ms) | p99 (ms) | vs ES (6c) | vs ES (12c) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 114.2 | 276.70 | 372.45 | - | 0.55× |
-| ES 12c | 208.7 | 149.65 | 244.27 | 1.83× | - |
-| Redis | 166.3 | 177.59 | 350.64 | 1.46× | 0.80× |
-| Qdrant | 178.4 | 169.46 | 299.03 | 1.56× | 0.85× |
-| Milvus | 36.7 | 815.00 | 1686.45 | 0.32× | 0.18× |
-| Vespa | 136.7 | 220.31 | 405.16 | 1.20× | 0.66× |
+| ES 6c | 106.4 | 295.90 | 392.65 | - | 0.53× |
+| ES 12c | 200.6 | 153.43 | 247.92 | 1.89× | - |
+| Redis | 162.8 | 182.52 | 327.42 | 1.53× | 0.81× |
+| Qdrant | 163.4 | 185.92 | 375.08 | 1.54× | 0.81× |
+| Milvus | 37.1 | 883.31 | 1090.73 | 0.35× | 0.18× |
+| Vespa | 117.7 | 257.73 | 445.36 | 1.11× | 0.59× |
 
 ### Live traffic at concurrency 32
 
@@ -84,12 +84,12 @@ The writer targets **60 upserts/s**. The harness reports one achieved write rate
 
 | Configuration | Writes/s | Coordinator QPS | Coordinator p99 (ms) | Shard QPS | Shard p99 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 55.19 | 248.2 | 215.47 | 278.9 | 189.06 |
-| ES 12c | 58.63 | 389.5 | 139.81 | 435.9 | 116.59 |
-| Redis | 56.01 | 502.8 | 126.83 | 409.1 | 132.57 |
-| Qdrant | 54.14 | 337.8 | 184.83 | 229.9 | 231.83 |
-| Milvus | 56.44 | 258.2 | 292.76 | 203.6 | 279.63 |
-| Vespa | 58.37 | 371.0 | 162.59 | 340.4 | 155.44 |
+| ES 6c | 59.97 | 252.1 | 170.34 | 238.4 | 392.88 |
+| ES 12c | 56.11 | 382.0 | 136.77 | 420.5 | 121.47 |
+| Redis | 59.54 | 437.2 | 159.45 | 431.1 | 135.87 |
+| Qdrant | 55.63 | 308.1 | 203.70 | 225.1 | 254.43 |
+| Milvus | 57.30 | 227.4 | 261.95 | 184.0 | 384.16 |
+| Vespa | 56.22 | 418.9 | 168.85 | 315.9 | 172.89 |
 
 ---
 
@@ -97,15 +97,15 @@ The writer targets **60 upserts/s**. The harness reports one achieved write rate
 
 | Tier | Index or feed time | ES index size | Backend memory across three nodes |
 |---|---:|---:|---|
-| Native ES 6c | 79.83 s | 762.8 MiB | — |
-| Native ES 12c | 62.54 s | 763.3 MiB | — |
-| ES with `external_knn` (mean) | 8.62 s | 18.0 MiB | — |
-| Redis | 22.02 s | — | 1,947.4 MiB used / 1,902.5 MiB RSS |
-| Qdrant | 123.37 s | — | 407.2 MiB allocated / 881.7 MiB resident |
-| Milvus | 82.28 s | — | 96.5 MiB Go allocations / 1,882.8 MiB RSS |
-| Vespa | 124.54 s feed + 76.03 s deploy | — | 187.0 MiB used / 777.8 MiB Proton allocation |
+| Native ES 6c | 79.74 s | 762.7 MiB | — |
+| Native ES 12c | 62.65 s | 763.2 MiB | — |
+| ES with `external_knn` (mean) | 8.91 s | 18.0 MiB | — |
+| Redis | 22.14 s | — | 1,947.5 MiB used / 1,906.9 MiB RSS |
+| Qdrant | 145.02 s | — | 451.6 MiB allocated / 612.2 MiB resident |
+| Milvus | 85.09 s | — | 89.9 MiB Go allocations / 1,915.0 MiB RSS |
+| Vespa | 131.04 s feed + 75.05 s deploy | — | 178.5 MiB used / 732.3 MiB Proton allocation |
 
-The Elasticsearch index without vectors used **97.6% less disk** than native ES 6c. ES bulk indexing was **9.3×** as fast as native ES 6c and **7.3×** as fast as ES 12c. The `external_knn` row averages the four ES runs and excludes the separate backend feed time and storage.
+The Elasticsearch index without vectors used **97.6% less disk** than native ES 6c. ES bulk indexing was **9.0×** as fast as native ES 6c and **7.0×** as fast as ES 12c. The `external_knn` row averages the four ES runs and excludes the separate backend feed time and storage.
 
 The harness sums each backend’s reported counters across nodes. Redis reports `used_memory_rss`, Qdrant reports `memory_resident_bytes`, and Milvus reports `process_resident_memory_bytes`. Vespa reports Proton allocation, excluding the container and config server JVM heaps. These figures cover different parts of memory usage.
 
@@ -130,7 +130,7 @@ Before live writes, the benchmark compares the top ten results for 50 unseen que
 | `milvus_shard` | 100.00% | `1.04e-07` | 500 / 500 |
 | `vespa_shard` | 100.00% | `9.10e-08` | 500 / 500 |
 
-All 12 engine and mode combinations passed the 1% filter check, and all 6 coordinator configurations passed the Scenario 7 10-shard (`size=20`, `category=cat_0`) filter sanity check. The benchmark completed 118,160 measured searches with no degradation headers, failed shards, timeouts or live-write errors.
+All 12 engine and mode combinations passed the 1% filter check, and all 6 coordinator configurations passed the Scenario 7 10-shard (`size=20`, `category=cat_0`) filter sanity check. The benchmark completed 116,964 measured searches with no degradation headers, failed shards, timeouts or live-write errors.
 
 The following tables compare QPS with each native ES baseline **in the same scenario, mode and concurrency**. Ratios use the values in the JSON report before rounding for display.
 
@@ -140,84 +140,84 @@ The following tables compare QPS with each native ES baseline **in the same scen
 
 | Scenario | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | vs ES (6c) | vs ES (12c) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Pure KNN (k=10, ef=100) | `es_coord` | 374.7 | 84.58 | 81.86 | 117.08 | 137.23 | 151.61 | - | 0.65× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 579.5 | 54.73 | 53.38 | 73.42 | 92.64 | 103.96 | 1.55× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 1043.2 | 29.67 | 28.39 | 44.67 | 54.61 | 75.31 | 2.78× | 1.80× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 585.8 | 52.42 | 48.36 | 92.28 | 108.67 | 129.53 | 1.56× | 1.01× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 474.1 | 65.78 | 60.88 | 107.50 | 129.99 | 135.36 | 1.27× | 0.82× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 707.1 | 44.32 | 42.45 | 66.82 | 73.50 | 80.05 | 1.89× | 1.22× |
-| 1. Pure KNN (k=10, ef=100) | `es_shard` | 395.8 | 80.22 | 76.31 | 115.30 | 127.85 | 134.67 | - | 0.66× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 597.3 | 52.95 | 51.42 | 71.06 | 85.66 | 95.09 | 1.51× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 966.3 | 32.62 | 32.25 | 42.64 | 50.85 | 59.71 | 2.44× | 1.62× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 405.2 | 76.17 | 71.73 | 114.64 | 124.67 | 156.66 | 1.02× | 0.68× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 340.2 | 92.78 | 88.28 | 149.20 | 170.86 | 191.26 | 0.86× | 0.57× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 332.3 | 95.17 | 89.18 | 144.77 | 167.31 | 210.76 | 0.84× | 0.56× |
-| 2. High-K KNN (k=100, ef=100) | `es_coord` | 440.4 | 72.01 | 71.46 | 96.83 | 116.53 | 132.68 | - | 0.68× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 651.9 | 48.65 | 48.34 | 63.31 | 76.68 | 89.64 | 1.48× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 1047.1 | 30.11 | 28.85 | 47.72 | 55.15 | 57.90 | 2.38× | 1.61× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 692.5 | 45.54 | 44.06 | 65.59 | 79.42 | 88.39 | 1.57× | 1.06× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 523.0 | 60.33 | 56.70 | 94.43 | 109.75 | 119.97 | 1.19× | 0.80× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 732.3 | 42.87 | 39.61 | 70.23 | 85.78 | 95.19 | 1.66× | 1.12× |
-| 2. High-K KNN (k=100, ef=100) | `es_shard` | 442.0 | 71.65 | 68.60 | 107.68 | 124.01 | 146.79 | - | 0.67× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 661.0 | 47.97 | 46.76 | 63.06 | 78.28 | 108.42 | 1.50× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 774.5 | 40.80 | 40.05 | 57.95 | 65.74 | 72.11 | 1.75× | 1.17× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 426.4 | 74.19 | 68.31 | 126.70 | 149.93 | 181.45 | 0.96× | 0.65× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 366.3 | 86.85 | 84.81 | 125.28 | 150.83 | 167.37 | 0.83× | 0.55× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 381.4 | 83.09 | 80.30 | 119.87 | 136.80 | 151.77 | 0.86× | 0.58× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 635.7 | 49.76 | 47.06 | 82.44 | 95.22 | 115.04 | - | 0.54× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 1166.8 | 27.01 | 26.30 | 38.07 | 45.90 | 54.50 | 1.84× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 392.3 | 79.36 | 79.23 | 99.12 | 110.46 | 113.47 | 0.62× | 0.34× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 921.4 | 32.67 | 31.74 | 46.12 | 55.99 | 69.77 | 1.45× | 0.79× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 673.1 | 46.78 | 44.70 | 68.71 | 77.98 | 81.08 | 1.06× | 0.58× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 731.3 | 42.99 | 41.75 | 62.17 | 71.56 | 86.71 | 1.15× | 0.63× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 681.4 | 46.22 | 45.19 | 68.70 | 79.48 | 92.55 | - | 0.59× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 1146.8 | 27.59 | 25.50 | 45.19 | 54.41 | 60.18 | 1.68× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 274.9 | 115.61 | 100.07 | 198.57 | 235.05 | 258.79 | 0.40× | 0.24× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 616.8 | 49.53 | 46.91 | 69.73 | 81.34 | 95.82 | 0.91× | 0.54× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 217.8 | 133.90 | 130.91 | 224.39 | 289.85 | 308.90 | 0.32× | 0.19× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 326.2 | 97.35 | 90.14 | 147.26 | 173.98 | 213.10 | 0.48× | 0.28× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 365.0 | 86.98 | 86.67 | 108.22 | 123.04 | 138.04 | - | 0.72× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 506.1 | 62.75 | 61.23 | 81.00 | 90.62 | 97.33 | 1.39× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 1061.1 | 29.71 | 29.33 | 42.90 | 48.69 | 55.12 | 2.91× | 2.10× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 614.2 | 49.34 | 48.34 | 70.13 | 92.73 | 105.58 | 1.68× | 1.21× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 456.0 | 69.39 | 63.62 | 121.12 | 130.08 | 137.32 | 1.25× | 0.90× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 711.5 | 44.20 | 39.82 | 88.68 | 109.28 | 116.28 | 1.95× | 1.41× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 383.9 | 82.25 | 80.94 | 104.22 | 122.62 | 142.56 | - | 0.68× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 567.1 | 55.96 | 54.54 | 75.99 | 92.02 | 105.95 | 1.48× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 706.1 | 44.68 | 40.38 | 109.86 | 115.97 | 123.22 | 1.84× | 1.25× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 390.9 | 79.13 | 76.76 | 109.45 | 135.93 | 153.37 | 1.02× | 0.69× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 349.2 | 90.91 | 83.12 | 141.82 | 173.48 | 194.56 | 0.91× | 0.62× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 361.7 | 87.72 | 85.08 | 124.54 | 138.44 | 155.94 | 0.94× | 0.64× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 273.2 | 116.23 | 111.60 | 156.99 | 172.16 | 182.59 | - | 0.65× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 423.1 | 74.84 | 72.93 | 102.78 | 120.20 | 125.83 | 1.55× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 559.1 | 56.42 | 53.49 | 88.60 | 120.77 | 148.25 | 2.05× | 1.32× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 441.7 | 71.67 | 65.41 | 130.08 | 162.57 | 173.33 | 1.62× | 1.04× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 381.8 | 83.32 | 79.07 | 132.66 | 147.11 | 151.96 | 1.40× | 0.90× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 554.3 | 57.05 | 57.95 | 76.22 | 84.39 | 89.05 | 2.03× | 1.31× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 317.8 | 99.83 | 97.15 | 134.04 | 161.41 | 188.16 | - | 0.66× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 482.1 | 65.48 | 63.26 | 88.24 | 105.17 | 139.13 | 1.52× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 451.1 | 70.24 | 62.72 | 126.78 | 141.30 | 148.37 | 1.42× | 0.94× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 353.7 | 89.17 | 88.46 | 115.06 | 140.12 | 174.47 | 1.11× | 0.73× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 301.3 | 105.05 | 100.05 | 150.46 | 178.50 | 222.17 | 0.95× | 0.63× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 315.4 | 99.87 | 94.47 | 147.68 | 183.61 | 213.44 | 0.99× | 0.65× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 248.2 | 128.66 | 122.31 | 185.89 | 215.47 | 305.67 | - | 0.64× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 389.5 | 81.67 | 79.50 | 109.55 | 139.81 | 156.35 | 1.57× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 502.8 | 63.57 | 58.64 | 107.19 | 126.83 | 183.64 | 2.03× | 1.29× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 337.8 | 94.43 | 86.25 | 162.72 | 184.83 | 234.59 | 1.36× | 0.87× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 258.2 | 123.60 | 117.46 | 223.40 | 292.76 | 345.07 | 1.04× | 0.66× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 371.0 | 86.05 | 83.28 | 137.93 | 162.59 | 217.17 | 1.49× | 0.95× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 278.9 | 114.47 | 110.41 | 161.10 | 189.06 | 231.88 | - | 0.64× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 435.9 | 73.23 | 70.91 | 100.82 | 116.59 | 205.59 | 1.56× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 409.1 | 77.97 | 75.49 | 115.49 | 132.57 | 172.12 | 1.47× | 0.94× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 229.9 | 138.79 | 133.64 | 196.50 | 231.83 | 274.49 | 0.82× | 0.53× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 203.6 | 156.68 | 148.13 | 230.40 | 279.63 | 365.10 | 0.73× | 0.47× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 340.4 | 93.68 | 91.46 | 128.90 | 155.44 | 193.32 | 1.22× | 0.78× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 114.2 | 278.32 | 276.70 | 338.50 | 372.45 | 410.58 | - | 0.55× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 208.7 | 152.01 | 149.65 | 206.11 | 244.27 | 281.88 | 1.83× | - |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 166.3 | 188.00 | 177.59 | 290.68 | 350.64 | 383.24 | 1.46× | 0.80× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 178.4 | 177.41 | 169.46 | 260.50 | 299.03 | 357.15 | 1.56× | 0.85× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 36.7 | 850.70 | 815.00 | 1456.31 | 1686.45 | 1713.33 | 0.32× | 0.18× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 136.7 | 230.60 | 220.31 | 362.56 | 405.16 | 481.06 | 1.20× | 0.66× |
+| 1. Pure KNN (k=10, ef=100) | `es_coord` | 392.4 | 80.81 | 79.22 | 110.42 | 132.87 | 155.36 | - | 0.73× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 539.2 | 58.78 | 58.46 | 77.15 | 87.59 | 104.29 | 1.37× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 966.0 | 32.60 | 31.36 | 50.35 | 59.25 | 64.64 | 2.46× | 1.79× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 492.0 | 61.42 | 55.25 | 111.91 | 137.75 | 153.96 | 1.25× | 0.91× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 448.5 | 70.54 | 64.06 | 159.67 | 190.15 | 205.79 | 1.14× | 0.83× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 655.4 | 47.88 | 44.55 | 82.52 | 110.90 | 146.54 | 1.67× | 1.22× |
+| 1. Pure KNN (k=10, ef=100) | `es_shard` | 391.4 | 81.16 | 81.27 | 105.40 | 127.93 | 165.22 | - | 0.70× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 556.7 | 56.27 | 55.04 | 74.59 | 83.72 | 94.12 | 1.42× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 710.2 | 44.39 | 34.44 | 137.04 | 142.69 | 153.15 | 1.81× | 1.28× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 397.8 | 77.91 | 76.35 | 102.67 | 119.92 | 153.50 | 1.02× | 0.71× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 355.1 | 89.05 | 82.01 | 145.82 | 170.63 | 184.55 | 0.91× | 0.64× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 306.5 | 103.03 | 94.91 | 179.77 | 210.88 | 247.80 | 0.78× | 0.55× |
+| 2. High-K KNN (k=100, ef=100) | `es_coord` | 409.5 | 77.39 | 76.74 | 103.43 | 128.28 | 164.30 | - | 0.68× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 604.1 | 52.51 | 51.43 | 70.52 | 84.56 | 100.08 | 1.48× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 1154.4 | 27.21 | 26.25 | 40.06 | 48.16 | 53.37 | 2.82× | 1.91× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 656.5 | 47.88 | 46.22 | 68.34 | 82.34 | 88.17 | 1.60× | 1.09× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 475.2 | 66.50 | 64.64 | 102.37 | 119.67 | 128.74 | 1.16× | 0.79× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 769.0 | 40.73 | 39.16 | 60.00 | 72.97 | 82.44 | 1.88× | 1.27× |
+| 2. High-K KNN (k=100, ef=100) | `es_shard` | 442.9 | 71.54 | 67.07 | 123.54 | 139.31 | 156.91 | - | 0.69× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 638.8 | 49.39 | 48.34 | 70.66 | 80.91 | 97.82 | 1.44× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 807.2 | 38.91 | 38.44 | 51.25 | 58.54 | 67.16 | 1.82× | 1.26× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 402.0 | 79.09 | 70.81 | 125.09 | 144.05 | 156.60 | 0.91× | 0.63× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 343.1 | 92.20 | 91.51 | 127.73 | 162.81 | 177.79 | 0.77× | 0.54× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 352.3 | 89.77 | 85.28 | 135.37 | 156.54 | 169.90 | 0.80× | 0.55× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 573.9 | 55.29 | 54.43 | 81.62 | 95.69 | 108.75 | - | 0.49× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 1161.5 | 27.20 | 26.72 | 39.45 | 45.41 | 51.88 | 2.02× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 385.2 | 80.83 | 78.81 | 112.02 | 125.39 | 140.63 | 0.67× | 0.33× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 770.7 | 38.63 | 36.86 | 56.41 | 62.98 | 82.99 | 1.34× | 0.66× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 581.9 | 54.37 | 50.97 | 90.13 | 97.09 | 107.87 | 1.01× | 0.50× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 570.6 | 55.19 | 48.54 | 105.39 | 123.02 | 308.59 | 0.99× | 0.49× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 792.0 | 40.01 | 36.45 | 66.16 | 85.19 | 100.27 | - | 0.69× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 1152.7 | 27.39 | 24.77 | 49.27 | 59.17 | 69.85 | 1.46× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 341.8 | 92.96 | 90.98 | 140.67 | 170.15 | 194.83 | 0.43× | 0.30× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 443.0 | 69.20 | 66.33 | 98.08 | 127.06 | 141.58 | 0.56× | 0.38× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 306.9 | 103.20 | 97.24 | 161.62 | 198.40 | 247.62 | 0.39× | 0.27× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 318.1 | 99.57 | 92.33 | 148.32 | 175.28 | 207.78 | 0.40× | 0.28× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 370.4 | 85.54 | 84.11 | 107.41 | 122.98 | 146.17 | - | 0.74× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 501.2 | 63.12 | 62.58 | 81.28 | 95.45 | 100.30 | 1.35× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 775.2 | 40.65 | 35.39 | 120.86 | 137.62 | 145.53 | 2.09× | 1.55× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 607.8 | 51.92 | 49.24 | 80.91 | 98.39 | 110.58 | 1.64× | 1.21× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 472.5 | 66.89 | 66.60 | 103.86 | 121.79 | 135.77 | 1.28× | 0.94× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 651.0 | 48.18 | 44.44 | 85.41 | 120.91 | 134.01 | 1.76× | 1.30× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 375.4 | 84.68 | 82.31 | 114.73 | 129.87 | 156.48 | - | 0.68× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 555.1 | 57.11 | 55.22 | 81.81 | 89.18 | 125.56 | 1.48× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 593.2 | 53.53 | 53.37 | 71.86 | 78.08 | 93.37 | 1.58× | 1.07× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 394.6 | 80.10 | 75.11 | 122.61 | 144.80 | 163.83 | 1.05× | 0.71× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 358.7 | 88.20 | 84.98 | 124.89 | 154.16 | 179.31 | 0.96× | 0.65× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 307.0 | 103.18 | 97.68 | 150.53 | 169.21 | 239.24 | 0.82× | 0.55× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 270.8 | 117.48 | 112.08 | 162.99 | 191.40 | 241.80 | - | 0.71× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 383.1 | 82.47 | 80.26 | 117.25 | 133.59 | 144.05 | 1.41× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 507.1 | 62.22 | 59.15 | 109.23 | 126.75 | 136.69 | 1.87× | 1.32× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 441.3 | 72.05 | 69.92 | 118.94 | 129.85 | 166.31 | 1.63× | 1.15× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 388.8 | 81.08 | 79.46 | 130.77 | 145.21 | 153.56 | 1.44× | 1.01× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 482.2 | 65.56 | 68.34 | 89.70 | 99.25 | 111.48 | 1.78× | 1.26× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 282.5 | 112.31 | 108.84 | 153.71 | 177.52 | 195.75 | - | 0.62× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 453.3 | 70.09 | 67.65 | 96.39 | 112.55 | 129.61 | 1.60× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 434.1 | 72.84 | 66.11 | 134.81 | 145.33 | 172.16 | 1.54× | 0.96× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 340.0 | 92.82 | 90.29 | 123.31 | 152.40 | 170.06 | 1.20× | 0.75× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 299.8 | 105.72 | 97.27 | 169.96 | 196.50 | 220.16 | 1.06× | 0.66× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 300.9 | 105.30 | 102.13 | 148.27 | 167.79 | 184.71 | 1.07× | 0.66× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 252.1 | 126.47 | 125.18 | 156.19 | 170.34 | 185.57 | - | 0.66× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 382.0 | 83.40 | 81.24 | 109.45 | 136.77 | 179.21 | 1.52× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 437.2 | 73.07 | 63.50 | 135.29 | 159.45 | 189.09 | 1.73× | 1.14× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 308.1 | 103.55 | 98.13 | 170.07 | 203.70 | 243.22 | 1.22× | 0.81× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 227.4 | 140.31 | 137.32 | 234.34 | 261.95 | 320.66 | 0.90× | 0.60× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 418.9 | 76.14 | 73.12 | 125.66 | 168.85 | 232.85 | 1.66× | 1.10× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 238.4 | 133.78 | 122.84 | 191.56 | 392.88 | 470.67 | - | 0.57× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 420.5 | 75.90 | 73.63 | 103.93 | 121.47 | 203.02 | 1.76× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 431.1 | 74.05 | 70.72 | 111.72 | 135.87 | 173.04 | 1.81× | 1.03× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 225.1 | 141.76 | 132.85 | 226.17 | 254.43 | 352.19 | 0.94× | 0.54× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 184.0 | 173.32 | 152.56 | 303.00 | 384.16 | 470.08 | 0.77× | 0.44× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 315.9 | 100.88 | 97.69 | 141.79 | 172.89 | 208.17 | 1.33× | 0.75× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 106.4 | 298.36 | 295.90 | 360.91 | 392.65 | 441.42 | - | 0.53× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 200.6 | 158.69 | 153.43 | 230.59 | 247.92 | 314.24 | 1.89× | - |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 162.8 | 192.79 | 182.52 | 288.18 | 327.42 | 372.77 | 1.53× | 0.81× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 163.4 | 191.36 | 185.92 | 293.84 | 375.08 | 416.58 | 1.54× | 0.81× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 37.1 | 847.45 | 883.31 | 1083.58 | 1090.73 | 1110.22 | 0.35× | 0.18× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 117.7 | 264.01 | 257.73 | 403.29 | 445.36 | 535.17 | 1.11× | 0.59× |
 
 ---
 
@@ -225,84 +225,84 @@ The following tables compare QPS with each native ES baseline **in the same scen
 
 | Scenario | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | vs ES (6c) | vs ES (12c) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Pure KNN (k=10, ef=100) | `es_coord` | 343.7 | 46.31 | 45.52 | 66.95 | 79.80 | 93.79 | - | 0.71× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 486.7 | 32.66 | 31.81 | 46.95 | 55.78 | 77.13 | 1.42× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 690.1 | 22.95 | 19.52 | 36.49 | 104.73 | 114.08 | 2.01× | 1.42× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 495.3 | 31.15 | 30.39 | 45.62 | 51.94 | 61.76 | 1.44× | 1.02× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 409.1 | 38.85 | 35.53 | 63.51 | 88.98 | 100.87 | 1.19× | 0.84× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 602.3 | 26.21 | 25.51 | 35.83 | 41.69 | 46.20 | 1.75× | 1.24× |
-| 1. Pure KNN (k=10, ef=100) | `es_shard` | 404.5 | 39.35 | 37.20 | 58.58 | 83.33 | 97.23 | - | 0.75× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 541.9 | 29.25 | 28.57 | 39.47 | 47.34 | 57.04 | 1.34× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 568.5 | 27.95 | 22.64 | 72.77 | 105.41 | 112.72 | 1.41× | 1.05× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 380.0 | 40.83 | 37.26 | 67.94 | 90.26 | 120.42 | 0.94× | 0.70× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 343.2 | 46.36 | 43.33 | 69.66 | 91.93 | 110.39 | 0.85× | 0.63× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 340.6 | 46.63 | 44.57 | 67.93 | 81.24 | 100.71 | 0.84× | 0.63× |
-| 2. High-K KNN (k=100, ef=100) | `es_coord` | 376.9 | 42.20 | 40.73 | 62.30 | 72.43 | 89.35 | - | 0.65× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 577.6 | 27.54 | 26.65 | 39.44 | 56.30 | 67.75 | 1.53× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 648.3 | 24.42 | 23.82 | 36.10 | 44.88 | 48.14 | 1.72× | 1.12× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 566.0 | 27.96 | 27.41 | 40.34 | 49.22 | 64.45 | 1.50× | 0.98× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 365.3 | 42.94 | 40.91 | 67.54 | 76.56 | 100.90 | 0.97× | 0.63× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 554.4 | 28.57 | 25.38 | 41.57 | 105.83 | 121.89 | 1.47× | 0.96× |
-| 2. High-K KNN (k=100, ef=100) | `es_shard` | 441.4 | 36.01 | 34.42 | 53.08 | 67.15 | 84.88 | - | 0.70× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 628.1 | 25.29 | 24.39 | 37.63 | 46.33 | 57.39 | 1.42× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 654.3 | 24.19 | 23.64 | 35.41 | 40.38 | 44.85 | 1.48× | 1.04× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 454.7 | 34.96 | 33.32 | 50.12 | 57.21 | 61.28 | 1.03× | 0.72× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 349.4 | 45.41 | 40.95 | 72.94 | 86.71 | 96.37 | 0.79× | 0.56× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 361.2 | 43.86 | 42.58 | 62.39 | 73.94 | 83.52 | 0.82× | 0.58× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 607.4 | 26.13 | 24.69 | 40.50 | 52.43 | 57.18 | - | 0.77× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 793.8 | 20.00 | 18.66 | 30.78 | 54.84 | 69.01 | 1.31× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 368.8 | 42.83 | 39.32 | 64.78 | 88.45 | 99.08 | 0.61× | 0.46× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 726.8 | 20.82 | 19.80 | 29.48 | 38.67 | 48.96 | 1.20× | 0.92× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 435.7 | 36.46 | 32.37 | 65.48 | 89.98 | 97.36 | 0.72× | 0.55× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 559.9 | 28.38 | 26.15 | 42.26 | 93.06 | 104.88 | 0.92× | 0.71× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 626.0 | 25.39 | 24.84 | 38.60 | 44.35 | 49.61 | - | 0.64× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 981.8 | 16.18 | 15.04 | 26.91 | 45.83 | 59.97 | 1.57× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 321.5 | 49.27 | 45.67 | 81.68 | 96.97 | 111.31 | 0.51× | 0.33× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 536.0 | 28.65 | 26.42 | 44.51 | 61.00 | 66.96 | 0.86× | 0.55× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 309.9 | 51.31 | 47.13 | 85.00 | 113.65 | 139.85 | 0.50× | 0.32× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 314.0 | 50.64 | 46.54 | 83.02 | 99.58 | 137.62 | 0.50× | 0.32× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 352.3 | 45.08 | 43.75 | 62.76 | 82.79 | 88.09 | - | 0.74× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 473.9 | 33.57 | 33.14 | 46.34 | 54.71 | 63.01 | 1.35× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 836.8 | 18.94 | 18.14 | 28.38 | 32.68 | 56.09 | 2.38× | 1.77× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 474.7 | 32.68 | 29.54 | 55.74 | 95.67 | 112.25 | 1.35× | 1.00× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 371.4 | 42.77 | 39.24 | 71.25 | 139.92 | 152.58 | 1.05× | 0.78× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 562.3 | 28.18 | 27.14 | 43.36 | 49.69 | 64.42 | 1.60× | 1.19× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 366.2 | 43.44 | 41.67 | 67.11 | 76.98 | 86.73 | - | 0.68× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 537.8 | 29.53 | 28.48 | 42.77 | 55.12 | 62.55 | 1.47× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 712.4 | 22.17 | 21.79 | 30.63 | 34.30 | 42.97 | 1.95× | 1.32× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 420.5 | 36.61 | 35.80 | 49.79 | 60.72 | 67.38 | 1.15× | 0.78× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 287.3 | 55.39 | 47.25 | 118.99 | 153.66 | 178.46 | 0.78× | 0.53× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 347.6 | 45.77 | 42.83 | 72.73 | 90.49 | 102.44 | 0.95× | 0.65× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 287.5 | 55.23 | 54.37 | 72.07 | 81.41 | 89.09 | - | 0.73× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 392.5 | 40.53 | 39.02 | 57.32 | 65.07 | 75.86 | 1.37× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 448.7 | 35.40 | 34.32 | 54.99 | 64.96 | 82.03 | 1.56× | 1.14× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 421.9 | 37.50 | 37.35 | 51.27 | 62.64 | 75.69 | 1.47× | 1.07× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 292.9 | 54.28 | 46.49 | 106.07 | 132.09 | 141.31 | 1.02× | 0.75× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 433.4 | 36.71 | 33.09 | 81.07 | 93.53 | 100.49 | 1.51× | 1.10× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 303.2 | 52.42 | 50.78 | 71.18 | 86.89 | 102.44 | - | 0.71× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 425.5 | 36.84 | 35.09 | 57.08 | 68.91 | 87.52 | 1.40× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 458.0 | 34.70 | 33.71 | 46.39 | 52.89 | 58.91 | 1.51× | 1.08× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 317.2 | 50.18 | 47.05 | 72.25 | 106.55 | 136.47 | 1.05× | 0.75× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 285.3 | 55.76 | 51.86 | 83.49 | 94.55 | 141.16 | 0.94× | 0.67× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 303.2 | 52.45 | 49.61 | 75.73 | 114.01 | 153.91 | 1.00× | 0.71× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 240.2 | 66.49 | 63.23 | 95.64 | 107.60 | 137.78 | - | 0.72× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 331.3 | 48.17 | 44.63 | 65.09 | 120.35 | 318.36 | 1.38× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 385.1 | 41.45 | 37.80 | 76.90 | 116.10 | 183.79 | 1.60× | 1.16× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 258.7 | 61.65 | 58.04 | 107.17 | 130.94 | 169.45 | 1.08× | 0.78× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 220.5 | 72.35 | 70.96 | 111.77 | 160.23 | 181.66 | 0.92× | 0.67× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 361.2 | 44.19 | 39.73 | 86.00 | 112.43 | 162.15 | 1.50× | 1.09× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 151.3 | 105.46 | 66.22 | 451.76 | 610.14 | 738.81 | - | 0.45× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 338.3 | 47.20 | 41.68 | 73.74 | 199.41 | 416.85 | 2.24× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 410.9 | 38.85 | 34.82 | 82.69 | 104.43 | 128.99 | 2.72× | 1.21× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 187.6 | 85.08 | 77.37 | 144.69 | 175.62 | 242.62 | 1.24× | 0.55× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 192.9 | 82.80 | 73.20 | 144.97 | 214.03 | 274.77 | 1.27× | 0.57× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 290.0 | 55.01 | 50.41 | 100.98 | 121.09 | 149.68 | 1.92× | 0.86× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 104.3 | 152.82 | 148.73 | 198.83 | 220.82 | 243.48 | - | 0.58× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 178.7 | 89.04 | 85.86 | 123.75 | 138.63 | 146.98 | 1.71× | - |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 145.3 | 108.47 | 96.90 | 171.02 | 197.69 | 263.10 | 1.39× | 0.81× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 155.4 | 102.07 | 93.77 | 165.92 | 228.34 | 245.45 | 1.49× | 0.87× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 68.5 | 231.48 | 234.74 | 309.21 | 327.08 | 360.25 | 0.66× | 0.38× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 118.0 | 134.73 | 139.81 | 200.94 | 222.44 | 228.55 | 1.13× | 0.66× |
+| 1. Pure KNN (k=10, ef=100) | `es_coord` | 309.9 | 51.33 | 49.53 | 71.06 | 84.44 | 108.82 | - | 0.71× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 438.2 | 36.28 | 35.80 | 49.64 | 55.28 | 71.38 | 1.41× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 685.5 | 23.02 | 21.91 | 35.04 | 40.98 | 45.25 | 2.21× | 1.56× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 483.4 | 32.01 | 30.92 | 44.30 | 52.10 | 59.84 | 1.56× | 1.10× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 399.7 | 39.68 | 36.99 | 70.93 | 85.89 | 104.58 | 1.29× | 0.91× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 547.2 | 29.01 | 28.12 | 42.11 | 47.88 | 57.15 | 1.77× | 1.25× |
+| 1. Pure KNN (k=10, ef=100) | `es_shard` | 393.8 | 40.38 | 37.29 | 70.62 | 83.33 | 106.79 | - | 0.80× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 491.0 | 32.35 | 31.51 | 46.45 | 53.13 | 72.39 | 1.25× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 712.9 | 22.20 | 21.41 | 33.10 | 38.21 | 40.58 | 1.81× | 1.45× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 333.0 | 46.49 | 42.60 | 66.06 | 115.95 | 128.88 | 0.85× | 0.68× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 354.2 | 44.77 | 42.62 | 66.88 | 77.93 | 99.03 | 0.90× | 0.72× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 312.1 | 50.91 | 49.00 | 70.65 | 88.58 | 99.52 | 0.79× | 0.64× |
+| 2. High-K KNN (k=100, ef=100) | `es_coord` | 376.4 | 42.19 | 40.65 | 62.48 | 76.40 | 99.86 | - | 0.69× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 544.6 | 29.12 | 27.57 | 45.97 | 59.09 | 70.11 | 1.45× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 873.6 | 18.17 | 17.26 | 27.11 | 35.36 | 41.52 | 2.32× | 1.60× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 515.5 | 29.66 | 29.13 | 40.72 | 46.45 | 64.52 | 1.37× | 0.95× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 394.2 | 40.20 | 34.42 | 77.46 | 90.85 | 102.37 | 1.05× | 0.72× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 498.0 | 31.84 | 30.75 | 47.23 | 59.96 | 68.68 | 1.32× | 0.91× |
+| 2. High-K KNN (k=100, ef=100) | `es_shard` | 399.2 | 39.78 | 36.69 | 64.39 | 83.92 | 94.10 | - | 0.68× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 587.6 | 27.05 | 26.78 | 36.33 | 42.83 | 52.71 | 1.47× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 748.1 | 21.15 | 20.45 | 29.07 | 33.59 | 37.31 | 1.87× | 1.27× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 455.8 | 34.89 | 33.95 | 50.71 | 59.97 | 72.17 | 1.14× | 0.78× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 334.7 | 47.30 | 43.77 | 70.83 | 84.63 | 100.73 | 0.84× | 0.57× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 332.1 | 47.84 | 44.60 | 72.37 | 84.26 | 99.48 | 0.83× | 0.57× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 516.6 | 30.73 | 29.91 | 47.09 | 52.27 | 71.54 | - | 0.73× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 712.4 | 22.23 | 19.77 | 46.42 | 58.78 | 66.35 | 1.38× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 389.9 | 40.49 | 38.88 | 55.45 | 63.72 | 71.96 | 0.75× | 0.55× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 568.0 | 27.16 | 26.41 | 39.12 | 50.52 | 60.62 | 1.10× | 0.80× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 249.7 | 63.70 | 49.93 | 131.26 | 248.10 | 261.61 | 0.48× | 0.35× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 489.8 | 32.35 | 30.05 | 48.45 | 89.94 | 108.83 | 0.95× | 0.69× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 580.4 | 27.41 | 27.06 | 40.17 | 47.54 | 51.34 | - | 0.61× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 946.1 | 16.77 | 16.21 | 25.61 | 29.95 | 37.81 | 1.63× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 294.1 | 54.07 | 49.45 | 88.33 | 106.56 | 131.73 | 0.51× | 0.31× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 398.1 | 39.05 | 36.85 | 59.02 | 66.83 | 72.76 | 0.69× | 0.42× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 296.4 | 53.53 | 49.27 | 85.72 | 96.09 | 108.03 | 0.51× | 0.31× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 302.0 | 52.72 | 48.07 | 81.62 | 96.43 | 119.48 | 0.52× | 0.32× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 304.7 | 52.31 | 49.74 | 75.94 | 92.71 | 102.00 | - | 0.70× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 438.2 | 36.33 | 35.09 | 53.10 | 64.42 | 72.49 | 1.44× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 728.5 | 21.69 | 21.04 | 32.18 | 40.05 | 56.27 | 2.39× | 1.66× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 467.1 | 34.04 | 32.49 | 52.47 | 66.25 | 81.92 | 1.53× | 1.07× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 369.7 | 42.93 | 38.23 | 76.43 | 105.56 | 133.43 | 1.21× | 0.84× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 497.6 | 31.93 | 31.31 | 45.95 | 54.56 | 58.69 | 1.63× | 1.14× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 329.7 | 48.21 | 45.84 | 73.76 | 89.60 | 105.97 | - | 0.66× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 501.6 | 31.71 | 30.80 | 45.54 | 52.61 | 58.49 | 1.52× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 687.2 | 23.09 | 22.50 | 31.94 | 36.90 | 47.52 | 2.08× | 1.37× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 418.2 | 38.02 | 36.26 | 54.05 | 61.97 | 68.33 | 1.27× | 0.83× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 283.3 | 56.26 | 48.52 | 108.76 | 141.05 | 152.62 | 0.86× | 0.56× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 332.0 | 47.84 | 43.31 | 77.57 | 119.98 | 160.79 | 1.01× | 0.66× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 275.0 | 57.87 | 56.94 | 74.05 | 83.01 | 103.69 | - | 0.69× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 396.2 | 40.12 | 38.44 | 57.86 | 68.23 | 82.15 | 1.44× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 501.2 | 31.72 | 30.53 | 46.99 | 54.61 | 65.23 | 1.82× | 1.26× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 405.6 | 39.25 | 38.75 | 55.01 | 64.93 | 76.54 | 1.47× | 1.02× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 298.7 | 53.16 | 50.80 | 97.09 | 108.81 | 115.87 | 1.09× | 0.75× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 416.8 | 38.01 | 36.17 | 53.54 | 94.00 | 112.41 | 1.52× | 1.05× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 300.9 | 52.48 | 51.51 | 68.11 | 78.09 | 98.96 | - | 0.74× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 404.6 | 39.27 | 37.85 | 56.97 | 67.28 | 77.40 | 1.34× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 458.5 | 34.62 | 33.70 | 47.05 | 58.32 | 66.89 | 1.52× | 1.13× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 288.9 | 55.11 | 48.64 | 100.40 | 162.55 | 190.91 | 0.96× | 0.71× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 300.0 | 52.89 | 50.42 | 76.88 | 87.32 | 95.79 | 1.00× | 0.74× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 283.1 | 56.06 | 52.25 | 96.24 | 112.69 | 131.71 | 0.94× | 0.70× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 233.8 | 68.23 | 66.99 | 90.56 | 106.31 | 120.45 | - | 0.75× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 310.9 | 51.37 | 45.99 | 71.08 | 236.48 | 430.00 | 1.33× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 403.9 | 39.51 | 36.08 | 68.99 | 98.44 | 233.60 | 1.73× | 1.30× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 252.2 | 63.10 | 58.68 | 109.98 | 130.74 | 164.82 | 1.08× | 0.81× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 207.0 | 77.09 | 75.80 | 129.62 | 172.53 | 203.81 | 0.89× | 0.67× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 329.5 | 48.49 | 43.67 | 89.00 | 146.47 | 168.14 | 1.41× | 1.06× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 188.9 | 84.52 | 63.87 | 224.86 | 505.75 | 660.53 | - | 0.56× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 337.2 | 47.36 | 42.18 | 68.63 | 234.75 | 338.05 | 1.79× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 389.1 | 40.95 | 37.47 | 79.90 | 104.27 | 130.44 | 2.06× | 1.15× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 192.9 | 82.76 | 75.39 | 133.55 | 222.41 | 285.28 | 1.02× | 0.57× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 188.5 | 84.66 | 78.76 | 135.46 | 182.03 | 241.13 | 1.00× | 0.56× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 255.9 | 62.35 | 58.23 | 103.31 | 129.44 | 158.95 | 1.35× | 0.76× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 99.2 | 160.49 | 156.69 | 194.62 | 266.63 | 291.34 | - | 0.52× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 191.4 | 83.17 | 79.80 | 110.10 | 174.69 | 186.82 | 1.93× | - |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 146.6 | 106.81 | 100.48 | 182.20 | 205.90 | 227.61 | 1.48× | 0.77× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 149.6 | 105.33 | 96.57 | 178.66 | 221.56 | 257.49 | 1.51× | 0.78× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 32.5 | 486.36 | 464.52 | 740.49 | 933.91 | 944.72 | 0.33× | 0.17× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 112.4 | 141.29 | 141.10 | 215.90 | 241.71 | 256.64 | 1.13× | 0.59× |
 
 ---
 
@@ -310,84 +310,84 @@ The following tables compare QPS with each native ES baseline **in the same scen
 
 | Scenario | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | vs ES (6c) | vs ES (12c) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Pure KNN (k=10, ef=100) | `es_coord` | 113.5 | 8.77 | 8.96 | 11.04 | 11.59 | 13.52 | - | 0.70× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 161.0 | 6.16 | 5.80 | 7.64 | 9.55 | 33.40 | 1.42× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 146.0 | 6.78 | 6.69 | 8.54 | 10.34 | 14.47 | 1.29× | 0.91× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 42.4 | 23.56 | 10.69 | 50.80 | 52.56 | 53.19 | 0.37× | 0.26× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 98.3 | 10.13 | 9.22 | 14.98 | 27.82 | 29.76 | 0.87× | 0.61× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 90.5 | 11.00 | 10.43 | 14.22 | 19.01 | 20.55 | 0.80× | 0.56× |
-| 1. Pure KNN (k=10, ef=100) | `es_shard` | 134.9 | 7.37 | 6.77 | 10.12 | 15.04 | 38.96 | - | 0.69× |
-| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 196.8 | 5.04 | 4.92 | 5.95 | 7.76 | 11.68 | 1.46× | - |
-| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 168.6 | 5.88 | 5.56 | 8.01 | 10.18 | 12.23 | 1.25× | 0.86× |
-| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 20.5 | 48.70 | 48.39 | 51.48 | 54.01 | 56.27 | 0.15× | 0.10× |
-| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 104.8 | 9.51 | 8.87 | 13.05 | 15.60 | 20.31 | 0.78× | 0.53× |
-| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 94.5 | 10.54 | 9.98 | 15.14 | 17.66 | 19.11 | 0.70× | 0.48× |
-| 2. High-K KNN (k=100, ef=100) | `es_coord` | 130.7 | 7.61 | 7.32 | 10.69 | 12.25 | 13.41 | - | 0.72× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 182.2 | 5.45 | 5.25 | 6.99 | 8.66 | 13.52 | 1.39× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 179.3 | 5.54 | 5.31 | 7.19 | 9.47 | 11.98 | 1.37× | 0.98× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 123.1 | 8.10 | 7.57 | 10.75 | 13.34 | 48.40 | 0.94× | 0.68× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 96.0 | 10.39 | 9.89 | 14.01 | 17.23 | 19.50 | 0.73× | 0.53× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 92.3 | 10.80 | 10.25 | 15.01 | 17.28 | 18.33 | 0.71× | 0.51× |
-| 2. High-K KNN (k=100, ef=100) | `es_shard` | 157.2 | 6.33 | 6.02 | 8.79 | 10.25 | 14.68 | - | 0.77× |
-| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 205.1 | 4.84 | 4.53 | 5.50 | 10.84 | 35.19 | 1.30× | - |
-| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 163.3 | 6.09 | 5.28 | 10.67 | 14.98 | 16.41 | 1.04× | 0.80× |
-| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 135.5 | 7.36 | 6.98 | 9.77 | 13.27 | 15.04 | 0.86× | 0.66× |
-| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 108.3 | 9.21 | 8.47 | 13.46 | 18.78 | 32.39 | 0.69× | 0.53× |
-| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 94.9 | 10.50 | 9.72 | 14.12 | 16.90 | 71.10 | 0.60× | 0.46× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 171.1 | 5.81 | 5.70 | 7.86 | 9.98 | 10.75 | - | 0.83× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 205.0 | 4.85 | 4.68 | 6.08 | 6.80 | 7.14 | 1.20× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 86.4 | 11.54 | 10.75 | 14.65 | 16.59 | 75.64 | 0.51× | 0.42× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 45.8 | 21.82 | 8.05 | 48.74 | 51.59 | 73.43 | 0.27× | 0.22× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 108.0 | 9.24 | 8.85 | 13.24 | 15.65 | 16.25 | 0.63× | 0.53× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 85.9 | 11.61 | 11.21 | 15.67 | 17.59 | 19.27 | 0.50× | 0.42× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 191.1 | 5.20 | 5.02 | 7.52 | 8.87 | 10.40 | - | 0.77× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 249.1 | 3.98 | 3.79 | 5.04 | 6.91 | 8.50 | 1.30× | - |
-| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 99.8 | 9.98 | 9.59 | 13.41 | 15.25 | 15.53 | 0.52× | 0.40× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 21.4 | 46.70 | 46.72 | 49.45 | 51.89 | 52.84 | 0.11× | 0.09× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 100.8 | 9.90 | 9.23 | 13.24 | 17.16 | 27.91 | 0.53× | 0.40× |
-| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 91.2 | 10.93 | 10.33 | 14.90 | 18.05 | 19.00 | 0.48× | 0.37× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 118.5 | 8.40 | 8.19 | 11.06 | 13.81 | 17.70 | - | 0.83× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 143.3 | 6.94 | 6.80 | 8.42 | 10.55 | 12.17 | 1.21× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 138.2 | 7.20 | 6.77 | 11.48 | 13.22 | 14.03 | 1.17× | 0.96× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 106.1 | 9.40 | 8.30 | 13.44 | 16.36 | 73.58 | 0.90× | 0.74× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 84.4 | 11.82 | 9.40 | 26.29 | 32.19 | 89.06 | 0.71× | 0.59× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 101.7 | 9.81 | 9.34 | 13.15 | 15.49 | 16.82 | 0.86× | 0.71× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 138.9 | 7.17 | 6.78 | 10.39 | 12.76 | 13.99 | - | 0.78× |
-| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 177.1 | 5.61 | 5.42 | 6.29 | 7.92 | 26.03 | 1.27× | - |
-| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 178.4 | 5.58 | 5.09 | 7.92 | 9.91 | 10.54 | 1.28× | 1.01× |
-| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 125.3 | 7.96 | 7.32 | 10.27 | 12.66 | 66.00 | 0.90× | 0.71× |
-| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 109.2 | 9.13 | 8.57 | 12.62 | 15.78 | 27.35 | 0.79× | 0.62× |
-| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 109.0 | 9.15 | 8.37 | 13.40 | 16.92 | 17.17 | 0.78× | 0.62× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 99.5 | 10.01 | 9.45 | 14.15 | 16.84 | 34.31 | - | 0.83× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 120.6 | 8.26 | 8.02 | 9.29 | 10.59 | 25.51 | 1.21× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 130.9 | 7.62 | 6.99 | 10.46 | 15.46 | 65.47 | 1.32× | 1.09× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 86.8 | 11.50 | 10.71 | 14.74 | 18.55 | 97.09 | 0.87× | 0.72× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 86.1 | 11.59 | 11.05 | 16.05 | 19.92 | 30.93 | 0.87× | 0.71× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 91.3 | 10.93 | 10.62 | 14.15 | 16.37 | 17.79 | 0.92× | 0.76× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 118.5 | 8.40 | 7.69 | 12.03 | 12.75 | 13.42 | - | 0.84× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 140.9 | 7.06 | 6.91 | 8.06 | 8.67 | 24.64 | 1.19× | - |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 138.4 | 7.21 | 6.26 | 10.70 | 13.31 | 76.52 | 1.17× | 0.98× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 104.0 | 9.59 | 9.09 | 13.41 | 15.41 | 19.07 | 0.88× | 0.74× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 89.5 | 11.15 | 9.83 | 15.61 | 35.88 | 60.97 | 0.76× | 0.64× |
-| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 94.5 | 10.55 | 10.12 | 13.99 | 15.03 | 15.45 | 0.80× | 0.67× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 81.8 | 12.20 | 11.51 | 19.09 | 24.29 | 24.75 | - | 0.83× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 98.3 | 10.13 | 9.72 | 13.97 | 20.04 | 24.23 | 1.20× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 110.0 | 9.07 | 8.43 | 14.66 | 19.35 | 23.82 | 1.34× | 1.12× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 69.0 | 14.45 | 12.63 | 26.52 | 38.21 | 79.63 | 0.84× | 0.70× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 55.9 | 17.84 | 16.55 | 27.17 | 39.48 | 55.45 | 0.68× | 0.57× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 83.6 | 11.94 | 10.96 | 17.52 | 22.23 | 67.89 | 1.02× | 0.85× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 100.4 | 9.94 | 9.60 | 14.16 | 15.74 | 17.48 | - | 0.79× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 127.6 | 7.81 | 7.37 | 10.04 | 12.54 | 18.68 | 1.27× | - |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 123.0 | 8.11 | 7.35 | 12.01 | 14.94 | 15.57 | 1.23× | 0.96× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 71.5 | 13.94 | 12.68 | 20.24 | 62.30 | 63.22 | 0.71× | 0.56× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 58.0 | 17.19 | 15.24 | 28.06 | 48.89 | 66.76 | 0.58× | 0.45× |
-| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 87.5 | 11.40 | 10.95 | 16.36 | 19.81 | 22.01 | 0.87× | 0.69× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 46.9 | 21.30 | 20.70 | 26.36 | 33.08 | 62.06 | - | 0.66× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 70.7 | 14.11 | 13.41 | 17.35 | 29.15 | 44.56 | 1.51× | - |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 38.9 | 25.68 | 24.99 | 32.27 | 35.92 | 86.15 | 0.83× | 0.55× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 34.6 | 28.89 | 27.88 | 36.46 | 43.44 | 69.14 | 0.74× | 0.49× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 27.0 | 37.03 | 35.04 | 51.10 | 69.33 | 91.20 | 0.58× | 0.38× |
-| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 29.9 | 33.40 | 31.62 | 45.20 | 54.32 | 119.31 | 0.64× | 0.42× |
+| 1. Pure KNN (k=10, ef=100) | `es_coord` | 106.2 | 9.38 | 9.15 | 13.19 | 15.15 | 18.04 | - | 0.75× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_coord` | 141.8 | 6.99 | 6.57 | 9.23 | 10.27 | 30.37 | 1.34× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_coord` | 127.5 | 7.78 | 6.53 | 11.62 | 16.25 | 108.54 | 1.20× | 0.90× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_coord` | 42.7 | 23.39 | 10.87 | 51.11 | 52.50 | 55.67 | 0.40× | 0.30× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_coord` | 85.1 | 11.71 | 10.93 | 16.56 | 22.24 | 38.77 | 0.80× | 0.60× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_coord` | 83.2 | 11.98 | 11.51 | 16.48 | 19.01 | 24.81 | 0.78× | 0.59× |
+| 1. Pure KNN (k=10, ef=100) | `es_shard` | 123.2 | 8.07 | 7.51 | 11.46 | 14.88 | 32.62 | - | 0.73× |
+| 1. Pure KNN (k=10, ef=100) | `es_matched_shard` | 167.8 | 5.91 | 5.67 | 7.72 | 9.47 | 20.71 | 1.36× | - |
+| 1. Pure KNN (k=10, ef=100) | `redis_shard` | 166.7 | 5.94 | 5.72 | 8.44 | 10.62 | 11.94 | 1.35× | 0.99× |
+| 1. Pure KNN (k=10, ef=100) | `qdrant_shard` | 20.3 | 49.23 | 48.81 | 52.65 | 55.21 | 56.16 | 0.16× | 0.12× |
+| 1. Pure KNN (k=10, ef=100) | `milvus_shard` | 92.5 | 10.77 | 10.12 | 15.17 | 18.18 | 23.47 | 0.75× | 0.55× |
+| 1. Pure KNN (k=10, ef=100) | `vespa_shard` | 83.7 | 11.91 | 11.40 | 16.70 | 19.02 | 19.72 | 0.68× | 0.50× |
+| 2. High-K KNN (k=100, ef=100) | `es_coord` | 135.5 | 7.34 | 7.14 | 10.04 | 11.82 | 12.10 | - | 0.84× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_coord` | 161.3 | 6.15 | 5.80 | 7.69 | 11.63 | 16.78 | 1.19× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_coord` | 171.4 | 5.81 | 5.47 | 8.05 | 8.79 | 11.65 | 1.27× | 1.06× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_coord` | 97.5 | 10.23 | 8.34 | 14.44 | 49.05 | 50.38 | 0.72× | 0.60× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_coord` | 90.0 | 11.08 | 10.30 | 16.42 | 19.31 | 29.88 | 0.66× | 0.56× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_coord` | 88.0 | 11.32 | 10.73 | 15.71 | 19.18 | 20.79 | 0.65× | 0.55× |
+| 2. High-K KNN (k=100, ef=100) | `es_shard` | 151.1 | 6.58 | 6.02 | 9.19 | 11.49 | 15.98 | - | 0.80× |
+| 2. High-K KNN (k=100, ef=100) | `es_matched_shard` | 188.9 | 5.25 | 5.08 | 6.62 | 7.81 | 8.40 | 1.25× | - |
+| 2. High-K KNN (k=100, ef=100) | `redis_shard` | 163.1 | 6.11 | 5.43 | 9.82 | 11.56 | 12.32 | 1.08× | 0.86× |
+| 2. High-K KNN (k=100, ef=100) | `qdrant_shard` | 113.3 | 8.79 | 7.97 | 11.67 | 15.26 | 50.69 | 0.75× | 0.60× |
+| 2. High-K KNN (k=100, ef=100) | `milvus_shard` | 97.1 | 10.27 | 9.44 | 15.56 | 20.08 | 20.82 | 0.64× | 0.51× |
+| 2. High-K KNN (k=100, ef=100) | `vespa_shard` | 88.3 | 11.29 | 9.83 | 16.06 | 21.55 | 90.01 | 0.58× | 0.47× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_coord` | 170.5 | 5.83 | 5.39 | 9.40 | 10.51 | 11.27 | - | 1.02× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_coord` | 166.4 | 5.97 | 5.41 | 8.80 | 10.61 | 41.59 | 0.98× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_coord` | 95.2 | 10.47 | 10.03 | 14.54 | 16.40 | 20.46 | 0.56× | 0.57× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_coord` | 45.7 | 21.86 | 9.60 | 48.36 | 50.45 | 54.53 | 0.27× | 0.27× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_coord` | 103.1 | 9.67 | 8.76 | 12.93 | 15.13 | 89.98 | 0.60× | 0.62× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_coord` | 73.6 | 13.56 | 12.93 | 18.27 | 20.58 | 25.39 | 0.43× | 0.44× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_shard` | 183.6 | 5.41 | 5.15 | 8.11 | 8.82 | 12.04 | - | 0.85× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `es_matched_shard` | 215.8 | 4.60 | 4.27 | 6.95 | 9.39 | 9.74 | 1.18× | - |
+| 3. Filtered 1% (cat+stock+price, k=10) | `redis_shard` | 90.4 | 11.04 | 10.34 | 15.62 | 17.98 | 19.89 | 0.49× | 0.42× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `qdrant_shard` | 20.7 | 48.34 | 48.38 | 51.41 | 53.78 | 55.41 | 0.11× | 0.10× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `milvus_shard` | 48.4 | 20.62 | 12.00 | 34.90 | 191.61 | 414.46 | 0.26× | 0.22× |
+| 3. Filtered 1% (cat+stock+price, k=10) | `vespa_shard` | 88.8 | 11.23 | 10.51 | 16.01 | 17.75 | 22.59 | 0.48× | 0.41× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_coord` | 109.3 | 9.11 | 8.60 | 12.39 | 15.49 | 41.26 | - | 0.75× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_coord` | 146.5 | 6.79 | 6.46 | 8.73 | 11.89 | 21.52 | 1.34× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_coord` | 129.9 | 7.68 | 6.41 | 12.14 | 16.74 | 85.47 | 1.19× | 0.89× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_coord` | 98.8 | 10.08 | 9.06 | 14.59 | 16.88 | 63.20 | 0.90× | 0.67× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_coord` | 82.2 | 12.13 | 10.38 | 20.79 | 28.91 | 45.73 | 0.75× | 0.56× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_coord` | 92.8 | 10.75 | 10.03 | 15.04 | 16.99 | 19.30 | 0.85× | 0.63× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_shard` | 126.3 | 7.88 | 7.37 | 11.08 | 12.82 | 13.49 | - | 0.72× |
+| 4. Hybrid (BM25+KNN, k=100) | `es_matched_shard` | 175.7 | 5.66 | 5.55 | 6.54 | 7.81 | 9.28 | 1.39× | - |
+| 4. Hybrid (BM25+KNN, k=100) | `redis_shard` | 164.1 | 6.08 | 5.43 | 9.61 | 11.12 | 12.65 | 1.30× | 0.93× |
+| 4. Hybrid (BM25+KNN, k=100) | `qdrant_shard` | 108.6 | 9.16 | 8.04 | 12.13 | 16.82 | 78.69 | 0.86× | 0.62× |
+| 4. Hybrid (BM25+KNN, k=100) | `milvus_shard` | 103.4 | 9.64 | 8.63 | 13.61 | 26.57 | 40.82 | 0.82× | 0.59× |
+| 4. Hybrid (BM25+KNN, k=100) | `vespa_shard` | 98.0 | 10.17 | 9.41 | 14.61 | 17.90 | 18.76 | 0.78× | 0.56× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_coord` | 98.4 | 10.13 | 9.55 | 13.73 | 17.67 | 34.77 | - | 0.79× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_coord` | 124.4 | 8.00 | 7.84 | 9.04 | 10.26 | 23.18 | 1.26× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_coord` | 104.2 | 9.57 | 8.84 | 13.57 | 15.76 | 84.40 | 1.06× | 0.84× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_coord` | 83.3 | 11.96 | 11.41 | 14.97 | 17.62 | 70.80 | 0.85× | 0.67× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_coord` | 82.4 | 12.11 | 11.49 | 16.75 | 21.15 | 32.52 | 0.84× | 0.66× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_coord` | 77.7 | 12.84 | 12.64 | 16.83 | 19.46 | 25.20 | 0.79× | 0.62× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_shard` | 117.4 | 8.48 | 7.67 | 12.92 | 14.48 | 17.30 | - | 0.82× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `es_matched_shard` | 142.5 | 6.98 | 6.76 | 7.94 | 9.49 | 21.69 | 1.21× | - |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `redis_shard` | 117.4 | 8.49 | 7.40 | 12.10 | 15.31 | 104.28 | 1.00× | 0.82× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `qdrant_shard` | 91.8 | 10.85 | 10.18 | 15.74 | 18.98 | 49.96 | 0.78× | 0.64× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `milvus_shard` | 85.5 | 11.66 | 10.41 | 17.92 | 23.04 | 73.42 | 0.73× | 0.60× |
+| 5. Hybrid Full (BM25+KNN+Aggs+Rescore, k=100) | `vespa_shard` | 86.1 | 11.57 | 11.17 | 15.07 | 19.28 | 21.04 | 0.73× | 0.60× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_coord` | 68.7 | 14.54 | 13.47 | 22.30 | 28.45 | 28.67 | - | 0.69× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_coord` | 99.8 | 9.99 | 9.59 | 14.05 | 18.00 | 19.80 | 1.45× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_coord` | 104.2 | 9.55 | 8.47 | 14.90 | 24.58 | 58.97 | 1.52× | 1.04× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_coord` | 63.2 | 15.77 | 14.52 | 23.91 | 31.70 | 79.15 | 0.92× | 0.63× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_coord` | 50.1 | 19.91 | 17.61 | 33.20 | 66.22 | 78.82 | 0.73× | 0.50× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_coord` | 72.9 | 13.70 | 12.67 | 20.53 | 27.19 | 39.12 | 1.06× | 0.73× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_shard` | 94.3 | 10.58 | 9.93 | 15.49 | 19.75 | 20.37 | - | 0.74× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `es_matched_shard` | 126.7 | 7.87 | 7.59 | 10.39 | 11.78 | 12.58 | 1.34× | - |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `redis_shard` | 113.2 | 8.80 | 7.92 | 13.38 | 18.63 | 62.54 | 1.20× | 0.89× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `qdrant_shard` | 64.0 | 15.58 | 14.26 | 23.84 | 30.93 | 66.81 | 0.68× | 0.50× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `milvus_shard` | 54.4 | 18.35 | 17.08 | 28.02 | 34.23 | 35.77 | 0.58× | 0.43× |
+| 6. Live Traffic (Hybrid Full + target 60 writes/s) | `vespa_shard` | 83.8 | 11.90 | 11.12 | 18.80 | 22.77 | 23.00 | 0.89× | 0.66× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_coord` | 45.2 | 22.06 | 21.65 | 26.74 | 28.36 | 36.62 | - | 0.63× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `es_matched_coord` | 71.4 | 13.96 | 13.38 | 18.45 | 20.85 | 46.35 | 1.58× | - |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `redis_coord` | 37.7 | 26.49 | 25.82 | 32.20 | 40.26 | 43.49 | 0.83× | 0.53× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `qdrant_coord` | 32.6 | 30.65 | 30.10 | 37.48 | 42.85 | 72.67 | 0.72× | 0.46× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `milvus_coord` | 24.8 | 40.26 | 37.53 | 54.80 | 78.44 | 86.09 | 0.55× | 0.35× |
+| 7. Heavy Hybrid 10s (k=1000, 10% filter, rescore=1000, size=20) | `vespa_coord` | 28.1 | 35.51 | 34.14 | 46.05 | 53.38 | 116.79 | 0.62× | 0.39× |
 
 ---
 

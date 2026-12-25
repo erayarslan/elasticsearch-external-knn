@@ -38,112 +38,112 @@
   <line x1="72.0" y1="388.0" x2="798.0" y2="388.0" stroke="#94a3b8" stroke-width="1"/>
   <text x="64.0" y="392.0" text-anchor="end" class="tick">0</text>
   <line x1="72.0" y1="330.5" x2="798.0" y2="330.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="334.5" text-anchor="end" class="tick">250</text>
+  <text x="64.0" y="334.5" text-anchor="end" class="tick">300</text>
   <line x1="72.0" y1="273.0" x2="798.0" y2="273.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="277.0" text-anchor="end" class="tick">500</text>
+  <text x="64.0" y="277.0" text-anchor="end" class="tick">600</text>
   <line x1="72.0" y1="215.5" x2="798.0" y2="215.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="219.5" text-anchor="end" class="tick">750</text>
+  <text x="64.0" y="219.5" text-anchor="end" class="tick">900</text>
   <line x1="72.0" y1="158.0" x2="798.0" y2="158.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="162.0" text-anchor="end" class="tick">1000</text>
+  <text x="64.0" y="162.0" text-anchor="end" class="tick">1200</text>
   <text x="36.0" y="273.0" text-anchor="middle" transform="rotate(-90 36.0 273.0)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
   <text x="123.9" y="406.0" text-anchor="middle" class="cat">Pure KNN</text>
   <text x="123.9" y="419.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="76.7" y="369.2" width="14.1" height="18.8" rx="2" fill="#1e293b"/>
-  <text x="83.7" y="365.2" text-anchor="middle" class="val">82</text>
-  <rect x="92.7" y="375.7" width="14.1" height="12.3" rx="2" fill="#64748b"/>
-  <text x="99.8" y="356.7" text-anchor="middle" class="val">53</text>
-  <rect x="108.8" y="381.5" width="14.1" height="6.5" rx="2" fill="#dc2626"/>
-  <text x="115.8" y="377.5" text-anchor="middle" class="val">28</text>
-  <rect x="124.9" y="376.9" width="14.1" height="11.1" rx="2" fill="#2563eb"/>
-  <text x="131.9" y="364.4" text-anchor="middle" class="val">48</text>
-  <rect x="140.9" y="374.0" width="14.1" height="14.0" rx="2" fill="#f59e0b"/>
-  <text x="148.0" y="355.9" text-anchor="middle" class="val">61</text>
-  <rect x="157.0" y="378.2" width="14.1" height="9.8" rx="2" fill="#059669"/>
-  <text x="164.0" y="374.2" text-anchor="middle" class="val">42</text>
+  <rect x="76.7" y="372.8" width="14.1" height="15.2" rx="2" fill="#1e293b"/>
+  <text x="83.7" y="368.8" text-anchor="middle" class="val">79</text>
+  <rect x="92.7" y="376.8" width="14.1" height="11.2" rx="2" fill="#64748b"/>
+  <text x="99.8" y="360.3" text-anchor="middle" class="val">58</text>
+  <rect x="108.8" y="382.0" width="14.1" height="6.0" rx="2" fill="#dc2626"/>
+  <text x="115.8" y="378.0" text-anchor="middle" class="val">31</text>
+  <rect x="124.9" y="377.4" width="14.1" height="10.6" rx="2" fill="#2563eb"/>
+  <text x="131.9" y="364.9" text-anchor="middle" class="val">55</text>
+  <rect x="140.9" y="375.7" width="14.1" height="12.3" rx="2" fill="#f59e0b"/>
+  <text x="148.0" y="356.4" text-anchor="middle" class="val">64</text>
+  <rect x="157.0" y="379.5" width="14.1" height="8.5" rx="2" fill="#059669"/>
+  <text x="164.0" y="375.5" text-anchor="middle" class="val">45</text>
   <text x="227.6" y="406.0" text-anchor="middle" class="cat">High-K</text>
   <text x="227.6" y="419.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="180.4" y="371.6" width="14.1" height="16.4" rx="2" fill="#1e293b"/>
-  <text x="187.4" y="367.6" text-anchor="middle" class="val">71</text>
-  <rect x="196.4" y="376.9" width="14.1" height="11.1" rx="2" fill="#64748b"/>
-  <text x="203.5" y="359.1" text-anchor="middle" class="val">48</text>
-  <rect x="212.5" y="381.4" width="14.1" height="6.6" rx="2" fill="#dc2626"/>
-  <text x="219.5" y="377.4" text-anchor="middle" class="val">29</text>
-  <rect x="228.6" y="377.9" width="14.1" height="10.1" rx="2" fill="#2563eb"/>
-  <text x="235.6" y="365.4" text-anchor="middle" class="val">44</text>
-  <rect x="244.6" y="375.0" width="14.1" height="13.0" rx="2" fill="#f59e0b"/>
-  <text x="251.7" y="356.9" text-anchor="middle" class="val">57</text>
-  <rect x="260.7" y="378.9" width="14.1" height="9.1" rx="2" fill="#059669"/>
-  <text x="267.7" y="374.9" text-anchor="middle" class="val">40</text>
+  <rect x="180.4" y="373.3" width="14.1" height="14.7" rx="2" fill="#1e293b"/>
+  <text x="187.4" y="369.3" text-anchor="middle" class="val">77</text>
+  <rect x="196.4" y="378.1" width="14.1" height="9.9" rx="2" fill="#64748b"/>
+  <text x="203.5" y="360.8" text-anchor="middle" class="val">51</text>
+  <rect x="212.5" y="383.0" width="14.1" height="5.0" rx="2" fill="#dc2626"/>
+  <text x="219.5" y="379.0" text-anchor="middle" class="val">26</text>
+  <rect x="228.6" y="379.1" width="14.1" height="8.9" rx="2" fill="#2563eb"/>
+  <text x="235.6" y="366.6" text-anchor="middle" class="val">46</text>
+  <rect x="244.6" y="375.6" width="14.1" height="12.4" rx="2" fill="#f59e0b"/>
+  <text x="251.7" y="358.1" text-anchor="middle" class="val">65</text>
+  <rect x="260.7" y="380.5" width="14.1" height="7.5" rx="2" fill="#059669"/>
+  <text x="267.7" y="376.5" text-anchor="middle" class="val">39</text>
   <text x="331.3" y="406.0" text-anchor="middle" class="cat">Filtered 1%</text>
   <text x="331.3" y="419.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
-  <rect x="284.1" y="377.2" width="14.1" height="10.8" rx="2" fill="#1e293b"/>
-  <text x="291.1" y="373.2" text-anchor="middle" class="val">47</text>
-  <rect x="300.2" y="382.0" width="14.1" height="6.0" rx="2" fill="#64748b"/>
-  <text x="307.2" y="364.7" text-anchor="middle" class="val">26</text>
-  <rect x="316.2" y="369.8" width="14.1" height="18.2" rx="2" fill="#dc2626"/>
-  <text x="323.3" y="356.2" text-anchor="middle" class="val">79</text>
-  <rect x="332.3" y="380.7" width="14.1" height="7.3" rx="2" fill="#2563eb"/>
-  <text x="339.3" y="376.7" text-anchor="middle" class="val">32</text>
-  <rect x="348.3" y="377.7" width="14.1" height="10.3" rx="2" fill="#f59e0b"/>
-  <text x="355.4" y="365.2" text-anchor="middle" class="val">45</text>
-  <rect x="364.4" y="378.4" width="14.1" height="9.6" rx="2" fill="#059669"/>
-  <text x="371.4" y="374.4" text-anchor="middle" class="val">42</text>
+  <rect x="284.1" y="377.6" width="14.1" height="10.4" rx="2" fill="#1e293b"/>
+  <text x="291.1" y="373.6" text-anchor="middle" class="val">54</text>
+  <rect x="300.2" y="382.9" width="14.1" height="5.1" rx="2" fill="#64748b"/>
+  <text x="307.2" y="365.1" text-anchor="middle" class="val">27</text>
+  <rect x="316.2" y="372.9" width="14.1" height="15.1" rx="2" fill="#dc2626"/>
+  <text x="323.3" y="356.6" text-anchor="middle" class="val">79</text>
+  <rect x="332.3" y="380.9" width="14.1" height="7.1" rx="2" fill="#2563eb"/>
+  <text x="339.3" y="376.9" text-anchor="middle" class="val">37</text>
+  <rect x="348.3" y="378.2" width="14.1" height="9.8" rx="2" fill="#f59e0b"/>
+  <text x="355.4" y="365.7" text-anchor="middle" class="val">51</text>
+  <rect x="364.4" y="378.7" width="14.1" height="9.3" rx="2" fill="#059669"/>
+  <text x="371.4" y="374.7" text-anchor="middle" class="val">49</text>
   <text x="435.0" y="406.0" text-anchor="middle" class="cat">Hybrid</text>
   <text x="435.0" y="419.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="387.8" y="368.1" width="14.1" height="19.9" rx="2" fill="#1e293b"/>
-  <text x="394.8" y="364.1" text-anchor="middle" class="val">87</text>
-  <rect x="403.9" y="373.9" width="14.1" height="14.1" rx="2" fill="#64748b"/>
-  <text x="410.9" y="355.6" text-anchor="middle" class="val">61</text>
-  <rect x="419.9" y="381.3" width="14.1" height="6.7" rx="2" fill="#dc2626"/>
-  <text x="427.0" y="377.3" text-anchor="middle" class="val">29</text>
-  <rect x="436.0" y="376.9" width="14.1" height="11.1" rx="2" fill="#2563eb"/>
-  <text x="443.0" y="364.4" text-anchor="middle" class="val">48</text>
-  <rect x="452.1" y="373.4" width="14.1" height="14.6" rx="2" fill="#f59e0b"/>
-  <text x="459.1" y="355.9" text-anchor="middle" class="val">64</text>
-  <rect x="468.1" y="378.8" width="14.1" height="9.2" rx="2" fill="#059669"/>
-  <text x="475.2" y="374.8" text-anchor="middle" class="val">40</text>
+  <rect x="387.8" y="371.9" width="14.1" height="16.1" rx="2" fill="#1e293b"/>
+  <text x="394.8" y="367.9" text-anchor="middle" class="val">84</text>
+  <rect x="403.9" y="376.0" width="14.1" height="12.0" rx="2" fill="#64748b"/>
+  <text x="410.9" y="359.4" text-anchor="middle" class="val">63</text>
+  <rect x="419.9" y="381.2" width="14.1" height="6.8" rx="2" fill="#dc2626"/>
+  <text x="427.0" y="377.2" text-anchor="middle" class="val">35</text>
+  <rect x="436.0" y="378.6" width="14.1" height="9.4" rx="2" fill="#2563eb"/>
+  <text x="443.0" y="366.1" text-anchor="middle" class="val">49</text>
+  <rect x="452.1" y="375.2" width="14.1" height="12.8" rx="2" fill="#f59e0b"/>
+  <text x="459.1" y="357.6" text-anchor="middle" class="val">67</text>
+  <rect x="468.1" y="379.5" width="14.1" height="8.5" rx="2" fill="#059669"/>
+  <text x="475.2" y="375.5" text-anchor="middle" class="val">44</text>
   <text x="538.7" y="406.0" text-anchor="middle" class="cat">Hybrid Full</text>
   <text x="538.7" y="419.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="491.5" y="362.3" width="14.1" height="25.7" rx="2" fill="#1e293b"/>
-  <text x="498.6" y="358.3" text-anchor="middle" class="val">112</text>
-  <rect x="507.6" y="371.2" width="14.1" height="16.8" rx="2" fill="#64748b"/>
-  <text x="514.6" y="367.2" text-anchor="middle" class="val">73</text>
-  <rect x="523.7" y="375.7" width="14.1" height="12.3" rx="2" fill="#dc2626"/>
-  <text x="530.7" y="358.7" text-anchor="middle" class="val">53</text>
-  <rect x="539.7" y="373.0" width="14.1" height="15.0" rx="2" fill="#2563eb"/>
-  <text x="546.7" y="369.0" text-anchor="middle" class="val">65</text>
-  <rect x="555.8" y="369.8" width="14.1" height="18.2" rx="2" fill="#f59e0b"/>
-  <text x="562.8" y="357.3" text-anchor="middle" class="val">79</text>
-  <rect x="571.8" y="374.7" width="14.1" height="13.3" rx="2" fill="#059669"/>
-  <text x="578.9" y="370.7" text-anchor="middle" class="val">58</text>
+  <rect x="491.5" y="366.5" width="14.1" height="21.5" rx="2" fill="#1e293b"/>
+  <text x="498.6" y="362.5" text-anchor="middle" class="val">112</text>
+  <rect x="507.6" y="372.6" width="14.1" height="15.4" rx="2" fill="#64748b"/>
+  <text x="514.6" y="354.0" text-anchor="middle" class="val">80</text>
+  <rect x="523.7" y="376.7" width="14.1" height="11.3" rx="2" fill="#dc2626"/>
+  <text x="530.7" y="372.7" text-anchor="middle" class="val">59</text>
+  <rect x="539.7" y="374.6" width="14.1" height="13.4" rx="2" fill="#2563eb"/>
+  <text x="546.7" y="362.1" text-anchor="middle" class="val">70</text>
+  <rect x="555.8" y="372.8" width="14.1" height="15.2" rx="2" fill="#f59e0b"/>
+  <text x="562.8" y="353.6" text-anchor="middle" class="val">79</text>
+  <rect x="571.8" y="374.9" width="14.1" height="13.1" rx="2" fill="#059669"/>
+  <text x="578.9" y="370.9" text-anchor="middle" class="val">68</text>
   <text x="642.4" y="406.0" text-anchor="middle" class="cat">Live Traffic</text>
   <text x="642.4" y="419.0" text-anchor="middle" class="cat-sub">Full+Writes</text>
-  <rect x="595.2" y="359.9" width="14.1" height="28.1" rx="2" fill="#1e293b"/>
-  <text x="602.3" y="355.9" text-anchor="middle" class="val">122</text>
-  <rect x="611.3" y="369.7" width="14.1" height="18.3" rx="2" fill="#64748b"/>
-  <text x="618.3" y="365.7" text-anchor="middle" class="val">80</text>
-  <rect x="627.4" y="374.5" width="14.1" height="13.5" rx="2" fill="#dc2626"/>
-  <text x="634.4" y="357.2" text-anchor="middle" class="val">59</text>
-  <rect x="643.4" y="368.2" width="14.1" height="19.8" rx="2" fill="#2563eb"/>
-  <text x="650.5" y="348.7" text-anchor="middle" class="val">86</text>
-  <rect x="659.5" y="361.0" width="14.1" height="27.0" rx="2" fill="#f59e0b"/>
-  <text x="666.5" y="357.0" text-anchor="middle" class="val">117</text>
-  <rect x="675.6" y="368.8" width="14.1" height="19.2" rx="2" fill="#059669"/>
-  <text x="682.6" y="364.8" text-anchor="middle" class="val">83</text>
+  <rect x="595.2" y="364.0" width="14.1" height="24.0" rx="2" fill="#1e293b"/>
+  <text x="602.3" y="360.0" text-anchor="middle" class="val">125</text>
+  <rect x="611.3" y="372.4" width="14.1" height="15.6" rx="2" fill="#64748b"/>
+  <text x="618.3" y="368.4" text-anchor="middle" class="val">81</text>
+  <rect x="627.4" y="375.8" width="14.1" height="12.2" rx="2" fill="#dc2626"/>
+  <text x="634.4" y="359.9" text-anchor="middle" class="val">63</text>
+  <rect x="643.4" y="369.2" width="14.1" height="18.8" rx="2" fill="#2563eb"/>
+  <text x="650.5" y="351.4" text-anchor="middle" class="val">98</text>
+  <rect x="659.5" y="361.7" width="14.1" height="26.3" rx="2" fill="#f59e0b"/>
+  <text x="666.5" y="342.9" text-anchor="middle" class="val">137</text>
+  <rect x="675.6" y="374.0" width="14.1" height="14.0" rx="2" fill="#059669"/>
+  <text x="682.6" y="370.0" text-anchor="middle" class="val">73</text>
   <text x="746.1" y="406.0" text-anchor="middle" class="cat">Heavy 10s</text>
   <text x="746.1" y="419.0" text-anchor="middle" class="cat-sub">k=1000, 10s</text>
-  <rect x="699.0" y="324.4" width="14.1" height="63.6" rx="2" fill="#1e293b"/>
-  <text x="706.0" y="320.4" text-anchor="middle" class="val">277</text>
-  <rect x="715.0" y="353.6" width="14.1" height="34.4" rx="2" fill="#64748b"/>
-  <text x="722.0" y="349.6" text-anchor="middle" class="val">150</text>
-  <rect x="731.1" y="347.2" width="14.1" height="40.8" rx="2" fill="#dc2626"/>
-  <text x="738.1" y="334.7" text-anchor="middle" class="val">178</text>
-  <rect x="747.1" y="349.0" width="14.1" height="39.0" rx="2" fill="#2563eb"/>
-  <text x="754.2" y="345.0" text-anchor="middle" class="val">169</text>
-  <rect x="763.2" y="200.6" width="14.1" height="187.4" rx="2" fill="#f59e0b"/>
-  <text x="770.2" y="196.6" text-anchor="middle" class="val">815</text>
-  <rect x="779.3" y="337.3" width="14.1" height="50.7" rx="2" fill="#059669"/>
-  <text x="786.3" y="333.3" text-anchor="middle" class="val">220</text>
+  <rect x="699.0" y="331.3" width="14.1" height="56.7" rx="2" fill="#1e293b"/>
+  <text x="706.0" y="327.3" text-anchor="middle" class="val">296</text>
+  <rect x="715.0" y="358.6" width="14.1" height="29.4" rx="2" fill="#64748b"/>
+  <text x="722.0" y="354.6" text-anchor="middle" class="val">153</text>
+  <rect x="731.1" y="353.0" width="14.1" height="35.0" rx="2" fill="#dc2626"/>
+  <text x="738.1" y="340.5" text-anchor="middle" class="val">183</text>
+  <rect x="747.1" y="352.4" width="14.1" height="35.6" rx="2" fill="#2563eb"/>
+  <text x="754.2" y="348.4" text-anchor="middle" class="val">186</text>
+  <rect x="763.2" y="218.7" width="14.1" height="169.3" rx="2" fill="#f59e0b"/>
+  <text x="770.2" y="214.7" text-anchor="middle" class="val">883</text>
+  <rect x="779.3" y="338.6" width="14.1" height="49.4" rx="2" fill="#059669"/>
+  <text x="786.3" y="334.6" text-anchor="middle" class="val">258</text>
   <rect x="830" y="96" width="710" height="342" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
   <text x="848" y="122" class="panel-title">Shard Mode — Median Latency p50 (Concurrency 32)</text>
   <text x="848" y="139" class="panel-sub">Blocking shard RPC competes for ES search pool (4 threads/node at 2 CPU/node) · independent 0–200 ms scale</text>
@@ -160,297 +160,297 @@
   <text x="846.0" y="273.0" text-anchor="middle" transform="rotate(-90 846.0 273.0)" class="axis-label">p50 Latency (ms) — Lower is Better</text>
   <text x="935.8" y="406.0" text-anchor="middle" class="cat">Pure KNN</text>
   <text x="935.8" y="419.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="886.8" y="300.2" width="14.7" height="87.8" rx="2" fill="#1e293b"/>
-  <text x="894.2" y="296.2" text-anchor="middle" class="val">76</text>
-  <rect x="903.5" y="328.9" width="14.7" height="59.1" rx="2" fill="#64748b"/>
-  <text x="910.8" y="324.9" text-anchor="middle" class="val">51</text>
-  <rect x="920.2" y="350.9" width="14.7" height="37.1" rx="2" fill="#dc2626"/>
-  <text x="927.5" y="346.9" text-anchor="middle" class="val">32</text>
-  <rect x="936.8" y="305.5" width="14.7" height="82.5" rx="2" fill="#2563eb"/>
-  <text x="944.2" y="301.5" text-anchor="middle" class="val">72</text>
-  <rect x="953.5" y="286.5" width="14.7" height="101.5" rx="2" fill="#f59e0b"/>
-  <text x="960.8" y="282.5" text-anchor="middle" class="val">88</text>
-  <rect x="970.2" y="285.4" width="14.7" height="102.6" rx="2" fill="#059669"/>
-  <text x="977.5" y="272.9" text-anchor="middle" class="val">89</text>
+  <rect x="886.8" y="294.5" width="14.7" height="93.5" rx="2" fill="#1e293b"/>
+  <text x="894.2" y="290.5" text-anchor="middle" class="val">81</text>
+  <rect x="903.5" y="324.7" width="14.7" height="63.3" rx="2" fill="#64748b"/>
+  <text x="910.8" y="320.7" text-anchor="middle" class="val">55</text>
+  <rect x="920.2" y="348.4" width="14.7" height="39.6" rx="2" fill="#dc2626"/>
+  <text x="927.5" y="344.4" text-anchor="middle" class="val">34</text>
+  <rect x="936.8" y="300.2" width="14.7" height="87.8" rx="2" fill="#2563eb"/>
+  <text x="944.2" y="296.2" text-anchor="middle" class="val">76</text>
+  <rect x="953.5" y="293.7" width="14.7" height="94.3" rx="2" fill="#f59e0b"/>
+  <text x="960.8" y="281.2" text-anchor="middle" class="val">82</text>
+  <rect x="970.2" y="278.9" width="14.7" height="109.1" rx="2" fill="#059669"/>
+  <text x="977.5" y="266.4" text-anchor="middle" class="val">95</text>
   <text x="1043.5" y="406.0" text-anchor="middle" class="cat">High-K</text>
   <text x="1043.5" y="419.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="994.5" y="309.1" width="14.7" height="78.9" rx="2" fill="#1e293b"/>
-  <text x="1001.8" y="305.1" text-anchor="middle" class="val">69</text>
-  <rect x="1011.2" y="334.2" width="14.7" height="53.8" rx="2" fill="#64748b"/>
-  <text x="1018.5" y="330.2" text-anchor="middle" class="val">47</text>
-  <rect x="1027.8" y="341.9" width="14.7" height="46.1" rx="2" fill="#dc2626"/>
-  <text x="1035.2" y="337.9" text-anchor="middle" class="val">40</text>
-  <rect x="1044.5" y="309.4" width="14.7" height="78.6" rx="2" fill="#2563eb"/>
-  <text x="1051.8" y="305.4" text-anchor="middle" class="val">68</text>
-  <rect x="1061.2" y="290.5" width="14.7" height="97.5" rx="2" fill="#f59e0b"/>
-  <text x="1068.5" y="286.5" text-anchor="middle" class="val">85</text>
-  <rect x="1077.8" y="295.7" width="14.7" height="92.3" rx="2" fill="#059669"/>
-  <text x="1085.2" y="278.0" text-anchor="middle" class="val">80</text>
+  <rect x="994.5" y="310.9" width="14.7" height="77.1" rx="2" fill="#1e293b"/>
+  <text x="1001.8" y="306.9" text-anchor="middle" class="val">67</text>
+  <rect x="1011.2" y="332.4" width="14.7" height="55.6" rx="2" fill="#64748b"/>
+  <text x="1018.5" y="328.4" text-anchor="middle" class="val">48</text>
+  <rect x="1027.8" y="343.8" width="14.7" height="44.2" rx="2" fill="#dc2626"/>
+  <text x="1035.2" y="339.8" text-anchor="middle" class="val">38</text>
+  <rect x="1044.5" y="306.6" width="14.7" height="81.4" rx="2" fill="#2563eb"/>
+  <text x="1051.8" y="302.6" text-anchor="middle" class="val">71</text>
+  <rect x="1061.2" y="282.8" width="14.7" height="105.2" rx="2" fill="#f59e0b"/>
+  <text x="1068.5" y="278.8" text-anchor="middle" class="val">92</text>
+  <rect x="1077.8" y="289.9" width="14.7" height="98.1" rx="2" fill="#059669"/>
+  <text x="1085.2" y="270.3" text-anchor="middle" class="val">85</text>
   <text x="1151.2" y="406.0" text-anchor="middle" class="cat">Filtered 1%</text>
   <text x="1151.2" y="419.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
-  <rect x="1102.2" y="336.0" width="14.7" height="52.0" rx="2" fill="#1e293b"/>
-  <text x="1109.5" y="332.0" text-anchor="middle" class="val">45</text>
-  <rect x="1118.8" y="358.7" width="14.7" height="29.3" rx="2" fill="#64748b"/>
-  <text x="1126.2" y="354.7" text-anchor="middle" class="val">25</text>
-  <rect x="1135.5" y="272.9" width="14.7" height="115.1" rx="2" fill="#dc2626"/>
-  <text x="1142.8" y="268.9" text-anchor="middle" class="val">100</text>
-  <rect x="1152.2" y="334.0" width="14.7" height="54.0" rx="2" fill="#2563eb"/>
-  <text x="1159.5" y="330.0" text-anchor="middle" class="val">47</text>
-  <rect x="1168.8" y="237.5" width="14.7" height="150.5" rx="2" fill="#f59e0b"/>
-  <text x="1176.2" y="233.5" text-anchor="middle" class="val">131</text>
-  <rect x="1185.5" y="284.3" width="14.7" height="103.7" rx="2" fill="#059669"/>
-  <text x="1192.8" y="280.3" text-anchor="middle" class="val">90</text>
+  <rect x="1102.2" y="346.1" width="14.7" height="41.9" rx="2" fill="#1e293b"/>
+  <text x="1109.5" y="342.1" text-anchor="middle" class="val">36</text>
+  <rect x="1118.8" y="359.5" width="14.7" height="28.5" rx="2" fill="#64748b"/>
+  <text x="1126.2" y="355.5" text-anchor="middle" class="val">25</text>
+  <rect x="1135.5" y="283.4" width="14.7" height="104.6" rx="2" fill="#dc2626"/>
+  <text x="1142.8" y="279.4" text-anchor="middle" class="val">91</text>
+  <rect x="1152.2" y="311.7" width="14.7" height="76.3" rx="2" fill="#2563eb"/>
+  <text x="1159.5" y="307.7" text-anchor="middle" class="val">66</text>
+  <rect x="1168.8" y="276.2" width="14.7" height="111.8" rx="2" fill="#f59e0b"/>
+  <text x="1176.2" y="272.2" text-anchor="middle" class="val">97</text>
+  <rect x="1185.5" y="281.8" width="14.7" height="106.2" rx="2" fill="#059669"/>
+  <text x="1192.8" y="263.7" text-anchor="middle" class="val">92</text>
   <text x="1258.8" y="406.0" text-anchor="middle" class="cat">Hybrid</text>
   <text x="1258.8" y="419.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="1209.8" y="294.9" width="14.7" height="93.1" rx="2" fill="#1e293b"/>
-  <text x="1217.2" y="290.9" text-anchor="middle" class="val">81</text>
-  <rect x="1226.5" y="325.3" width="14.7" height="62.7" rx="2" fill="#64748b"/>
-  <text x="1233.8" y="321.3" text-anchor="middle" class="val">55</text>
-  <rect x="1243.2" y="341.6" width="14.7" height="46.4" rx="2" fill="#dc2626"/>
-  <text x="1250.5" y="337.6" text-anchor="middle" class="val">40</text>
-  <rect x="1259.8" y="299.7" width="14.7" height="88.3" rx="2" fill="#2563eb"/>
-  <text x="1267.2" y="295.7" text-anchor="middle" class="val">77</text>
-  <rect x="1276.5" y="292.4" width="14.7" height="95.6" rx="2" fill="#f59e0b"/>
-  <text x="1283.8" y="279.9" text-anchor="middle" class="val">83</text>
-  <rect x="1293.2" y="290.2" width="14.7" height="97.8" rx="2" fill="#059669"/>
-  <text x="1300.5" y="271.4" text-anchor="middle" class="val">85</text>
+  <rect x="1209.8" y="293.3" width="14.7" height="94.7" rx="2" fill="#1e293b"/>
+  <text x="1217.2" y="289.3" text-anchor="middle" class="val">82</text>
+  <rect x="1226.5" y="324.5" width="14.7" height="63.5" rx="2" fill="#64748b"/>
+  <text x="1233.8" y="320.5" text-anchor="middle" class="val">55</text>
+  <rect x="1243.2" y="326.6" width="14.7" height="61.4" rx="2" fill="#dc2626"/>
+  <text x="1250.5" y="312.0" text-anchor="middle" class="val">53</text>
+  <rect x="1259.8" y="301.6" width="14.7" height="86.4" rx="2" fill="#2563eb"/>
+  <text x="1267.2" y="297.6" text-anchor="middle" class="val">75</text>
+  <rect x="1276.5" y="290.3" width="14.7" height="97.7" rx="2" fill="#f59e0b"/>
+  <text x="1283.8" y="286.3" text-anchor="middle" class="val">85</text>
+  <rect x="1293.2" y="275.7" width="14.7" height="112.3" rx="2" fill="#059669"/>
+  <text x="1300.5" y="271.7" text-anchor="middle" class="val">98</text>
   <text x="1366.5" y="406.0" text-anchor="middle" class="cat">Hybrid Full</text>
   <text x="1366.5" y="419.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="1317.5" y="276.3" width="14.7" height="111.7" rx="2" fill="#1e293b"/>
-  <text x="1324.8" y="272.3" text-anchor="middle" class="val">97</text>
-  <rect x="1334.2" y="315.3" width="14.7" height="72.7" rx="2" fill="#64748b"/>
-  <text x="1341.5" y="311.3" text-anchor="middle" class="val">63</text>
-  <rect x="1350.8" y="315.9" width="14.7" height="72.1" rx="2" fill="#dc2626"/>
-  <text x="1358.2" y="302.8" text-anchor="middle" class="val">63</text>
-  <rect x="1367.5" y="286.3" width="14.7" height="101.7" rx="2" fill="#2563eb"/>
-  <text x="1374.8" y="282.3" text-anchor="middle" class="val">88</text>
-  <rect x="1384.2" y="272.9" width="14.7" height="115.1" rx="2" fill="#f59e0b"/>
-  <text x="1391.5" y="268.9" text-anchor="middle" class="val">100</text>
-  <rect x="1400.8" y="279.4" width="14.7" height="108.6" rx="2" fill="#059669"/>
-  <text x="1408.2" y="260.4" text-anchor="middle" class="val">94</text>
+  <rect x="1317.5" y="262.8" width="14.7" height="125.2" rx="2" fill="#1e293b"/>
+  <text x="1324.8" y="258.8" text-anchor="middle" class="val">109</text>
+  <rect x="1334.2" y="310.2" width="14.7" height="77.8" rx="2" fill="#64748b"/>
+  <text x="1341.5" y="306.2" text-anchor="middle" class="val">68</text>
+  <rect x="1350.8" y="312.0" width="14.7" height="76.0" rx="2" fill="#dc2626"/>
+  <text x="1358.2" y="297.7" text-anchor="middle" class="val">66</text>
+  <rect x="1367.5" y="284.2" width="14.7" height="103.8" rx="2" fill="#2563eb"/>
+  <text x="1374.8" y="280.2" text-anchor="middle" class="val">90</text>
+  <rect x="1384.2" y="276.1" width="14.7" height="111.9" rx="2" fill="#f59e0b"/>
+  <text x="1391.5" y="272.1" text-anchor="middle" class="val">97</text>
+  <rect x="1400.8" y="270.5" width="14.7" height="117.5" rx="2" fill="#059669"/>
+  <text x="1408.2" y="258.0" text-anchor="middle" class="val">102</text>
   <text x="1474.2" y="406.0" text-anchor="middle" class="cat">Live Traffic</text>
   <text x="1474.2" y="419.0" text-anchor="middle" class="cat-sub">Full+Writes</text>
-  <rect x="1425.2" y="261.0" width="14.7" height="127.0" rx="2" fill="#1e293b"/>
-  <text x="1432.5" y="257.0" text-anchor="middle" class="val">110</text>
-  <rect x="1441.8" y="306.5" width="14.7" height="81.5" rx="2" fill="#64748b"/>
-  <text x="1449.2" y="302.5" text-anchor="middle" class="val">71</text>
-  <rect x="1458.5" y="301.2" width="14.7" height="86.8" rx="2" fill="#dc2626"/>
-  <text x="1465.8" y="288.7" text-anchor="middle" class="val">75</text>
-  <rect x="1475.2" y="234.3" width="14.7" height="153.7" rx="2" fill="#2563eb"/>
-  <text x="1482.5" y="230.3" text-anchor="middle" class="val">134</text>
-  <rect x="1491.8" y="217.7" width="14.7" height="170.3" rx="2" fill="#f59e0b"/>
-  <text x="1499.2" y="213.7" text-anchor="middle" class="val">148</text>
-  <rect x="1508.5" y="282.8" width="14.7" height="105.2" rx="2" fill="#059669"/>
-  <text x="1515.8" y="278.8" text-anchor="middle" class="val">91</text>
+  <rect x="1425.2" y="246.7" width="14.7" height="141.3" rx="2" fill="#1e293b"/>
+  <text x="1432.5" y="242.7" text-anchor="middle" class="val">123</text>
+  <rect x="1441.8" y="303.3" width="14.7" height="84.7" rx="2" fill="#64748b"/>
+  <text x="1449.2" y="299.3" text-anchor="middle" class="val">74</text>
+  <rect x="1458.5" y="306.7" width="14.7" height="81.3" rx="2" fill="#dc2626"/>
+  <text x="1465.8" y="290.8" text-anchor="middle" class="val">71</text>
+  <rect x="1475.2" y="235.2" width="14.7" height="152.8" rx="2" fill="#2563eb"/>
+  <text x="1482.5" y="231.2" text-anchor="middle" class="val">133</text>
+  <rect x="1491.8" y="212.6" width="14.7" height="175.4" rx="2" fill="#f59e0b"/>
+  <text x="1499.2" y="208.6" text-anchor="middle" class="val">153</text>
+  <rect x="1508.5" y="275.7" width="14.7" height="112.3" rx="2" fill="#059669"/>
+  <text x="1515.8" y="271.7" text-anchor="middle" class="val">98</text>
   <rect x="20" y="458" width="790" height="342" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
   <text x="38" y="484" class="panel-title">Coordinator Mode — Tail Latency p99 (Concurrency 32)</text>
-  <text x="38" y="501" class="panel-sub">Heavy 10s p99 — ES 12c (244ms) &amp; Qdrant (299ms) vs highest Milvus (1686ms)</text>
+  <text x="38" y="501" class="panel-sub">Heavy 10s p99 — ES 12c (248ms) &amp; Redis (327ms) vs highest Milvus (1091ms)</text>
   <line x1="72.0" y1="750.0" x2="798.0" y2="750.0" stroke="#94a3b8" stroke-width="1"/>
   <text x="64.0" y="754.0" text-anchor="end" class="tick">0</text>
   <line x1="72.0" y1="692.5" x2="798.0" y2="692.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="696.5" text-anchor="end" class="tick">500</text>
+  <text x="64.0" y="696.5" text-anchor="end" class="tick">350</text>
   <line x1="72.0" y1="635.0" x2="798.0" y2="635.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="639.0" text-anchor="end" class="tick">1000</text>
+  <text x="64.0" y="639.0" text-anchor="end" class="tick">700</text>
   <line x1="72.0" y1="577.5" x2="798.0" y2="577.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="581.5" text-anchor="end" class="tick">1500</text>
+  <text x="64.0" y="581.5" text-anchor="end" class="tick">1050</text>
   <line x1="72.0" y1="520.0" x2="798.0" y2="520.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="64.0" y="524.0" text-anchor="end" class="tick">2000</text>
+  <text x="64.0" y="524.0" text-anchor="end" class="tick">1400</text>
   <text x="36.0" y="635.0" text-anchor="middle" transform="rotate(-90 36.0 635.0)" class="axis-label">p99 Latency (ms) — Lower is Better</text>
   <text x="123.9" y="768.0" text-anchor="middle" class="cat">Pure KNN</text>
   <text x="123.9" y="781.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="76.7" y="734.2" width="14.1" height="15.8" rx="2" fill="#1e293b"/>
-  <text x="83.7" y="730.2" text-anchor="middle" class="val">137</text>
-  <rect x="92.7" y="739.3" width="14.1" height="10.7" rx="2" fill="#64748b"/>
-  <text x="99.8" y="721.7" text-anchor="middle" class="val">93</text>
-  <rect x="108.8" y="743.7" width="14.1" height="6.3" rx="2" fill="#dc2626"/>
-  <text x="115.8" y="739.7" text-anchor="middle" class="val">55</text>
-  <rect x="124.9" y="737.5" width="14.1" height="12.5" rx="2" fill="#2563eb"/>
-  <text x="131.9" y="725.0" text-anchor="middle" class="val">109</text>
-  <rect x="140.9" y="735.1" width="14.1" height="14.9" rx="2" fill="#f59e0b"/>
-  <text x="148.0" y="716.5" text-anchor="middle" class="val">130</text>
-  <rect x="157.0" y="741.5" width="14.1" height="8.5" rx="2" fill="#059669"/>
-  <text x="164.0" y="737.5" text-anchor="middle" class="val">74</text>
+  <rect x="76.7" y="728.2" width="14.1" height="21.8" rx="2" fill="#1e293b"/>
+  <text x="83.7" y="724.2" text-anchor="middle" class="val">133</text>
+  <rect x="92.7" y="735.6" width="14.1" height="14.4" rx="2" fill="#64748b"/>
+  <text x="99.8" y="715.7" text-anchor="middle" class="val">88</text>
+  <rect x="108.8" y="740.3" width="14.1" height="9.7" rx="2" fill="#dc2626"/>
+  <text x="115.8" y="736.3" text-anchor="middle" class="val">59</text>
+  <rect x="124.9" y="727.4" width="14.1" height="22.6" rx="2" fill="#2563eb"/>
+  <text x="131.9" y="723.4" text-anchor="middle" class="val">138</text>
+  <rect x="140.9" y="718.8" width="14.1" height="31.2" rx="2" fill="#f59e0b"/>
+  <text x="148.0" y="714.8" text-anchor="middle" class="val">190</text>
+  <rect x="157.0" y="731.8" width="14.1" height="18.2" rx="2" fill="#059669"/>
+  <text x="164.0" y="727.8" text-anchor="middle" class="val">111</text>
   <text x="227.6" y="768.0" text-anchor="middle" class="cat">High-K</text>
   <text x="227.6" y="781.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="180.4" y="736.6" width="14.1" height="13.4" rx="2" fill="#1e293b"/>
-  <text x="187.4" y="732.6" text-anchor="middle" class="val">117</text>
-  <rect x="196.4" y="741.2" width="14.1" height="8.8" rx="2" fill="#64748b"/>
-  <text x="203.5" y="724.1" text-anchor="middle" class="val">77</text>
-  <rect x="212.5" y="743.7" width="14.1" height="6.3" rx="2" fill="#dc2626"/>
-  <text x="219.5" y="739.7" text-anchor="middle" class="val">55</text>
-  <rect x="228.6" y="740.9" width="14.1" height="9.1" rx="2" fill="#2563eb"/>
-  <text x="235.6" y="728.4" text-anchor="middle" class="val">79</text>
-  <rect x="244.6" y="737.4" width="14.1" height="12.6" rx="2" fill="#f59e0b"/>
-  <text x="251.7" y="719.9" text-anchor="middle" class="val">110</text>
-  <rect x="260.7" y="740.1" width="14.1" height="9.9" rx="2" fill="#059669"/>
-  <text x="267.7" y="736.1" text-anchor="middle" class="val">86</text>
+  <rect x="180.4" y="728.9" width="14.1" height="21.1" rx="2" fill="#1e293b"/>
+  <text x="187.4" y="724.9" text-anchor="middle" class="val">128</text>
+  <rect x="196.4" y="736.1" width="14.1" height="13.9" rx="2" fill="#64748b"/>
+  <text x="203.5" y="716.4" text-anchor="middle" class="val">85</text>
+  <rect x="212.5" y="742.1" width="14.1" height="7.9" rx="2" fill="#dc2626"/>
+  <text x="219.5" y="738.1" text-anchor="middle" class="val">48</text>
+  <rect x="228.6" y="736.5" width="14.1" height="13.5" rx="2" fill="#2563eb"/>
+  <text x="235.6" y="724.0" text-anchor="middle" class="val">82</text>
+  <rect x="244.6" y="730.3" width="14.1" height="19.7" rx="2" fill="#f59e0b"/>
+  <text x="251.7" y="715.5" text-anchor="middle" class="val">120</text>
+  <rect x="260.7" y="738.0" width="14.1" height="12.0" rx="2" fill="#059669"/>
+  <text x="267.7" y="734.0" text-anchor="middle" class="val">73</text>
   <text x="331.3" y="768.0" text-anchor="middle" class="cat">Filtered 1%</text>
   <text x="331.3" y="781.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
-  <rect x="284.1" y="739.0" width="14.1" height="11.0" rx="2" fill="#1e293b"/>
-  <text x="291.1" y="735.0" text-anchor="middle" class="val">95</text>
-  <rect x="300.2" y="744.7" width="14.1" height="5.3" rx="2" fill="#64748b"/>
-  <text x="307.2" y="726.5" text-anchor="middle" class="val">46</text>
-  <rect x="316.2" y="737.3" width="14.1" height="12.7" rx="2" fill="#dc2626"/>
-  <text x="323.3" y="718.0" text-anchor="middle" class="val">110</text>
-  <rect x="332.3" y="743.6" width="14.1" height="6.4" rx="2" fill="#2563eb"/>
-  <text x="339.3" y="739.6" text-anchor="middle" class="val">56</text>
-  <rect x="348.3" y="741.0" width="14.1" height="9.0" rx="2" fill="#f59e0b"/>
-  <text x="355.4" y="728.5" text-anchor="middle" class="val">78</text>
-  <rect x="364.4" y="741.8" width="14.1" height="8.2" rx="2" fill="#059669"/>
-  <text x="371.4" y="737.8" text-anchor="middle" class="val">72</text>
+  <rect x="284.1" y="734.3" width="14.1" height="15.7" rx="2" fill="#1e293b"/>
+  <text x="291.1" y="730.3" text-anchor="middle" class="val">96</text>
+  <rect x="300.2" y="742.5" width="14.1" height="7.5" rx="2" fill="#64748b"/>
+  <text x="307.2" y="738.5" text-anchor="middle" class="val">45</text>
+  <rect x="316.2" y="729.4" width="14.1" height="20.6" rx="2" fill="#dc2626"/>
+  <text x="323.3" y="725.4" text-anchor="middle" class="val">125</text>
+  <rect x="332.3" y="739.7" width="14.1" height="10.3" rx="2" fill="#2563eb"/>
+  <text x="339.3" y="735.7" text-anchor="middle" class="val">63</text>
+  <rect x="348.3" y="734.1" width="14.1" height="15.9" rx="2" fill="#f59e0b"/>
+  <text x="355.4" y="721.6" text-anchor="middle" class="val">97</text>
+  <rect x="364.4" y="729.8" width="14.1" height="20.2" rx="2" fill="#059669"/>
+  <text x="371.4" y="713.1" text-anchor="middle" class="val">123</text>
   <text x="435.0" y="768.0" text-anchor="middle" class="cat">Hybrid</text>
   <text x="435.0" y="781.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="387.8" y="735.9" width="14.1" height="14.1" rx="2" fill="#1e293b"/>
-  <text x="394.8" y="731.9" text-anchor="middle" class="val">123</text>
-  <rect x="403.9" y="739.6" width="14.1" height="10.4" rx="2" fill="#64748b"/>
-  <text x="410.9" y="723.4" text-anchor="middle" class="val">91</text>
-  <rect x="419.9" y="744.4" width="14.1" height="5.6" rx="2" fill="#dc2626"/>
-  <text x="427.0" y="740.4" text-anchor="middle" class="val">49</text>
-  <rect x="436.0" y="739.3" width="14.1" height="10.7" rx="2" fill="#2563eb"/>
-  <text x="443.0" y="726.8" text-anchor="middle" class="val">93</text>
-  <rect x="452.1" y="735.0" width="14.1" height="15.0" rx="2" fill="#f59e0b"/>
-  <text x="459.1" y="718.3" text-anchor="middle" class="val">130</text>
-  <rect x="468.1" y="737.4" width="14.1" height="12.6" rx="2" fill="#059669"/>
-  <text x="475.2" y="733.4" text-anchor="middle" class="val">109</text>
+  <rect x="387.8" y="729.8" width="14.1" height="20.2" rx="2" fill="#1e293b"/>
+  <text x="394.8" y="725.8" text-anchor="middle" class="val">123</text>
+  <rect x="403.9" y="734.3" width="14.1" height="15.7" rx="2" fill="#64748b"/>
+  <text x="410.9" y="717.3" text-anchor="middle" class="val">95</text>
+  <rect x="419.9" y="727.4" width="14.1" height="22.6" rx="2" fill="#dc2626"/>
+  <text x="427.0" y="708.8" text-anchor="middle" class="val">138</text>
+  <rect x="436.0" y="733.8" width="14.1" height="16.2" rx="2" fill="#2563eb"/>
+  <text x="443.0" y="729.8" text-anchor="middle" class="val">98</text>
+  <rect x="452.1" y="730.0" width="14.1" height="20.0" rx="2" fill="#f59e0b"/>
+  <text x="459.1" y="717.5" text-anchor="middle" class="val">122</text>
+  <rect x="468.1" y="730.1" width="14.1" height="19.9" rx="2" fill="#059669"/>
+  <text x="475.2" y="726.1" text-anchor="middle" class="val">121</text>
   <text x="538.7" y="768.0" text-anchor="middle" class="cat">Hybrid Full</text>
   <text x="538.7" y="781.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="491.5" y="730.2" width="14.1" height="19.8" rx="2" fill="#1e293b"/>
-  <text x="498.6" y="726.2" text-anchor="middle" class="val">172</text>
-  <rect x="507.6" y="736.2" width="14.1" height="13.8" rx="2" fill="#64748b"/>
-  <text x="514.6" y="717.7" text-anchor="middle" class="val">120</text>
-  <rect x="523.7" y="736.1" width="14.1" height="13.9" rx="2" fill="#dc2626"/>
-  <text x="530.7" y="732.1" text-anchor="middle" class="val">121</text>
-  <rect x="539.7" y="731.3" width="14.1" height="18.7" rx="2" fill="#2563eb"/>
-  <text x="546.7" y="718.8" text-anchor="middle" class="val">163</text>
-  <rect x="555.8" y="733.1" width="14.1" height="16.9" rx="2" fill="#f59e0b"/>
-  <text x="562.8" y="729.1" text-anchor="middle" class="val">147</text>
-  <rect x="571.8" y="740.3" width="14.1" height="9.7" rx="2" fill="#059669"/>
-  <text x="578.9" y="720.6" text-anchor="middle" class="val">84</text>
+  <rect x="491.5" y="718.6" width="14.1" height="31.4" rx="2" fill="#1e293b"/>
+  <text x="498.6" y="714.6" text-anchor="middle" class="val">191</text>
+  <rect x="507.6" y="728.1" width="14.1" height="21.9" rx="2" fill="#64748b"/>
+  <text x="514.6" y="724.1" text-anchor="middle" class="val">134</text>
+  <rect x="523.7" y="729.2" width="14.1" height="20.8" rx="2" fill="#dc2626"/>
+  <text x="530.7" y="715.6" text-anchor="middle" class="val">127</text>
+  <rect x="539.7" y="728.7" width="14.1" height="21.3" rx="2" fill="#2563eb"/>
+  <text x="546.7" y="724.7" text-anchor="middle" class="val">130</text>
+  <rect x="555.8" y="726.1" width="14.1" height="23.9" rx="2" fill="#f59e0b"/>
+  <text x="562.8" y="713.6" text-anchor="middle" class="val">145</text>
+  <rect x="571.8" y="733.7" width="14.1" height="16.3" rx="2" fill="#059669"/>
+  <text x="578.9" y="729.7" text-anchor="middle" class="val">99</text>
   <text x="642.4" y="768.0" text-anchor="middle" class="cat">Live Traffic</text>
   <text x="642.4" y="781.0" text-anchor="middle" class="cat-sub">Full+Writes</text>
-  <rect x="595.2" y="725.2" width="14.1" height="24.8" rx="2" fill="#1e293b"/>
-  <text x="602.3" y="721.2" text-anchor="middle" class="val">215</text>
-  <rect x="611.3" y="733.9" width="14.1" height="16.1" rx="2" fill="#64748b"/>
-  <text x="618.3" y="729.9" text-anchor="middle" class="val">140</text>
-  <rect x="627.4" y="735.4" width="14.1" height="14.6" rx="2" fill="#dc2626"/>
-  <text x="634.4" y="721.4" text-anchor="middle" class="val">127</text>
-  <rect x="643.4" y="728.7" width="14.1" height="21.3" rx="2" fill="#2563eb"/>
-  <text x="650.5" y="712.9" text-anchor="middle" class="val">185</text>
-  <rect x="659.5" y="716.3" width="14.1" height="33.7" rx="2" fill="#f59e0b"/>
-  <text x="666.5" y="703.8" text-anchor="middle" class="val">293</text>
-  <rect x="675.6" y="731.3" width="14.1" height="18.7" rx="2" fill="#059669"/>
-  <text x="682.6" y="727.3" text-anchor="middle" class="val">163</text>
+  <rect x="595.2" y="722.0" width="14.1" height="28.0" rx="2" fill="#1e293b"/>
+  <text x="602.3" y="718.0" text-anchor="middle" class="val">170</text>
+  <rect x="611.3" y="727.5" width="14.1" height="22.5" rx="2" fill="#64748b"/>
+  <text x="618.3" y="709.5" text-anchor="middle" class="val">137</text>
+  <rect x="627.4" y="723.8" width="14.1" height="26.2" rx="2" fill="#dc2626"/>
+  <text x="634.4" y="719.8" text-anchor="middle" class="val">159</text>
+  <rect x="643.4" y="716.5" width="14.1" height="33.5" rx="2" fill="#2563eb"/>
+  <text x="650.5" y="704.0" text-anchor="middle" class="val">204</text>
+  <rect x="659.5" y="707.0" width="14.1" height="43.0" rx="2" fill="#f59e0b"/>
+  <text x="666.5" y="694.5" text-anchor="middle" class="val">262</text>
+  <rect x="675.6" y="722.3" width="14.1" height="27.7" rx="2" fill="#059669"/>
+  <text x="682.6" y="718.3" text-anchor="middle" class="val">169</text>
   <text x="746.1" y="768.0" text-anchor="middle" class="cat">Heavy 10s</text>
   <text x="746.1" y="781.0" text-anchor="middle" class="cat-sub">k=1000, 10s</text>
-  <rect x="699.0" y="707.2" width="14.1" height="42.8" rx="2" fill="#1e293b"/>
-  <text x="706.0" y="703.2" text-anchor="middle" class="val">372</text>
-  <rect x="715.0" y="721.9" width="14.1" height="28.1" rx="2" fill="#64748b"/>
-  <text x="722.0" y="717.9" text-anchor="middle" class="val">244</text>
-  <rect x="731.1" y="709.7" width="14.1" height="40.3" rx="2" fill="#dc2626"/>
-  <text x="738.1" y="705.7" text-anchor="middle" class="val">351</text>
-  <rect x="747.1" y="715.6" width="14.1" height="34.4" rx="2" fill="#2563eb"/>
-  <text x="754.2" y="697.2" text-anchor="middle" class="val">299</text>
-  <rect x="763.2" y="556.1" width="14.1" height="193.9" rx="2" fill="#f59e0b"/>
-  <text x="770.2" y="552.1" text-anchor="middle" class="val">1686</text>
-  <rect x="779.3" y="703.4" width="14.1" height="46.6" rx="2" fill="#059669"/>
-  <text x="786.3" y="699.4" text-anchor="middle" class="val">405</text>
+  <rect x="699.0" y="685.5" width="14.1" height="64.5" rx="2" fill="#1e293b"/>
+  <text x="706.0" y="681.5" text-anchor="middle" class="val">393</text>
+  <rect x="715.0" y="709.3" width="14.1" height="40.7" rx="2" fill="#64748b"/>
+  <text x="722.0" y="705.3" text-anchor="middle" class="val">248</text>
+  <rect x="731.1" y="696.2" width="14.1" height="53.8" rx="2" fill="#dc2626"/>
+  <text x="738.1" y="692.2" text-anchor="middle" class="val">327</text>
+  <rect x="747.1" y="688.4" width="14.1" height="61.6" rx="2" fill="#2563eb"/>
+  <text x="754.2" y="684.4" text-anchor="middle" class="val">375</text>
+  <rect x="763.2" y="570.8" width="14.1" height="179.2" rx="2" fill="#f59e0b"/>
+  <text x="770.2" y="566.8" text-anchor="middle" class="val">1091</text>
+  <rect x="779.3" y="676.8" width="14.1" height="73.2" rx="2" fill="#059669"/>
+  <text x="786.3" y="672.8" text-anchor="middle" class="val">445</text>
   <rect x="830" y="458" width="710" height="342" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
   <text x="848" y="484" class="panel-title">Shard Mode — Tail Latency p99 (Concurrency 32)</text>
-  <text x="848" y="501" class="panel-sub">Each shard queries its aligned backend for up to k local hits (3-shard workloads) · independent 0–400 ms scale</text>
+  <text x="848" y="501" class="panel-sub">Each shard queries its aligned backend for up to k local hits (3-shard workloads) · independent 0–600 ms scale</text>
   <line x1="882.0" y1="750.0" x2="1528.0" y2="750.0" stroke="#94a3b8" stroke-width="1"/>
   <text x="874.0" y="754.0" text-anchor="end" class="tick">0</text>
   <line x1="882.0" y1="692.5" x2="1528.0" y2="692.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="874.0" y="696.5" text-anchor="end" class="tick">100</text>
+  <text x="874.0" y="696.5" text-anchor="end" class="tick">150</text>
   <line x1="882.0" y1="635.0" x2="1528.0" y2="635.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="874.0" y="639.0" text-anchor="end" class="tick">200</text>
+  <text x="874.0" y="639.0" text-anchor="end" class="tick">300</text>
   <line x1="882.0" y1="577.5" x2="1528.0" y2="577.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="874.0" y="581.5" text-anchor="end" class="tick">300</text>
+  <text x="874.0" y="581.5" text-anchor="end" class="tick">450</text>
   <line x1="882.0" y1="520.0" x2="1528.0" y2="520.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="874.0" y="524.0" text-anchor="end" class="tick">400</text>
+  <text x="874.0" y="524.0" text-anchor="end" class="tick">600</text>
   <text x="846.0" y="635.0" text-anchor="middle" transform="rotate(-90 846.0 635.0)" class="axis-label">p99 Latency (ms) — Lower is Better</text>
   <text x="935.8" y="768.0" text-anchor="middle" class="cat">Pure KNN</text>
   <text x="935.8" y="781.0" text-anchor="middle" class="cat-sub">k=10, ef=100</text>
-  <rect x="886.8" y="676.5" width="14.7" height="73.5" rx="2" fill="#1e293b"/>
-  <text x="894.2" y="672.5" text-anchor="middle" class="val">128</text>
-  <rect x="903.5" y="700.7" width="14.7" height="49.3" rx="2" fill="#64748b"/>
-  <text x="910.8" y="696.7" text-anchor="middle" class="val">86</text>
-  <rect x="920.2" y="720.8" width="14.7" height="29.2" rx="2" fill="#dc2626"/>
-  <text x="927.5" y="716.8" text-anchor="middle" class="val">51</text>
-  <rect x="936.8" y="678.3" width="14.7" height="71.7" rx="2" fill="#2563eb"/>
-  <text x="944.2" y="674.3" text-anchor="middle" class="val">125</text>
-  <rect x="953.5" y="651.8" width="14.7" height="98.2" rx="2" fill="#f59e0b"/>
-  <text x="960.8" y="647.8" text-anchor="middle" class="val">171</text>
-  <rect x="970.2" y="653.8" width="14.7" height="96.2" rx="2" fill="#059669"/>
-  <text x="977.5" y="639.3" text-anchor="middle" class="val">167</text>
+  <rect x="886.8" y="701.0" width="14.7" height="49.0" rx="2" fill="#1e293b"/>
+  <text x="894.2" y="697.0" text-anchor="middle" class="val">128</text>
+  <rect x="903.5" y="717.9" width="14.7" height="32.1" rx="2" fill="#64748b"/>
+  <text x="910.8" y="713.9" text-anchor="middle" class="val">84</text>
+  <rect x="920.2" y="695.3" width="14.7" height="54.7" rx="2" fill="#dc2626"/>
+  <text x="927.5" y="691.3" text-anchor="middle" class="val">143</text>
+  <rect x="936.8" y="704.0" width="14.7" height="46.0" rx="2" fill="#2563eb"/>
+  <text x="944.2" y="700.0" text-anchor="middle" class="val">120</text>
+  <rect x="953.5" y="684.6" width="14.7" height="65.4" rx="2" fill="#f59e0b"/>
+  <text x="960.8" y="680.6" text-anchor="middle" class="val">171</text>
+  <rect x="970.2" y="669.2" width="14.7" height="80.8" rx="2" fill="#059669"/>
+  <text x="977.5" y="665.2" text-anchor="middle" class="val">211</text>
   <text x="1043.5" y="768.0" text-anchor="middle" class="cat">High-K</text>
   <text x="1043.5" y="781.0" text-anchor="middle" class="cat-sub">k=100, ef=100</text>
-  <rect x="994.5" y="678.7" width="14.7" height="71.3" rx="2" fill="#1e293b"/>
-  <text x="1001.8" y="674.7" text-anchor="middle" class="val">124</text>
-  <rect x="1011.2" y="705.0" width="14.7" height="45.0" rx="2" fill="#64748b"/>
-  <text x="1018.5" y="701.0" text-anchor="middle" class="val">78</text>
-  <rect x="1027.8" y="712.2" width="14.7" height="37.8" rx="2" fill="#dc2626"/>
-  <text x="1035.2" y="692.5" text-anchor="middle" class="val">66</text>
-  <rect x="1044.5" y="663.8" width="14.7" height="86.2" rx="2" fill="#2563eb"/>
-  <text x="1051.8" y="659.8" text-anchor="middle" class="val">150</text>
-  <rect x="1061.2" y="663.3" width="14.7" height="86.7" rx="2" fill="#f59e0b"/>
-  <text x="1068.5" y="650.8" text-anchor="middle" class="val">151</text>
-  <rect x="1077.8" y="671.3" width="14.7" height="78.7" rx="2" fill="#059669"/>
-  <text x="1085.2" y="667.3" text-anchor="middle" class="val">137</text>
+  <rect x="994.5" y="696.6" width="14.7" height="53.4" rx="2" fill="#1e293b"/>
+  <text x="1001.8" y="692.6" text-anchor="middle" class="val">139</text>
+  <rect x="1011.2" y="719.0" width="14.7" height="31.0" rx="2" fill="#64748b"/>
+  <text x="1018.5" y="715.0" text-anchor="middle" class="val">81</text>
+  <rect x="1027.8" y="727.6" width="14.7" height="22.4" rx="2" fill="#dc2626"/>
+  <text x="1035.2" y="723.6" text-anchor="middle" class="val">59</text>
+  <rect x="1044.5" y="694.8" width="14.7" height="55.2" rx="2" fill="#2563eb"/>
+  <text x="1051.8" y="690.8" text-anchor="middle" class="val">144</text>
+  <rect x="1061.2" y="687.6" width="14.7" height="62.4" rx="2" fill="#f59e0b"/>
+  <text x="1068.5" y="675.1" text-anchor="middle" class="val">163</text>
+  <rect x="1077.8" y="690.0" width="14.7" height="60.0" rx="2" fill="#059669"/>
+  <text x="1085.2" y="686.0" text-anchor="middle" class="val">157</text>
   <text x="1151.2" y="768.0" text-anchor="middle" class="cat">Filtered 1%</text>
   <text x="1151.2" y="781.0" text-anchor="middle" class="cat-sub">cat+stock+price</text>
-  <rect x="1102.2" y="704.3" width="14.7" height="45.7" rx="2" fill="#1e293b"/>
-  <text x="1109.5" y="700.3" text-anchor="middle" class="val">79</text>
-  <rect x="1118.8" y="718.7" width="14.7" height="31.3" rx="2" fill="#64748b"/>
-  <text x="1126.2" y="714.7" text-anchor="middle" class="val">54</text>
-  <rect x="1135.5" y="614.8" width="14.7" height="135.2" rx="2" fill="#dc2626"/>
-  <text x="1142.8" y="610.8" text-anchor="middle" class="val">235</text>
-  <rect x="1152.2" y="703.2" width="14.7" height="46.8" rx="2" fill="#2563eb"/>
-  <text x="1159.5" y="699.2" text-anchor="middle" class="val">81</text>
-  <rect x="1168.8" y="583.3" width="14.7" height="166.7" rx="2" fill="#f59e0b"/>
-  <text x="1176.2" y="579.3" text-anchor="middle" class="val">290</text>
-  <rect x="1185.5" y="650.0" width="14.7" height="100.0" rx="2" fill="#059669"/>
-  <text x="1192.8" y="646.0" text-anchor="middle" class="val">174</text>
+  <rect x="1102.2" y="717.3" width="14.7" height="32.7" rx="2" fill="#1e293b"/>
+  <text x="1109.5" y="713.3" text-anchor="middle" class="val">85</text>
+  <rect x="1118.8" y="727.3" width="14.7" height="22.7" rx="2" fill="#64748b"/>
+  <text x="1126.2" y="723.3" text-anchor="middle" class="val">59</text>
+  <rect x="1135.5" y="684.8" width="14.7" height="65.2" rx="2" fill="#dc2626"/>
+  <text x="1142.8" y="680.8" text-anchor="middle" class="val">170</text>
+  <rect x="1152.2" y="701.3" width="14.7" height="48.7" rx="2" fill="#2563eb"/>
+  <text x="1159.5" y="697.3" text-anchor="middle" class="val">127</text>
+  <rect x="1168.8" y="673.9" width="14.7" height="76.1" rx="2" fill="#f59e0b"/>
+  <text x="1176.2" y="669.9" text-anchor="middle" class="val">198</text>
+  <rect x="1185.5" y="682.8" width="14.7" height="67.2" rx="2" fill="#059669"/>
+  <text x="1192.8" y="678.8" text-anchor="middle" class="val">175</text>
   <text x="1258.8" y="768.0" text-anchor="middle" class="cat">Hybrid</text>
   <text x="1258.8" y="781.0" text-anchor="middle" class="cat-sub">BM25+KNN</text>
-  <rect x="1209.8" y="679.5" width="14.7" height="70.5" rx="2" fill="#1e293b"/>
-  <text x="1217.2" y="675.5" text-anchor="middle" class="val">123</text>
-  <rect x="1226.5" y="697.1" width="14.7" height="52.9" rx="2" fill="#64748b"/>
-  <text x="1233.8" y="693.1" text-anchor="middle" class="val">92</text>
-  <rect x="1243.2" y="683.3" width="14.7" height="66.7" rx="2" fill="#dc2626"/>
-  <text x="1250.5" y="679.3" text-anchor="middle" class="val">116</text>
-  <rect x="1259.8" y="671.8" width="14.7" height="78.2" rx="2" fill="#2563eb"/>
-  <text x="1267.2" y="667.8" text-anchor="middle" class="val">136</text>
-  <rect x="1276.5" y="650.2" width="14.7" height="99.8" rx="2" fill="#f59e0b"/>
-  <text x="1283.8" y="646.2" text-anchor="middle" class="val">173</text>
-  <rect x="1293.2" y="670.4" width="14.7" height="79.6" rx="2" fill="#059669"/>
-  <text x="1300.5" y="666.4" text-anchor="middle" class="val">138</text>
+  <rect x="1209.8" y="700.2" width="14.7" height="49.8" rx="2" fill="#1e293b"/>
+  <text x="1217.2" y="696.2" text-anchor="middle" class="val">130</text>
+  <rect x="1226.5" y="715.8" width="14.7" height="34.2" rx="2" fill="#64748b"/>
+  <text x="1233.8" y="711.8" text-anchor="middle" class="val">89</text>
+  <rect x="1243.2" y="720.1" width="14.7" height="29.9" rx="2" fill="#dc2626"/>
+  <text x="1250.5" y="703.3" text-anchor="middle" class="val">78</text>
+  <rect x="1259.8" y="694.5" width="14.7" height="55.5" rx="2" fill="#2563eb"/>
+  <text x="1267.2" y="690.5" text-anchor="middle" class="val">145</text>
+  <rect x="1276.5" y="690.9" width="14.7" height="59.1" rx="2" fill="#f59e0b"/>
+  <text x="1283.8" y="678.4" text-anchor="middle" class="val">154</text>
+  <rect x="1293.2" y="685.1" width="14.7" height="64.9" rx="2" fill="#059669"/>
+  <text x="1300.5" y="669.9" text-anchor="middle" class="val">169</text>
   <text x="1366.5" y="768.0" text-anchor="middle" class="cat">Hybrid Full</text>
   <text x="1366.5" y="781.0" text-anchor="middle" class="cat-sub">+Aggs+Rescore</text>
-  <rect x="1317.5" y="657.2" width="14.7" height="92.8" rx="2" fill="#1e293b"/>
-  <text x="1324.8" y="653.2" text-anchor="middle" class="val">161</text>
-  <rect x="1334.2" y="689.5" width="14.7" height="60.5" rx="2" fill="#64748b"/>
-  <text x="1341.5" y="685.5" text-anchor="middle" class="val">105</text>
-  <rect x="1350.8" y="668.8" width="14.7" height="81.2" rx="2" fill="#dc2626"/>
-  <text x="1358.2" y="664.8" text-anchor="middle" class="val">141</text>
-  <rect x="1367.5" y="669.4" width="14.7" height="80.6" rx="2" fill="#2563eb"/>
-  <text x="1374.8" y="656.3" text-anchor="middle" class="val">140</text>
-  <rect x="1384.2" y="647.4" width="14.7" height="102.6" rx="2" fill="#f59e0b"/>
-  <text x="1391.5" y="643.4" text-anchor="middle" class="val">179</text>
-  <rect x="1400.8" y="644.4" width="14.7" height="105.6" rx="2" fill="#059669"/>
-  <text x="1408.2" y="631.9" text-anchor="middle" class="val">184</text>
+  <rect x="1317.5" y="682.0" width="14.7" height="68.0" rx="2" fill="#1e293b"/>
+  <text x="1324.8" y="678.0" text-anchor="middle" class="val">178</text>
+  <rect x="1334.2" y="706.9" width="14.7" height="43.1" rx="2" fill="#64748b"/>
+  <text x="1341.5" y="702.9" text-anchor="middle" class="val">113</text>
+  <rect x="1350.8" y="694.3" width="14.7" height="55.7" rx="2" fill="#dc2626"/>
+  <text x="1358.2" y="690.3" text-anchor="middle" class="val">145</text>
+  <rect x="1367.5" y="691.6" width="14.7" height="58.4" rx="2" fill="#2563eb"/>
+  <text x="1374.8" y="679.1" text-anchor="middle" class="val">152</text>
+  <rect x="1384.2" y="674.7" width="14.7" height="75.3" rx="2" fill="#f59e0b"/>
+  <text x="1391.5" y="670.7" text-anchor="middle" class="val">196</text>
+  <rect x="1400.8" y="685.7" width="14.7" height="64.3" rx="2" fill="#059669"/>
+  <text x="1408.2" y="681.7" text-anchor="middle" class="val">168</text>
   <text x="1474.2" y="768.0" text-anchor="middle" class="cat">Live Traffic</text>
   <text x="1474.2" y="781.0" text-anchor="middle" class="cat-sub">Full+Writes</text>
-  <rect x="1425.2" y="641.3" width="14.7" height="108.7" rx="2" fill="#1e293b"/>
-  <text x="1432.5" y="637.3" text-anchor="middle" class="val">189</text>
-  <rect x="1441.8" y="683.0" width="14.7" height="67.0" rx="2" fill="#64748b"/>
-  <text x="1449.2" y="679.0" text-anchor="middle" class="val">117</text>
-  <rect x="1458.5" y="673.8" width="14.7" height="76.2" rx="2" fill="#dc2626"/>
-  <text x="1465.8" y="669.8" text-anchor="middle" class="val">133</text>
-  <rect x="1475.2" y="616.7" width="14.7" height="133.3" rx="2" fill="#2563eb"/>
-  <text x="1482.5" y="612.7" text-anchor="middle" class="val">232</text>
-  <rect x="1491.8" y="589.2" width="14.7" height="160.8" rx="2" fill="#f59e0b"/>
-  <text x="1499.2" y="585.2" text-anchor="middle" class="val">280</text>
-  <rect x="1508.5" y="660.6" width="14.7" height="89.4" rx="2" fill="#059669"/>
-  <text x="1515.8" y="656.6" text-anchor="middle" class="val">155</text>
+  <rect x="1425.2" y="599.4" width="14.7" height="150.6" rx="2" fill="#1e293b"/>
+  <text x="1432.5" y="595.4" text-anchor="middle" class="val">393</text>
+  <rect x="1441.8" y="703.4" width="14.7" height="46.6" rx="2" fill="#64748b"/>
+  <text x="1449.2" y="699.4" text-anchor="middle" class="val">121</text>
+  <rect x="1458.5" y="697.9" width="14.7" height="52.1" rx="2" fill="#dc2626"/>
+  <text x="1465.8" y="685.4" text-anchor="middle" class="val">136</text>
+  <rect x="1475.2" y="652.5" width="14.7" height="97.5" rx="2" fill="#2563eb"/>
+  <text x="1482.5" y="648.5" text-anchor="middle" class="val">254</text>
+  <rect x="1491.8" y="602.7" width="14.7" height="147.3" rx="2" fill="#f59e0b"/>
+  <text x="1499.2" y="598.7" text-anchor="middle" class="val">384</text>
+  <rect x="1508.5" y="683.7" width="14.7" height="66.3" rx="2" fill="#059669"/>
+  <text x="1515.8" y="679.7" text-anchor="middle" class="val">173</text>
   <text x="780.0" y="831" text-anchor="middle" class="footnote">Native _id TermsEnum lookups · binary/$vec (Redis AOF TCP) · u64 point IDs (Qdrant HTTPS/H2) · Int64 PK + Eventually (Milvus HTTPS) · Phase-1 match-features + hex tensors (Vespa HTTPS/H2)</text>
 </svg>
