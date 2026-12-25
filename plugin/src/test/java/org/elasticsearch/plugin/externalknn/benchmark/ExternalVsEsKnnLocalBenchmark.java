@@ -1311,7 +1311,13 @@ public final class ExternalVsEsKnnLocalBenchmark {
                     heavySpecs.add(new EngineRunSpec(cfg.label("milvus", false), ext10sSearchPath, p));
                 }
 
-                if (cfg.skipIndex() == false) {
+                boolean needCreateHeavy10s = cfg.skipIndex() == false;
+                if (cfg.skipIndex()) {
+                    boolean esReady = cfg.enableEs() == false || indexExists(http, primaryEsUrl, ES_KNN_10S_INDEX);
+                    boolean extReady = cfg.anyExternal() == false || indexExists(http, primaryEsUrl, EXT_KNN_10S_INDEX);
+                    needCreateHeavy10s = (esReady == false || extReady == false);
+                }
+                if (needCreateHeavy10s) {
                     populateHeavyHybrid10ShardIndices(http, esUrls, cfg, data);
                 }
                 try {
@@ -1339,7 +1345,7 @@ public final class ExternalVsEsKnnLocalBenchmark {
                         }
                     }
                 } finally {
-                    if (cfg.skipIndex() == false) {
+                    if (needCreateHeavy10s) {
                         cleanupHeavyHybrid10ShardIndices(http, primaryEsUrl, cfg);
                     }
                 }
@@ -1952,6 +1958,21 @@ public final class ExternalVsEsKnnLocalBenchmark {
                 EXT_KNN_10S_INDEX,
                 nanosToSec(System.nanoTime() - t1)
             );
+        }
+    }
+
+    private static boolean indexExists(HttpClient http, String esBaseUrl, String indexName) {
+        try {
+            HttpResponse<Void> resp = http.send(
+                HttpRequest.newBuilder(URI.create(esBaseUrl + "/" + indexName))
+                    .timeout(Duration.ofSeconds(10))
+                    .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                    .build(),
+                HttpResponse.BodyHandlers.discarding()
+            );
+            return resp.statusCode() == 200;
+        } catch (Exception ignored) {
+            return false;
         }
     }
 

@@ -26,6 +26,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           bash -n benchmark/run-benchmark.sh
+          bash -n benchmark/run-rescore-benchmark.sh
           bash -n benchmark/es-bench-entrypoint.sh
           python3 -B -m py_compile benchmark/merge-results.py benchmark/generate-charts.py
           docker compose -f benchmark/docker-compose.yml config -q
@@ -75,3 +76,22 @@ jobs:
           name: external-knn-plugin-zip
           path: build/distributions/external-knn-*.zip
           if-no-files-found: error
+
+  test-go-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version-file: examples/rescore-engine-go/go.mod
+
+      - name: Vet, race-test, and build Go RescoreEngine example
+        working-directory: examples/rescore-engine-go
+        run: |
+          go vet ./...
+          go test -race -v ./...
+          go build -o /dev/null .

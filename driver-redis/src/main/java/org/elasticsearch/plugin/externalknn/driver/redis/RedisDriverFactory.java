@@ -21,6 +21,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.plugin.externalknn.engine.ExternalKnnSettings;
 import org.elasticsearch.plugin.externalknn.spi.DriverContext;
 import org.elasticsearch.plugin.externalknn.spi.DriverQueryOptions;
 import org.elasticsearch.plugin.externalknn.spi.KnnDriver;
@@ -62,6 +63,18 @@ public final class RedisDriverFactory implements KnnDriverFactory {
 
     @Override
     public void validateProviderSettings(String providerName, Settings providerSettings) {
+        List<String> httpEndpoints = ExternalKnnSettings.PROVIDER_ENDPOINTS
+            .getConcreteSettingForNamespace(providerName)
+            .get(providerSettings);
+        if (httpEndpoints != null && httpEndpoints.isEmpty() == false) {
+            throw new IllegalArgumentException(
+                "Provider ["
+                    + providerName
+                    + "] (type=redis) does not support [endpoints]; configure [external_knn.providers."
+                    + providerName
+                    + ".nodes] instead"
+            );
+        }
         boolean clusterEnabled = RedisDriverSettings.CLUSTER_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);
         boolean sentinelEnabled = RedisDriverSettings.SENTINEL_ENABLED.getConcreteSettingForNamespace(providerName).get(providerSettings);
         if (clusterEnabled && sentinelEnabled) {
@@ -73,6 +86,30 @@ public final class RedisDriverFactory implements KnnDriverFactory {
 
     @Override
     public void validateSecureSettings(String providerName, Settings secureSettings) {
+        try (
+            SecureString tlsCaCert = ExternalKnnSettings.PROVIDER_TLS_CA_CERT
+                .getConcreteSettingForNamespace(providerName)
+                .get(secureSettings);
+            SecureString apiKey = ExternalKnnSettings.PROVIDER_API_KEY
+                .getConcreteSettingForNamespace(providerName)
+                .get(secureSettings)
+        ) {
+            if (tlsCaCert != null && tlsCaCert.length() > 0) {
+                throw new IllegalArgumentException(
+                    "Provider ["
+                        + providerName
+                        + "] (type=redis) uses plaintext RESP2 TCP and does not support [tls.ca_cert]; "
+                        + "remove tls.ca_cert or front Redis with a TLS proxy/tunnel"
+                );
+            }
+            if (apiKey != null && apiKey.length() > 0) {
+                throw new IllegalArgumentException(
+                    "Provider ["
+                        + providerName
+                        + "] (type=redis) does not support [api_key]; configure [password] (and optional [username]) instead"
+                );
+            }
+        }
         try (
             SecureString username = RedisDriverSettings.USERNAME.getConcreteSettingForNamespace(providerName).get(secureSettings);
             SecureString password = RedisDriverSettings.PASSWORD.getConcreteSettingForNamespace(providerName).get(secureSettings);

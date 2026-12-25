@@ -297,7 +297,8 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 if (SHARD_OFFSETS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Integer> list = new ArrayList<>();
                     while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
-                        if (token != XContentParser.Token.VALUE_NUMBER) {
+                        if (token != XContentParser.Token.VALUE_NUMBER
+                            || parser.numberType() != XContentParser.NumberType.INT) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [shard_offsets] elements must be integers, got [" + token + "]"
@@ -309,7 +310,15 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                                 "[" + NAME + "] [shard_offsets] exceeds maximum shard count [" + MAX_SHARDS + "]"
                             );
                         }
-                        list.add(parser.intValue());
+                        try {
+                            list.add(parser.intValue(false));
+                        } catch (IllegalArgumentException | ArithmeticException ex) {
+                            throw new ParsingException(
+                                parser.getTokenLocation(),
+                                "[" + NAME + "] [shard_offsets] element is not a valid 32-bit integer",
+                                ex
+                            );
+                        }
                     }
                     shardOffsets = new int[list.size()];
                     for (int i = 0; i < list.size(); i++) {
@@ -318,7 +327,9 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 } else if (IDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Long> list = new ArrayList<>();
                     while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
-                        if (token != XContentParser.Token.VALUE_NUMBER) {
+                        if (token != XContentParser.Token.VALUE_NUMBER
+                            || (parser.numberType() != XContentParser.NumberType.INT
+                                && parser.numberType() != XContentParser.NumberType.LONG)) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [ids] elements must be longs, got [" + token + "]"
@@ -330,7 +341,15 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                                 "[" + NAME + "] [ids] exceeds maximum hit count [" + MAX_TOTAL_HITS + "]"
                             );
                         }
-                        list.add(parser.longValue());
+                        try {
+                            list.add(parser.longValue(false));
+                        } catch (IllegalArgumentException | ArithmeticException ex) {
+                            throw new ParsingException(
+                                parser.getTokenLocation(),
+                                "[" + NAME + "] [ids] element is not a valid 64-bit long",
+                                ex
+                            );
+                        }
                     }
                     ids = new long[list.size()];
                     for (int i = 0; i < list.size(); i++) {
@@ -495,6 +514,9 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
 
     @Override
     protected Query doToQuery(SearchExecutionContext context) {
+        // Coordinator-rewritten external_score queries embed query-specific external KNN hit sets;
+        // disable shard IndicesRequestCache so size=0 / request_cache=true queries never thrash cache.
+        context.disableCache();
         if (ids.length == 0) {
             return new MatchNoDocsQuery("empty external_score query");
         }
@@ -512,6 +534,7 @@ public final class ExternalScoreQueryBuilder extends AbstractQueryBuilder<Extern
                 && indexUuid.equals(localIndexUuid)
                 && localNumShards == shardOffsets.length - 1
                 && localMeta.getReshardingMetadata() == null
+                && ShardPartitioner.isPartitionable(localMeta)
                 && ShardPartitioner.hasRoutingIdField(localMeta, resolvedField.fieldName())
                 && shardId >= 0
                 && shardId < shardOffsets.length - 1) {

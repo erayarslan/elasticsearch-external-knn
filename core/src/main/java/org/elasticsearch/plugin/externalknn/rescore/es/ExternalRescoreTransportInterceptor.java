@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn.rescore.es;
 
+import org.apache.lucene.search.TopDocs;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.SearchTransportService;
@@ -28,8 +29,11 @@ import org.elasticsearch.plugin.externalknn.rescore.engine.ExternalRescoreServic
 import org.elasticsearch.plugin.externalknn.rescore.es.ExternalRescoreAsyncHandoff.PendingAsyncRescore;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
 import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
-import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.QueryFetchSearchResult;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
@@ -37,18 +41,29 @@ import org.elasticsearch.search.rescore.RescorerBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportInterceptor;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestHandler;
+import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.transport.TransportResponseHandler;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.plugin.externalknn.engine.ExternalKnnService;
 
+import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -60,13 +75,96 @@ import java.util.function.Supplier;
  * (sub-millisecond {@code long} {@code doc_values} extraction) and immediately returns its
  * {@link QuerySearchResult}, releasing the {@code search} thread back to the pool. Stage 2 retains
  * {@code qsr.incRef()}, runs the remote gRPC rescore RPC asynchronously on the NIO event loop,
- * applies scoring + {@code from + size} trimming off the selector thread, propagates degradation
- * response headers, sends {@code qsr} to the delegate channel, and releases {@code qsr.decRef()} in
- * {@code finally} — matching Elasticsearch's {@code ActionRunnable.supplyAndDecRef} contract exactly.
+ * applies scoring + {@code TopFieldDocs} preservation + {@code from + size} trimming off the selector
+ * thread, propagates degradation response headers under restored {@link ThreadContext}, sends
+ * {@code qsr} to the delegate channel, and releases {@code qsr.decRef()} in {@code finally}.
+ *
+ * <p>Also safeguards Point-In-Time (PIT) reader contexts ({@code shardReq.readerId() != null}) from
+ * accidental cleanup, frees ephemeral reader contexts when {@code missing_score_policy: "drop"}
+ * drops 100% of shard hits, and strips 0-hit sync placeholders cleanly after {@code RescorePhase}.
  */
 public final class ExternalRescoreTransportInterceptor implements TransportInterceptor {
 
     private static final Logger logger = LogManager.getLogger(ExternalRescoreTransportInterceptor.class);
+    private static final String DEGRADATION_AGGREGATOR_KEY = "external_knn.degradation_aggregator";
+    private static final int MAX_AGGREGATED_REASONS = 3;
+
+    private record InterceptionPlan(
+        ShardSearchRequest shardRequest,
+        boolean asyncEligible,
+        boolean ownsShardReaderContext
+    ) {}
+
+    /**
+     * Coordinator-side aggregator ensuring shard-level {@code X-External-Knn-Degraded} /
+     * {@code X-External-Knn-Degraded-Reason} / {@code Warning} headers from any degraded shard survive
+     * onto whichever shard finishes last and drives {@code AbstractSearchAsyncAction.onPhaseDone()}.
+     */
+    private static final class DegradationAggregator {
+        private volatile boolean degraded;
+        private final Set<String> reasons = new LinkedHashSet<>();
+        private final Set<String> warnings = new LinkedHashSet<>();
+
+        DegradationAggregator() {}
+
+        void mergeAndPropagate(ThreadContext tc) {
+            Map<String, List<String>> hdrs = tc.getResponseHeaders();
+            List<String> deg = hdrs.get(ExternalKnnService.DEGRADED_HEADER);
+            boolean incomingDegraded = deg != null && deg.isEmpty() == false;
+            if (incomingDegraded == false && this.degraded == false) {
+                return;
+            }
+            List<String> snapshotReasons;
+            List<String> snapshotWarnings;
+            synchronized (this) {
+                if (incomingDegraded) {
+                    this.degraded = true;
+                    List<String> incReasons = hdrs.get(ExternalKnnService.DEGRADED_REASON_HEADER);
+                    if (incReasons != null) {
+                        for (String r : incReasons) {
+                            if (reasons.size() >= MAX_AGGREGATED_REASONS) {
+                                break;
+                            }
+                            if (r != null && r.isBlank() == false) {
+                                reasons.add(r);
+                            }
+                        }
+                    }
+                    List<String> incWarnings = hdrs.get(ExternalKnnService.WARNING_HEADER);
+                    if (incWarnings != null) {
+                        for (String w : incWarnings) {
+                            if (warnings.size() >= MAX_AGGREGATED_REASONS) {
+                                break;
+                            }
+                            if (w != null && w.contains("Elasticsearch-external-knn")) {
+                                warnings.add(w);
+                            }
+                        }
+                    }
+                }
+                if (this.degraded == false) {
+                    return;
+                }
+                snapshotReasons = List.copyOf(reasons);
+                snapshotWarnings = List.copyOf(warnings);
+            }
+            if (incomingDegraded == false) {
+                tc.addResponseHeader(ExternalKnnService.DEGRADED_HEADER, "true");
+            }
+            List<String> curReasons = hdrs.get(ExternalKnnService.DEGRADED_REASON_HEADER);
+            for (String r : snapshotReasons) {
+                if (curReasons == null || curReasons.contains(r) == false) {
+                    tc.addResponseHeader(ExternalKnnService.DEGRADED_REASON_HEADER, r);
+                }
+            }
+            List<String> curWarnings = hdrs.get(ExternalKnnService.WARNING_HEADER);
+            for (String w : snapshotWarnings) {
+                if (curWarnings == null || curWarnings.contains(w) == false) {
+                    tc.addResponseHeader(ExternalKnnService.WARNING_HEADER, w);
+                }
+            }
+        }
+    }
 
     private final ThreadContext threadContext;
     private final Supplier<ExternalRescoreService> serviceSupplier;
@@ -77,6 +175,77 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
     ) {
         this.threadContext = Objects.requireNonNull(threadContext, "threadContext must not be null");
         this.serviceSupplier = Objects.requireNonNull(serviceSupplier, "serviceSupplier must not be null");
+    }
+
+    @Override
+    public AsyncSender interceptSender(AsyncSender sender) {
+        return new AsyncSender() {
+            @Override
+            public <T extends TransportResponse> void sendRequest(
+                Transport.Connection connection,
+                String action,
+                TransportRequest request,
+                TransportRequestOptions options,
+                TransportResponseHandler<T> handler
+            ) {
+                if (SearchTransportService.QUERY_ACTION_NAME.equals(action) == false
+                    && SearchTransportService.QUERY_ID_ACTION_NAME.equals(action) == false) {
+                    sender.sendRequest(connection, action, request, options, handler);
+                    return;
+                }
+                ShardSearchRequest shardReq = extractShardSearchRequest(request);
+                if (shardReq == null || shardReq.numberOfShards() <= 1 || shardReq.source() == null) {
+                    sender.sendRequest(connection, action, request, options, handler);
+                    return;
+                }
+                DegradationAggregator aggregator;
+                Object existing = threadContext.getTransient(DEGRADATION_AGGREGATOR_KEY);
+                if (existing instanceof DegradationAggregator da) {
+                    aggregator = da;
+                } else if (existing == null) {
+                    aggregator = new DegradationAggregator();
+                    threadContext.putTransient(DEGRADATION_AGGREGATOR_KEY, aggregator);
+                } else {
+                    sender.sendRequest(connection, action, request, options, handler);
+                    return;
+                }
+                TransportResponseHandler<T> wrappedHandler = new TransportResponseHandler<>() {
+                    @Override
+                    public T read(StreamInput in) throws IOException {
+                        return handler.read(in);
+                    }
+
+                    @Override
+                    public void handleResponse(T response) {
+                        aggregator.mergeAndPropagate(threadContext);
+                        handler.handleResponse(response);
+                    }
+
+                    @Override
+                    public void handleException(TransportException exp) {
+                        aggregator.mergeAndPropagate(threadContext);
+                        handler.handleException(exp);
+                    }
+
+                    @Override
+                    public Executor executor() {
+                        return handler.executor();
+                    }
+                };
+                sender.sendRequest(connection, action, request, options, wrappedHandler);
+            }
+        };
+    }
+
+    @Nullable
+    private static ShardSearchRequest extractShardSearchRequest(TransportRequest request) {
+        if (request instanceof ShardSearchRequest ssr) {
+            return ssr;
+        }
+        if (request instanceof QuerySearchRequest qsr) {
+            return qsr.shardSearchRequest();
+        }
+        return null;
     }
 
     @Override
@@ -93,19 +262,19 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         }
         return (request, channel, task) -> {
             ExternalRescoreService service = serviceSupplier.get();
-            ExternalRescoreBuilder tailBuilder = service != null ? findEligibleTailBuilder(request, isQueryIdAction) : null;
-            if (tailBuilder == null) {
+            InterceptionPlan plan = service != null ? planInterception(request, isQueryIdAction) : null;
+            if (plan == null) {
                 actualHandler.messageReceived(request, channel, task);
                 return;
             }
-            ExternalRescoreAsyncHandoff handoff = new ExternalRescoreAsyncHandoff(tailBuilder);
+            ExternalRescoreAsyncHandoff handoff = new ExternalRescoreAsyncHandoff(plan.shardRequest(), plan.asyncEligible());
             TransportChannel wrappedChannel = new AsyncRescoreTransportChannel(
                 channel,
                 task,
                 service,
                 threadContext,
                 handoff,
-                isQueryIdAction == false
+                plan.ownsShardReaderContext()
             );
             try (ThreadContext.StoredContext ignored = threadContext.newStoredContextPreservingResponseHeaders()) {
                 threadContext.putTransient(ExternalRescoreAsyncHandoff.THREAD_CONTEXT_KEY, handoff);
@@ -115,7 +284,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
     }
 
     @Nullable
-    static ExternalRescoreBuilder findEligibleTailBuilder(TransportRequest request, boolean isQueryIdAction) {
+    static InterceptionPlan planInterception(TransportRequest request, boolean isQueryIdAction) {
         ShardSearchRequest shardReq;
         if (request instanceof ShardSearchRequest ssr) {
             shardReq = ssr;
@@ -127,16 +296,8 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         if (shardReq == null) {
             return null;
         }
-        // On single-shard QUERY_ACTION_NAME, ES fuses FetchPhase inside executeQueryPhase and returns
-        // QueryFetchSearchResult, which requires synchronous rescoring before fetch runs.
-        if (isQueryIdAction == false && shardReq.numberOfShards() <= 1) {
-            return null;
-        }
         SearchSourceBuilder source = shardReq.source();
         if (source == null) {
-            return null;
-        }
-        if (Boolean.TRUE.equals(source.explain()) || source.collapse() != null || source.profile()) {
             return null;
         }
         @SuppressWarnings("rawtypes")
@@ -144,11 +305,28 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         if (rescores == null || rescores.isEmpty()) {
             return null;
         }
-        RescorerBuilder<?> last = rescores.get(rescores.size() - 1);
-        if (last instanceof ExternalRescoreBuilder tailExternal) {
-            return tailExternal;
+        boolean hasAnyExternalRescore = false;
+        for (RescorerBuilder<?> rb : rescores) {
+            if (rb instanceof ExternalRescoreBuilder) {
+                hasAnyExternalRescore = true;
+                break;
+            }
         }
-        return null;
+        if (hasAnyExternalRescore == false) {
+            return null;
+        }
+
+        // Only ephemeral query_then_fetch (non-PIT, non-query/id) creates a shard ReaderContext owned by
+        // this phase execution. PIT requests carry shardReq.readerId() != null and MUST NOT be closed on error.
+        boolean ownsShardReaderContext = (isQueryIdAction == false && shardReq.readerId() == null);
+
+        boolean asyncEligible = (isQueryIdAction || shardReq.numberOfShards() > 1)
+            && Boolean.TRUE.equals(source.explain()) == false
+            && source.collapse() == null
+            && source.profile() == false
+            && (rescores.get(rescores.size() - 1) instanceof ExternalRescoreBuilder);
+
+        return new InterceptionPlan(shardReq, asyncEligible, ownsShardReaderContext);
     }
 
     private static final class AsyncRescoreTransportChannel implements TransportChannel {
@@ -189,18 +367,37 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         @Override
         public void sendResponse(TransportResponse response) {
             PendingAsyncRescore pending = handoff.consume();
+            boolean syncEmptyDrop = handoff.consumeSyncEmptyDrop();
+
             if (pending == null || !(response instanceof QuerySearchResult qsr)) {
+                if (syncEmptyDrop) {
+                    applySyncEmptyDropCleanup(response);
+                }
                 if (responded.compareAndSet(false, true)) {
                     delegate.sendResponse(response);
                 }
                 return;
             }
 
+            // Capture caller ThreadContext WITHOUT merging stale headers from future worker threads.
+            Supplier<ThreadContext.StoredContext> restorableContext = threadContext.newRestorableContext(false);
+
             if (task instanceof CancellableTask ct && ct.isCancelled()) {
                 if (responded.compareAndSet(false, true)) {
-                    freeContextIfOwned(qsr);
-                    delegate.sendResponse(new TaskCancelledException("Search shard task cancelled before external_rescore RPC"));
+                    freeContextAndSendError(
+                        qsr,
+                        new TaskCancelledException("Search shard task cancelled before external_rescore RPC"),
+                        restorableContext
+                    );
                 }
+                return;
+            }
+
+            // Fast zero-RPC path when Stage 1 found 0 doc_values in the window (handles missing_score_policy=drop
+            // cleanly post-RescorePhase without risking ArrayIndexOutOfBoundsException in RescorePhase.execute).
+            if (pending.request() == null) {
+                qsr.incRef();
+                finishWithSuccess(qsr, pending, null, restorableContext);
                 return;
             }
 
@@ -208,56 +405,88 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             // does not free aggregations / BigArrays while the async gRPC RPC is in flight.
             qsr.incRef();
 
-            Supplier<ThreadContext.StoredContext> restorableContext = threadContext.newRestorableContext(true);
-
-            CompletableFuture<RescoreResponse> rpcFuture;
+            CompletableFuture<RescoreResponse> rpcFuture = null;
             try {
                 rpcFuture = service.rescoreAsync(pending.provider(), pending.request());
-            } catch (Throwable t) {
-                finishWithFailure(qsr, pending, t, restorableContext);
-                return;
-            }
+                final CompletableFuture<RescoreResponse> boundFuture = rpcFuture;
+                final AtomicBoolean cancelledByTask = new AtomicBoolean(false);
 
-            if (task instanceof CancellableTask ct) {
-                ct.addListener(() -> rpcFuture.cancel(true));
-                if (ct.isCancelled()) {
-                    rpcFuture.cancel(true);
+                if (task instanceof CancellableTask ct) {
+                    ct.addListener(() -> {
+                        cancelledByTask.set(true);
+                        boundFuture.cancel(true);
+                    });
+                    if (ct.isCancelled()) {
+                        cancelledByTask.set(true);
+                        boundFuture.cancel(true);
+                    }
                 }
-            }
 
-            // If the driver guarantees completion on a worker pool (off its NIO selector thread),
-            // attach whenComplete directly to avoid a redundant second executor hop to GENERIC.
-            if (pending.provider().driver().completesOnWorkerThread()) {
-                rpcFuture.whenComplete((rescoreResponse, error) -> {
-                    if (error != null) {
-                        finishWithFailure(qsr, pending, unwrap(error), restorableContext);
+                final boolean driverUsesWorkerThread = pending.provider().driver().completesOnWorkerThread();
+                boundFuture.whenComplete((rescoreResponse, error) -> {
+                    Runnable finish = () -> {
+                        if (error != null) {
+                            finishWithFailure(qsr, pending, unwrap(error), restorableContext);
+                        } else {
+                            finishWithSuccess(qsr, pending, rescoreResponse, restorableContext);
+                        }
+                    };
+                    // Run inline on the driver's worker thread when guaranteed off-selector and not
+                    // triggered synchronously on a canceller/scheduler thread; otherwise offload to
+                    // completionExecutor with guaranteed fallback on RejectedExecutionException so
+                    // qsr.decRef() and delegate.sendResponse() ALWAYS execute.
+                    if (driverUsesWorkerThread && cancelledByTask.get() == false) {
+                        finish.run();
                     } else {
-                        finishWithSuccess(qsr, pending, rescoreResponse, restorableContext);
+                        try {
+                            service.completionExecutor().execute(finish);
+                        } catch (RejectedExecutionException ignored) {
+                            finish.run();
+                        }
                     }
                 });
-            } else {
-                rpcFuture.whenCompleteAsync((rescoreResponse, error) -> {
-                    if (error != null) {
-                        finishWithFailure(qsr, pending, unwrap(error), restorableContext);
-                    } else {
-                        finishWithSuccess(qsr, pending, rescoreResponse, restorableContext);
-                    }
-                }, service.completionExecutor());
+            } catch (Throwable t) {
+                if (rpcFuture != null) {
+                    rpcFuture.cancel(true);
+                }
+                finishWithFailure(qsr, pending, t, restorableContext);
             }
         }
 
         @Override
         public void sendResponse(Exception exception) {
             handoff.consume();
+            handoff.consumeSyncEmptyDrop();
             if (responded.compareAndSet(false, true)) {
                 delegate.sendResponse(exception);
+            }
+        }
+
+        private void applySyncEmptyDropCleanup(TransportResponse response) {
+            if (response instanceof QueryFetchSearchResult qfsr) {
+                QuerySearchResult qsr = qfsr.queryResult();
+                TopDocs empty = ExternalRescoreScoring.emptyTopDocsPreservingType(qsr.topDocs().topDocs);
+                qsr.topDocs(new TopDocsAndMaxScore(empty, Float.NaN), qsr.sortValueFormats());
+                FetchSearchResult fsr = qfsr.fetchResult();
+                if (fsr != null && fsr.hits() != null) {
+                    SearchHits emptyHits = new SearchHits(new SearchHit[0], fsr.hits().getTotalHits(), Float.NaN);
+                    fsr.shardResult(emptyHits, fsr.profileResult());
+                }
+            } else if (response instanceof QuerySearchResult qsr) {
+                boolean hadSearchContext = qsr.hasSearchContext();
+                TopDocs empty = ExternalRescoreScoring.emptyTopDocsPreservingType(qsr.topDocs().topDocs);
+                qsr.topDocs(new TopDocsAndMaxScore(empty, Float.NaN), qsr.sortValueFormats());
+                if (ownsShardReaderContext && hadSearchContext && qsr.hasSearchContext() == false) {
+                    service.freeAbandonedQueryContext(qsr);
+                    qsr.clearContextId();
+                }
             }
         }
 
         private void finishWithSuccess(
             QuerySearchResult qsr,
             PendingAsyncRescore pending,
-            RescoreResponse response,
+            @Nullable RescoreResponse response,
             Supplier<ThreadContext.StoredContext> restorableContext
         ) {
             if (responded.compareAndSet(false, true) == false) {
@@ -266,37 +495,52 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
             }
             try {
                 if (task instanceof CancellableTask ct && ct.isCancelled()) {
-                    freeContextIfOwned(qsr);
-                    delegate.sendResponse(new TaskCancelledException("Search shard task cancelled during external_rescore"));
+                    freeContextAndSendError(
+                        qsr,
+                        new TaskCancelledException("Search shard task cancelled during external_rescore"),
+                        restorableContext
+                    );
                     return;
                 }
-                int maxTrimSize = Math.max(0, qsr.from() + qsr.size());
-                ExternalRescoreScoring.RescoreOutcome outcome = ExternalRescoreScoring.apply(
-                    pending.originalTopDocs(),
-                    pending.extractedWindow(),
-                    response,
-                    pending.normalization(),
-                    pending.scoreMode(),
-                    pending.queryWeight(),
-                    pending.rescoreQueryWeight(),
-                    pending.missingPolicy(),
-                    maxTrimSize,
-                    false
-                );
-                qsr.topDocs(new TopDocsAndMaxScore(outcome.topDocs(), outcome.maxScore()), qsr.sortValueFormats());
-                String degradedReason = null;
-                if (response != null && response.partial()) {
-                    String warn = response.warning() != null ? response.warning() : "partial rescore coverage";
-                    degradedReason = "external_rescore provider ["
-                        + pending.provider().name()
-                        + "] shard ["
-                        + pending.shardId()
-                        + "] partial response: "
-                        + warn;
+                final boolean hadSearchContext;
+                final String degradedReason;
+                try {
+                    int maxTrimSize = Math.max(0, qsr.from() + qsr.size());
+                    ExternalRescoreScoring.RescoreOutcome outcome = ExternalRescoreScoring.apply(
+                        pending.originalTopDocs(),
+                        pending.extractedWindow(),
+                        response,
+                        pending.normalization(),
+                        pending.scoreMode(),
+                        pending.queryWeight(),
+                        pending.rescoreQueryWeight(),
+                        pending.missingPolicy(),
+                        maxTrimSize,
+                        false
+                    );
+                    hadSearchContext = qsr.hasSearchContext();
+                    qsr.topDocs(new TopDocsAndMaxScore(outcome.topDocs(), outcome.maxScore()), qsr.sortValueFormats());
+                    if (response != null && response.partial()) {
+                        String warn = response.warning() != null ? response.warning() : "partial rescore coverage";
+                        degradedReason = "external_rescore provider ["
+                            + pending.provider().name()
+                            + "] shard ["
+                            + pending.shardId()
+                            + "] partial response: "
+                            + warn;
+                    } else {
+                        degradedReason = null;
+                    }
+                } catch (Throwable t) {
+                    handleScoringOrProtocolError(qsr, pending, t, restorableContext);
+                    return;
                 }
-                sendQueryResultWithContext(qsr, restorableContext, degradedReason);
-            } catch (Throwable t) {
-                handleScoringOrProtocolError(qsr, pending, t, restorableContext);
+
+                // If missing_score_policy=drop removed all hits on this shard, qsr.hasSearchContext()
+                // flips to false so the coordinator will skip free_context; release it proactively
+                // under the restored caller ThreadContext.
+                boolean releaseEmptiedContext = ownsShardReaderContext && hadSearchContext && qsr.hasSearchContext() == false;
+                sendQueryResultWithContext(qsr, restorableContext, degradedReason, releaseEmptiedContext);
             } finally {
                 qsr.decRef();
             }
@@ -327,18 +571,19 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
         ) {
             Throwable cause = unwrap(error);
             if (cause instanceof TaskCancelledException tce) {
-                freeContextIfOwned(qsr);
-                delegate.sendResponse(tce);
+                freeContextAndSendError(qsr, tce, restorableContext);
                 return;
             }
             if (cause instanceof CancellationException || (task instanceof CancellableTask ct && ct.isCancelled())) {
-                freeContextIfOwned(qsr);
-                delegate.sendResponse(new TaskCancelledException("external_rescore cancelled on shard [" + pending.shardId() + "]"));
+                freeContextAndSendError(
+                    qsr,
+                    new TaskCancelledException("external_rescore cancelled on shard [" + pending.shardId() + "]"),
+                    restorableContext
+                );
                 return;
             }
             if (cause instanceof RescoreValidationException rve) {
-                freeContextIfOwned(qsr);
-                delegate.sendResponse(new IllegalArgumentException(rve.getMessage(), rve));
+                freeContextAndSendError(qsr, new IllegalArgumentException(rve.getMessage(), rve), restorableContext);
                 return;
             }
             if (pending.fallbackOnError()) {
@@ -354,7 +599,7 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     + "] shard ["
                     + pending.shardId()
                     + "] failed; preserved first-phase scores";
-                sendQueryResultWithContext(qsr, restorableContext, reason);
+                sendQueryResultWithContext(qsr, restorableContext, reason, false);
                 return;
             }
             logger.error(
@@ -370,28 +615,35 @@ public final class ExternalRescoreTransportInterceptor implements TransportInter
                     + "] failed on shard ["
                     + pending.shardId()
                     + "]: backend unavailable or timed out"
-            ) {
-                @Override
-                public RestStatus status() {
-                    return RestStatus.INTERNAL_SERVER_ERROR;
-                }
-            };
-            freeContextIfOwned(qsr);
-            delegate.sendResponse(failure);
+            );
+            freeContextAndSendError(qsr, failure, restorableContext);
         }
 
-        private void freeContextIfOwned(QuerySearchResult qsr) {
-            if (ownsShardReaderContext && qsr.hasSearchContext()) {
-                service.freeAbandonedQueryContext(qsr);
+        private void freeContextAndSendError(
+            QuerySearchResult qsr,
+            Exception error,
+            Supplier<ThreadContext.StoredContext> restorableContext
+        ) {
+            try (ThreadContext.StoredContext ignored = restorableContext.get()) {
+                if (ownsShardReaderContext && qsr.getContextId() != null) {
+                    service.freeAbandonedQueryContext(qsr);
+                    qsr.clearContextId();
+                }
+                delegate.sendResponse(error);
             }
         }
 
         private void sendQueryResultWithContext(
             QuerySearchResult qsr,
             Supplier<ThreadContext.StoredContext> restorableContext,
-            @Nullable String degradedReason
+            @Nullable String degradedReason,
+            boolean releaseEmptiedContext
         ) {
             try (ThreadContext.StoredContext ignored = restorableContext.get()) {
+                if (releaseEmptiedContext && qsr.getContextId() != null) {
+                    service.freeAbandonedQueryContext(qsr);
+                    qsr.clearContextId();
+                }
                 if (degradedReason != null) {
                     service.recordDegradationWarning(degradedReason);
                 }

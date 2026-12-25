@@ -58,6 +58,9 @@ func dotProductAVX2(a, b []float32) float32 {
 
 func scoreVectorsBatch(ctx context.Context, qNorm []float32, store *VectorStore, ids []int64, scores []float32) ([]int32, bool) {
 	dims := store.dims
+	if dims <= 0 || len(qNorm) < dims {
+		return nil, true
+	}
 	data := store.data
 	denseRows := store.denseRows
 	denseLen := int64(len(denseRows))

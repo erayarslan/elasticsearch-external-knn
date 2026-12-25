@@ -1,27 +1,32 @@
 # Architecture & Execution Modes
 
-> Back to [README](../README.md) · [Configuration & Operations](CONFIGURATION.md) · [Query Reference](QUERY_REFERENCE.md) · [Benchmarks](../benchmark/README.md)
+> Back to [README](../README.md) · [Configuration & Operations](CONFIGURATION.md) · [Query Reference](QUERY_REFERENCE.md) · [External Rescore](EXTERNAL_RESCORE.md) · [Benchmarks](../benchmark/README.md)
 
 ## Multi-Module Driver Layout
 
 ```text
 elasticsearch-external-knn/
-├── core/            # ES query/Lucene engine + Driver SPI (zero backend driver imports)
-│   ├── spi/         #   KnnDriverFactory, KnnDriver, DriverCapabilities, DriverQueryOptions, DriverRegistry
-│   ├── model/       #   KnnSearchRequest, ShardContext, KnnHitList, ExecutionMode, DistanceMetric, ScoreNormalization
-│   ├── engine/      #   ExternalKnnService (named provider registry, dynamic settings, keystore snapshot/reload, RFC 7234 headers)
-│   ├── http/        #   HttpClientSupport (ClientLease, graceful retirement, PEM TLS) + BoundedByteArraySubscriber
-│   ├── util/        #   HitGatherer (primitive top-k min-heap gatherer)
-│   └── es/          #   ExternalKnnQueryBuilder, ExternalScoreQueryBuilder (VLong delta transport),
-│                    #   ExternalSliceQuery (Lucene BKD PointValues, keyword/_id TermsEnum + Block-Max WAND),
-│                    #   ExternalShardKnnQuery (lazy Lucene rewrite hook), ShardPartitioner (Murmur3)
-├── driver-redis/    # Depends ONLY on :core — AsyncRedisKnnClient, RedisEventLoop, Resp2Codec, Sentinel/Cluster
-├── driver-qdrant/   # Depends ONLY on :core — AsyncQdrantClient (HTTP/2 + TLS + scatter-gather), QdrantCodec, QdrantScoreConverter
-├── driver-milvus/   # Depends ONLY on :core — AsyncMilvusClient (HTTP/2 + TLS + scatter-gather), MilvusCodec, MilvusScoreConverter
-├── driver-vespa/    # Depends ONLY on :core — AsyncVespaClient (HTTP/2 + TLS), VespaCodec (YQL + streaming JSON)
-├── plugin/          # Thin assembly: ExternalKnnPlugin + entitlement-policy.yaml + bundlePlugin + verifyPluginBundle
-├── docs/            # Architecture, configuration, query reference, and driver guides (REDIS, QDRANT, MILVUS, VESPA)
-└── benchmark/       # Sequential isolated 5-engine benchmark suite + SVG charts
+├── core/                  # ES query/Lucene/rescore engine + Driver SPIs (zero backend driver imports)
+│   ├── spi/               #   KnnDriverFactory, KnnDriver, DriverCapabilities, DriverQueryOptions, DriverRegistry
+│   ├── model/             #   KnnSearchRequest, ShardContext, KnnHitList, ExecutionMode, DistanceMetric, ScoreNormalization
+│   ├── engine/            #   ExternalKnnService (named provider registry, dynamic settings, keystore snapshot/reload, RFC 7234 headers)
+│   ├── http/              #   HttpClientSupport (ClientLease, graceful retirement, PEM TLS) + BoundedByteArraySubscriber
+│   ├── util/              #   HitGatherer (primitive top-k min-heap gatherer)
+│   ├── es/                #   ExternalKnnQueryBuilder, ExternalScoreQueryBuilder (VLong delta transport),
+│   │                      #   ExternalSliceQuery (Lucene BKD PointValues, keyword/_id TermsEnum + Block-Max WAND),
+│   │                      #   ExternalShardKnnQuery (lazy Lucene rewrite hook), ShardPartitioner (Murmur3)
+│   └── rescore/           #   Shard-local external_rescore: RescoreDriver SPI, ExternalRescoreService, ExternalRescoreBuilder,
+│                          #   ExternalRescorer, ShardDocIdExtractor (long doc_values), ExternalRescoreTransportInterceptor
+├── driver-redis/          # Depends ONLY on :core — AsyncRedisKnnClient, RedisEventLoop, Resp2Codec, Sentinel/Cluster
+├── driver-qdrant/         # Depends ONLY on :core — AsyncQdrantClient (HTTP/2 + TLS + scatter-gather), QdrantCodec, QdrantScoreConverter
+├── driver-milvus/         # Depends ONLY on :core — AsyncMilvusClient (HTTP/2 + TLS + scatter-gather), MilvusCodec, MilvusScoreConverter
+├── driver-vespa/          # Depends ONLY on :core — AsyncVespaClient (HTTP/2 + TLS), VespaCodec (YQL + streaming JSON)
+├── driver-rescore-grpc/   # Depends ONLY on :core — zero-dep RFC 9113 HTTP/2 + RFC 7541 HPACK + Proto3 gRPC RescoreDriver
+├── plugin/                # Thin assembly: ExternalKnnPlugin (SearchPlugin + NetworkPlugin + ReloadablePlugin) + verifyPluginBundle
+├── proto/                 # Canonical language-agnostic Proto3 contract (externalknn/rescore/v1/rescore.proto)
+├── examples/              # Reference Go RescoreEngine gRPC server with AVX-512F / AVX2+FMA SIMD assembly
+├── docs/                  # Architecture, configuration, query reference, external_rescore, and driver guides (REDIS, QDRANT, MILVUS, VESPA)
+└── benchmark/             # Sequential isolated 5-engine KNN benchmark suite + ES native vs external_rescore benchmark
 ```
 
 ---

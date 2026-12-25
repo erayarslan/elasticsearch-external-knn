@@ -292,7 +292,6 @@ public final class AsyncVespaClient implements AutoCloseable {
                 nextLease = new HttpClientSupport.ClientLease(nextClient);
                 oldLeaseToRetire = prev.clientLease();
                 prevTimeoutNanos = prev.timeoutNanos();
-                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
             }
             configRef.set(
                 new ConfigSnapshot(
@@ -315,6 +314,9 @@ public final class AsyncVespaClient implements AutoCloseable {
                     nextLease
                 )
             );
+            if (oldLeaseToRetire != null) {
+                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
+            }
         }
         if (oldLeaseToRetire != null) {
             HttpClientSupport.scheduleClientForcedShutdown(
@@ -353,7 +355,6 @@ public final class AsyncVespaClient implements AutoCloseable {
                     nextLease = new HttpClientSupport.ClientLease(nextClient);
                     oldLeaseToRetire = prev.clientLease();
                     prevTimeoutNanos = prev.timeoutNanos();
-                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
                 }
                 configRef.set(
                     new ConfigSnapshot(
@@ -376,6 +377,9 @@ public final class AsyncVespaClient implements AutoCloseable {
                         nextLease
                     )
                 );
+                if (oldLeaseToRetire != null) {
+                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
+                }
             }
         } finally {
             if (caCertPem != null) {
@@ -544,7 +548,8 @@ public final class AsyncVespaClient implements AutoCloseable {
 
             // Always read the latest ConfigSnapshot so retries never reuse a retired HttpClient.
             ConfigSnapshot cfg = configRef.get();
-            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+            long attemptBudgetNanos = computeAttemptBudgetNanos(remainingNanos, maxAttempts - attempt);
+            long attemptTimeoutMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(attemptBudgetNanos));
             byte[] payload = VespaCodec.buildSearchRequestJson(
                 spec.schema(),
                 spec.vectorField(),
@@ -562,7 +567,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 spec.approximate(),
                 spec.encoding(),
                 spec.softTimeout(),
-                remainingMs
+                attemptTimeoutMs
             );
 
             VespaEndpoint endpoint = endpoints.get((startIndex + attempt) % endpoints.size());
@@ -571,7 +576,7 @@ public final class AsyncVespaClient implements AutoCloseable {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)));
+                .timeout(Duration.ofNanos(Math.max(1_000_000L, attemptBudgetNanos)));
             // Unconditionally enforce HTTP/1.1 on plaintext http:// POSTs to avoid JDK h2c upgrade
             // overhead and eliminate any TOCTOU window during live HTTP_1_1 -> HTTP_2 reloads;
             // retain true ALPN HTTP/2 multiplexing for https:// endpoints.
@@ -627,7 +632,7 @@ public final class AsyncVespaClient implements AutoCloseable {
             // never executes downstream search continuations inline.
             final Runnable cancelDeadline;
             try {
-                cancelDeadline = scheduleDeadline(remainingNanos, () -> {
+                cancelDeadline = scheduleDeadline(attemptBudgetNanos, () -> {
                     if (timedOutByDeadline.compareAndSet(false, true)) {
                         Runnable abortAction = () -> {
                             BoundedByteArraySubscriber sub = activeSubscriberRef.get();
@@ -849,9 +854,21 @@ public final class AsyncVespaClient implements AutoCloseable {
         return new IllegalStateException("Vespa execution error: " + t.getClass().getSimpleName(), t);
     }
 
+    private static long computeAttemptBudgetNanos(long remainingNanos, int remainingAttempts) {
+        if (remainingAttempts <= 1 || remainingNanos < 2L * MIN_RETRY_BUDGET_NANOS) {
+            return remainingNanos;
+        }
+        long budgeted = (remainingNanos * 3L) / 5L;
+        long maxAllowed = remainingNanos - MIN_RETRY_BUDGET_NANOS;
+        return Math.max(MIN_RETRY_BUDGET_NANOS, Math.min(budgeted, maxAllowed));
+    }
+
     private static boolean isRetryableFailure(Exception failure) {
-        if (failure instanceof TimeoutException || failure instanceof ClientClosedException) {
+        if (failure instanceof ClientClosedException) {
             return false;
+        }
+        if (failure instanceof TimeoutException) {
+            return true;
         }
         if (failure instanceof VespaProtocolException vpe) {
             return vpe.retryable();

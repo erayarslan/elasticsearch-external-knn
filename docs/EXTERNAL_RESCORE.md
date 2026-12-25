@@ -125,7 +125,11 @@ GET /catalog/_search
 }
 ```
 
-All optional per-query overrides: `provider`, `id_field`, `include_scores` (`false`), `score_normalization` (`cosine_es`, `clamp_zero`, `sigmoid`, `positive_shift`), `score_mode` (`replace`, `total`, `multiply`, `avg`, `max`, `min`), `query_weight` (`1.0`), `rescore_query_weight` (`1.0`), `missing_score_policy` (`zero`, `drop`), and `fallback_on_error`.
+All optional per-query overrides:
+- `provider`, `id_field`, `include_scores` (default `false`), `score_normalization` (`cosine_es`, `clamp_zero`, `sigmoid`, `positive_shift`), `score_mode` (`replace`, `total`, `multiply`, `avg`, `max`, `min`), `query_weight` (`1.0`, finite `>= 0`), `rescore_query_weight` (`1.0`, finite `>= 0`), `missing_score_policy` (`zero`, `drop`), and `fallback_on_error`.
+- **Missing-doc `drop` caveat:** `missing_score_policy: "drop"` excludes missing documents **only** when `score_mode: "replace"` is active; under blending modes (`total`, `multiply`, `avg`, `max`, `min`), missing documents are kept with rescore contribution `0.0`.
+- **Validation limits:** `window_size` `1..10000`; `vector` `1..4096` finite floats; `params` up to `64` entries with scalar values (`string` `<= 1024` chars, `int64`, `double`, `bool`) and key length `<= 128`.
+- **Degradation & strict failure semantics:** When `fallback_on_error: true` (default) or the backend sets `partial: true`, the coordinator aggregates and emits `X-External-Knn-Degraded: true`, `X-External-Knn-Degraded-Reason`, and RFC 7234 `Warning: 299 Elasticsearch-external-knn "..."`. To fail the entire multi-shard search on a shard outage, pair `fallback_on_error: false` with `?allow_partial_search_results=false`.
 
 ---
 
@@ -134,7 +138,7 @@ All optional per-query overrides: `provider`, `id_field`, `include_scores` (`fal
 | Setting | Default | Dynamic | Description |
 |---|---|---|---|
 | `external_rescore.default_provider` | `""` | Yes | Default provider when omitted in query (auto-selects when exactly one provider is defined). |
-| `external_rescore.fallback_on_error` | `true` | Yes | Preserve first-phase scores + `X-External-Knn-Degraded` header on transient error (`true`) or fail shard (`false`). |
+| `external_rescore.fallback_on_error` | `true` | Yes | Preserve first-phase scores + `X-External-Knn-Degraded` / `X-External-Knn-Degraded-Reason` / `Warning: 299` headers on transient error (`true`) or fail shard (`false`; pair with `?allow_partial_search_results=false` to fail the full multi-shard request). |
 | `external_rescore.providers.<name>.type` | *(required)* | Yes | Driver type (`grpc`). |
 | `external_rescore.providers.<name>.endpoints` | *(required)* | Yes | `1..256` remote replica URLs (`http://` `h2c` or `https://` TLS ALPN `h2`); round-robin + 1 failover retry. |
 | `external_rescore.providers.<name>.id_field` | `""` | Yes | Default mapped `long` field with `doc_values: true` (HTTP `400` if omitted in both provider & query). |
@@ -143,7 +147,7 @@ All optional per-query overrides: `provider`, `id_field`, `include_scores` (`fal
 | `external_rescore.providers.<name>.max_concurrent_requests` | `256` | Yes | Per-provider concurrency limit (`1..4096`) on NIO async path. |
 | `external_rescore.providers.<name>.connections_per_endpoint` | `2` | No | Multiplexed HTTP/2 connections per endpoint (`1..16`). |
 | `external_rescore.providers.<name>.score_normalization` | `cosine_es` | Yes | Default score normalization (`cosine_es`, `clamp_zero`, `sigmoid`, `positive_shift`). |
-| `external_rescore.providers.<name>.missing_score_policy` | `zero` | Yes | Default missing-doc handling (`zero` or `drop`). |
+| `external_rescore.providers.<name>.missing_score_policy` | `zero` | Yes | Default missing-doc handling (`zero` or `drop`; `drop` applies only under `score_mode: "replace"`). |
 | `external_rescore.providers.<name>.fallback_on_error` | `""` | Yes | Optional per-provider override of `external_rescore.fallback_on_error`. |
 | `external_rescore.providers.<name>.auth_header` / `auth_scheme` | `authorization` / `Bearer` | Yes | Lowercase HTTP/2 metadata header name and optional prefix. |
 | `external_rescore.providers.<name>.api_key` | *(keystore)* | Reloadable | Bearer token / API key. |

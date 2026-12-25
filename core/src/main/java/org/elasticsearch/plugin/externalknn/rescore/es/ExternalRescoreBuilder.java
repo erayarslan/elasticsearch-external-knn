@@ -86,14 +86,14 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
     private RescoreScoreMode scoreMode = RescoreScoreMode.REPLACE;
     private float queryWeight = 1.0f;
     private float rescoreQueryWeight = 1.0f;
+    private record PreparedDriverContext(String driverType, @Nullable Object payload) {}
+
     @Nullable
     private MissingScorePolicy missingScorePolicy;
     @Nullable
     private Boolean fallbackOnError;
     @Nullable
-    private transient volatile String preparedDriverType;
-    @Nullable
-    private transient Object preparedDriverContext;
+    private transient volatile PreparedDriverContext preparedDriverContext;
 
     public ExternalRescoreBuilder(Supplier<ExternalRescoreService> serviceSupplier) {
         this.serviceSupplier = Objects.requireNonNull(serviceSupplier, "serviceSupplier must not be null");
@@ -146,7 +146,6 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
         copy.missingScorePolicy = this.missingScorePolicy;
         copy.fallbackOnError = this.fallbackOnError;
         copy.preparedDriverContext = this.preparedDriverContext;
-        copy.preparedDriverType = this.preparedDriverType;
         return copy;
     }
 
@@ -179,7 +178,6 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
         } else {
             this.vector = null;
         }
-        this.preparedDriverType = null;
         this.preparedDriverContext = null;
         return this;
     }
@@ -192,7 +190,6 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
     public ExternalRescoreBuilder params(Map<String, ParamValue> params) {
         if (params == null || params.isEmpty()) {
             this.params = Map.of();
-            this.preparedDriverType = null;
             this.preparedDriverContext = null;
             return this;
         }
@@ -207,7 +204,6 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
             validated.put(e.getKey(), Objects.requireNonNull(e.getValue(), "[params." + e.getKey() + "] must not be null"));
         }
         this.params = Collections.unmodifiableMap(validated);
-        this.preparedDriverType = null;
         this.preparedDriverContext = null;
         return this;
     }
@@ -360,7 +356,7 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
             throw new IllegalStateException(ex.getMessage(), ex);
         }
         String resolvedIdField = resolveEffectiveIdField(resolvedProvider);
-        validateMappedLongDocValuesField(context, resolvedIdField);
+        String concreteIdField = validateMappedLongDocValuesField(context, resolvedIdField);
         resolvedProvider.driver().validateRequest(this.vector, this.params);
 
         RescoreScoreNormalization effectiveNorm = this.scoreNormalization != null
@@ -379,7 +375,7 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
             this,
             service,
             resolvedProvider,
-            resolvedIdField,
+            concreteIdField,
             this.vector,
             this.includeScores,
             this.params,
@@ -398,12 +394,12 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
     @Nullable
     private Object getOrPrepareDriverContext(RescoreDriver driver) {
         String type = driver.type();
-        if (type.equals(this.preparedDriverType)) {
-            return this.preparedDriverContext;
+        PreparedDriverContext cached = this.preparedDriverContext;
+        if (cached != null && type.equals(cached.driverType())) {
+            return cached.payload();
         }
         Object prepared = driver.prepareQueryContext(this.vector, this.params);
-        this.preparedDriverContext = prepared;
-        this.preparedDriverType = type;
+        this.preparedDriverContext = new PreparedDriverContext(type, prepared);
         return prepared;
     }
 
@@ -422,7 +418,7 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
         return effective;
     }
 
-    private static void validateMappedLongDocValuesField(SearchExecutionContext context, String fieldName) {
+    private static String validateMappedLongDocValuesField(SearchExecutionContext context, String fieldName) {
         MappedFieldType fieldType = context.getFieldType(fieldName);
         if (fieldType == null) {
             throw new RescoreValidationException(
@@ -443,6 +439,8 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
                 "external_rescore id_field [" + fieldName + "] must have [doc_values: true]"
             );
         }
+        // Return the resolved concrete Lucene field name so field aliases map to the underlying doc_values.
+        return fieldType.name();
     }
 
     @Override
@@ -597,6 +595,23 @@ public final class ExternalRescoreBuilder extends RescorerBuilder<ExternalRescor
                     }
                 }
                 builder.params = parsedParams.isEmpty() ? Map.of() : Collections.unmodifiableMap(parsedParams);
+            } else if (token == XContentParser.Token.VALUE_NULL) {
+                switch (currentFieldName) {
+                    case PROVIDER_FIELD -> builder.provider(null);
+                    case ID_FIELD_NAME -> builder.idField(null);
+                    case SCORE_NORMALIZATION_FIELD -> builder.scoreNormalization(null);
+                    case MISSING_SCORE_POLICY_FIELD -> builder.missingScorePolicy(null);
+                    case FALLBACK_ON_ERROR_FIELD -> builder.fallbackOnError(null);
+                    case INCLUDE_SCORES_FIELD, SCORE_MODE_FIELD, QUERY_WEIGHT_FIELD, RESCORE_QUERY_WEIGHT_FIELD ->
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must not be null"
+                        );
+                    default -> throw new ParsingException(
+                        parser.getTokenLocation(),
+                        "[" + NAME + "] unknown field [" + currentFieldName + "]"
+                    );
+                }
             } else if (token.isValue()) {
                 try {
                     switch (currentFieldName) {

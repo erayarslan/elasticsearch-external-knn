@@ -56,14 +56,20 @@ public final class RescoreProtoCodec {
             return EMPTY_BYTES;
         }
 
-        int vecFieldLen = 0;
+        long vecFieldLen = 0L;
         if (hasVec) {
-            int vecBytes = vec.length * 4;
-            vecFieldLen = 1 + varint32Size(vecBytes) + vecBytes;
+            long vecBytes = (long) vec.length * 4L;
+            if (vecBytes > MAX_MESSAGE_BYTES) {
+                throw new RescoreProtocolException("Encoded query_vector exceeds max size [" + MAX_MESSAGE_BYTES + "]");
+            }
+            vecFieldLen = 1L + varint32Size((int) vecBytes) + vecBytes;
         }
 
         if (hasParams == false) {
-            byte[] out = new byte[vecFieldLen];
+            if (vecFieldLen > MAX_MESSAGE_BYTES) {
+                throw new RescoreProtocolException("Encoded query_vector exceeds max size [" + MAX_MESSAGE_BYTES + "]");
+            }
+            byte[] out = new byte[(int) vecFieldLen];
             int pos = writePackedFloatField(out, 0, 1, vec);
             assert pos == out.length;
             return out;
@@ -75,7 +81,7 @@ public final class RescoreProtoCodec {
         byte[][] strValBytesArr = new byte[paramCount][];
         int[] pvBodyLenArr = new int[paramCount];
         int[] mapEntryLenArr = new int[paramCount];
-        int paramsFieldLen = 0;
+        long paramsFieldLen = 0L;
         int idx = 0;
         for (Map.Entry<String, ParamValue> entry : params.entrySet()) {
             byte[] kb = entry.getKey().getBytes(StandardCharsets.UTF_8);
@@ -88,11 +94,18 @@ public final class RescoreProtoCodec {
             strValBytesArr[idx] = svb;
             pvBodyLenArr[idx] = pvBodyLen;
             mapEntryLenArr[idx] = mapEntryLen;
-            paramsFieldLen += 1 + varint32Size(mapEntryLen) + mapEntryLen;
+            paramsFieldLen += 1L + varint32Size(mapEntryLen) + mapEntryLen;
             idx++;
         }
 
-        byte[] out = new byte[vecFieldLen + paramsFieldLen];
+        long totalPrefixLen = vecFieldLen + paramsFieldLen;
+        if (totalPrefixLen > MAX_MESSAGE_BYTES) {
+            throw new RescoreProtocolException(
+                "Encoded RescoreRequest prefix [" + totalPrefixLen + "] exceeds max size [" + MAX_MESSAGE_BYTES + "]"
+            );
+        }
+
+        byte[] out = new byte[(int) totalPrefixLen];
         int pos = 0;
         if (hasVec) {
             pos = writePackedFloatField(out, pos, 1, vec);
@@ -126,19 +139,25 @@ public final class RescoreProtoCodec {
         long[] ids = request.ids();
         float[] docScores = request.docScores();
 
-        int idsPackedLen = 0;
-        int idsFieldLen = 0;
+        long idsPackedLen = 0L;
+        long idsFieldLen = 0L;
         if (ids.length > 0) {
             for (long id : ids) {
                 idsPackedLen += varint64Size(id);
             }
-            idsFieldLen = 1 + varint32Size(idsPackedLen) + idsPackedLen;
+            if (idsPackedLen > MAX_MESSAGE_BYTES) {
+                throw new RescoreProtocolException("Encoded ids exceed max size [" + MAX_MESSAGE_BYTES + "]");
+            }
+            idsFieldLen = 1L + varint32Size((int) idsPackedLen) + idsPackedLen;
         }
 
-        int docScoresFieldLen = 0;
+        long docScoresFieldLen = 0L;
         if (docScores != null && docScores.length > 0) {
-            int docScoreBytes = docScores.length * 4;
-            docScoresFieldLen = 1 + varint32Size(docScoreBytes) + docScoreBytes;
+            long docScoreBytes = (long) docScores.length * 4L;
+            if (docScoreBytes > MAX_MESSAGE_BYTES) {
+                throw new RescoreProtocolException("Encoded doc_scores exceed max size [" + MAX_MESSAGE_BYTES + "]");
+            }
+            docScoresFieldLen = 1L + varint32Size((int) docScoreBytes) + docScoreBytes;
         }
 
         long protoLenLong = (long) prefix.length + idsFieldLen + docScoresFieldLen;
@@ -163,7 +182,7 @@ public final class RescoreProtoCodec {
         }
         if (ids.length > 0) {
             pos = writeTag(frame, pos, 2, WIRE_LENGTH_DELIMITED);
-            pos = writeVarint32(frame, pos, idsPackedLen);
+            pos = writeVarint32(frame, pos, (int) idsPackedLen);
             for (long id : ids) {
                 pos = writeVarint64(frame, pos, id);
             }
@@ -207,7 +226,7 @@ public final class RescoreProtoCodec {
     }
 
     public static RescoreResponse decodeResponse(byte[] buf, int offset, int length) {
-        if (length < 0 || offset < 0 || offset + length > buf.length) {
+        if (length < 0 || offset < 0 || offset > buf.length - length) {
             throw new RescoreProtocolException("Invalid RescoreResponse slice bounds");
         }
         int pos = offset;
@@ -224,6 +243,9 @@ public final class RescoreProtoCodec {
         while (pos < end) {
             long tagVal = readVarint64(buf, pos, end);
             pos = nextPosAfterVarint(buf, pos, end);
+            if (tagVal <= 0L || tagVal > 0xFFFF_FFFFL) {
+                throw new RescoreProtocolException("Invalid protobuf tag [" + tagVal + "]");
+            }
             int fieldNumber = (int) (tagVal >>> 3);
             int wireType = (int) (tagVal & 0x7L);
             if (fieldNumber <= 0) {
@@ -242,7 +264,7 @@ public final class RescoreProtoCodec {
                         if (scores == null) {
                             scores = new float[count];
                         } else if (scoresLen + count > scores.length) {
-                            scores = Arrays.copyOf(scores, Math.max(scoresLen + count, scores.length * 2));
+                            scores = Arrays.copyOf(scores, Math.max(scoresLen + count, Math.max(16, scores.length * 2)));
                         }
                         int subEnd = pos + subLen;
                         while (pos < subEnd) {
@@ -256,7 +278,7 @@ public final class RescoreProtoCodec {
                         if (scores == null) {
                             scores = new float[16];
                         } else if (scoresLen == scores.length) {
-                            scores = Arrays.copyOf(scores, scores.length * 2);
+                            scores = Arrays.copyOf(scores, Math.max(16, scores.length * 2));
                         }
                         scores[scoresLen++] = Float.intBitsToFloat(readFixed32LE(buf, pos));
                         pos += 4;

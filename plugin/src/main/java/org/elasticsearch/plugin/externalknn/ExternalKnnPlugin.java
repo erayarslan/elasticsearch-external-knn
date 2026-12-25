@@ -48,6 +48,7 @@ import org.elasticsearch.transport.TransportInterceptor;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -118,19 +119,35 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
 
     @Override
     public Collection<Object> createComponents(PluginServices services) {
+        Executor sharedBoundedSelectorExecutor = ExternalKnnService.createSharedBoundedSelectorExecutor(
+            services.threadPool(),
+            settings
+        );
         ExternalKnnService knnService = new ExternalKnnService(
             settings,
             services.clusterService(),
             services.threadPool(),
-            driverRegistry
+            driverRegistry,
+            sharedBoundedSelectorExecutor
         );
-        ExternalRescoreService rescoreService = new ExternalRescoreService(
-            settings,
-            services.clusterService(),
-            services.threadPool(),
-            services.client(),
-            rescoreDriverRegistry
-        );
+        ExternalRescoreService rescoreService;
+        try {
+            rescoreService = new ExternalRescoreService(
+                settings,
+                services.clusterService(),
+                services.threadPool(),
+                services.client(),
+                rescoreDriverRegistry,
+                sharedBoundedSelectorExecutor
+            );
+        } catch (Throwable t) {
+            try {
+                knnService.close();
+            } catch (Throwable closeEx) {
+                t.addSuppressed(closeEx);
+            }
+            throw t;
+        }
         serviceRef.set(knnService);
         rescoreServiceRef.set(rescoreService);
         return List.of(knnService, rescoreService);
@@ -139,10 +156,17 @@ public class ExternalKnnPlugin extends Plugin implements SearchPlugin, NetworkPl
     @Override
     public void reload(Settings settingsToLoad) {
         ExternalKnnService knnService = serviceRef.get();
+        ExternalRescoreService rescoreService = rescoreServiceRef.get();
+        // Pre-validate both services before rotating either so invalid keystore entries fail atomically.
+        if (knnService != null) {
+            knnService.validateCredentials(settingsToLoad);
+        }
+        if (rescoreService != null) {
+            rescoreService.validateCredentials(settingsToLoad);
+        }
         if (knnService != null) {
             knnService.reloadCredentials(settingsToLoad);
         }
-        ExternalRescoreService rescoreService = rescoreServiceRef.get();
         if (rescoreService != null) {
             rescoreService.reloadCredentials(settingsToLoad);
         }

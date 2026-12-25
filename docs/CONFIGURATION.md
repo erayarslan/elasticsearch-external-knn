@@ -1,6 +1,6 @@
 # Configuration, Security & Operations
 
-> Back to [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Query Reference](QUERY_REFERENCE.md) · Drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Vespa](VESPA.md)
+> Back to [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Query Reference](QUERY_REFERENCE.md) · [External Rescore](EXTERNAL_RESCORE.md) · Drivers: [Redis](REDIS.md) · [Qdrant](QDRANT.md) · [Milvus](MILVUS.md) · [Vespa](VESPA.md)
 
 ## Global Settings
 
@@ -11,7 +11,7 @@ Configure in `elasticsearch.yml` or dynamically via `PUT /_cluster/settings`:
 | `external_knn.default_provider` | `""` | Yes | Default provider when a query omits `provider`. When blank and exactly one provider is configured, that sole provider is auto-selected. |
 | `external_knn.execution_mode` | `coordinator` | Yes | Global default execution placement mode: `coordinator` or `shard`. |
 | `external_knn.fallback_on_error` | `true` | Yes | Use `match_none` on backend outages (`true`) or fail the coordinator request or affected shard (`false`). See [requiring a complete search](#requiring-a-complete-search). |
-| `external_knn.max_worker_threads` | `64` | No | Maximum size of the shared `external_knn` worker pool (`4..1025`). Redis selectors run in a separate pool. See [operational notes](#operational-notes). |
+| `external_knn.max_worker_threads` | `64` | No | Maximum size of the shared `external_knn` worker pool (`4..1025`, shared by `external_knn` and `external_rescore`). NIO selectors run in a separate shared pool. See [operational notes](#operational-notes). |
 
 ---
 
@@ -110,7 +110,7 @@ curl -X POST http://localhost:9200/_nodes/reload_secure_settings
 
 ## Security Entitlements & Network/Keystore Placement
 
-`entitlement-policy.yaml` grants only `outbound_network` (for async TCP and HTTP/HTTPS connections). All credentials (`username`, `password`, `sentinel.*`, `api_key`) and custom TLS CA bundles (`tls.ca_cert`) live in the Elasticsearch keystore—no filesystem read or thread-management entitlements are required.
+`entitlement-policy.yaml` grants only `outbound_network` (for async TCP, HTTP/HTTPS, and HTTP/2 gRPC `external_rescore` connections). All credentials (`username`, `password`, `sentinel.*`, `api_key`) and custom TLS CA bundles (`tls.ca_cert`) live in the Elasticsearch keystore—no filesystem read or thread-management entitlements are required.
 
 - In **`coordinator` mode**, coordinator nodes require network egress and keystore credentials for external backends.
 - In **`shard` mode**, data nodes hosting target shards also require network egress and matching keystore credentials.
@@ -153,8 +153,8 @@ Drivers can also accept partial responses from their own backends. To require co
 
 ## Operational Notes
 
-- **Worker threads** in `external_knn` handle callbacks, DNS and HTTP requests. The configured Redis provider limit remains the smaller of 32 and the runtime worker limit minus three. A lower `thread_pool.external_knn_selector.max` also caps the provider count.
-- **Redis selector threads** run in the separate Elasticsearch-managed `external_knn_selector` pool. It starts at zero and defaults to a maximum of `2 × min(32, external_knn.max_worker_threads - 3)` additional threads, enough for a full provider replacement with default pool settings. Each live selector retains its slot until it exits. If repeated updates exhaust the slots, starting another selector fails immediately under the configured fallback policy. A later request can retry as retiring providers finish.
+- **Worker threads** in `external_knn` are shared by `external_knn` (callbacks, DNS, and HTTP requests) and `external_rescore` (gRPC Protobuf decoding, async DNS, and Stage-2 shard completions). The configured Redis provider limit remains the smaller of `32`, `max(1, selector_max / 2)` (reserving 2× hot-swap headroom), and the runtime worker limit minus three.
+- **NIO selector threads** (`external_knn_selector`) are shared under a single bounded semaphore by Redis `external_knn` providers (1 selector per provider) and gRPC `external_rescore` providers (up to 4 selector shards per provider, gracefully degrading down to 1 under slot pressure). The pool starts at zero and defaults to `2 × min(32, external_knn.max_worker_threads - 3)` threads, providing hot-swap overlap headroom under default settings. Each live selector retains its slot until it exits; size `external_knn.max_worker_threads` or `thread_pool.external_knn_selector.max` accordingly when combining many Redis and gRPC rescore providers on the same node.
 - **Cache Safety:** `ExternalSliceQuery`'s `Weight#isCacheable` always returns `false` (`IndicesQueryCache` is never polluted), and `shard` mode calls `context.disableCache()` (`IndicesRequestCache` is never poisoned across `size: 0` / `?request_cache=true`).
 - **Shard Alignment Helper:** Indexing pipelines preparing 1:1 shard-aligned backends for `execution_mode: "shard"` can compute exact ES shard IDs with `ShardPartitioner.computeShardId(IndexMetadata, docId)`.
 - **Clause Deduplication & Fanout Cap:** Identical `external_knn` clauses within a request share a single backend execution while preserving independent `boost` and `_name`. Up to `32` distinct clauses per search request are allowed across coordinator and shard modes combined.

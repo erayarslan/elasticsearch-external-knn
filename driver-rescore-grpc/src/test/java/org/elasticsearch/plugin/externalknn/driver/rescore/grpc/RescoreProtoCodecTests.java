@@ -128,5 +128,18 @@ public class RescoreProtoCodecTests extends ESTestCase {
         expectThrows(RescoreProtocolException.class, () -> RescoreProtoCodec.decodeGrpcResponseFrame(new byte[] { 0, 0, 0 }, 3));
         expectThrows(RescoreProtocolException.class, () -> RescoreProtoCodec.decodeGrpcResponseFrame(new byte[] { 1, 0, 0, 0, 0 }, 5));
         expectThrows(RescoreProtocolException.class, () -> RescoreProtoCodec.decodeGrpcResponseFrame(new byte[] { 0, 0, 0, 0, 10 }, 5));
+
+        // Empty packed field 1 followed by unpacked fixed32 field 1 must not throw ArrayIndexOutOfBoundsException
+        int bits = Float.floatToRawIntBits(0.625f);
+        byte[] emptyPackedThenUnpacked = new byte[] {
+            0x0A, 0x00, // field 1 packed length 0
+            0x0D, (byte) bits, (byte) (bits >>> 8), (byte) (bits >>> 16), (byte) (bits >>> 24) // field 1 unpacked fixed32
+        };
+        RescoreResponse decoded = RescoreProtoCodec.decodeResponse(emptyPackedThenUnpacked, 0, emptyPackedThenUnpacked.length);
+        assertArrayEquals(new float[] { 0.625f }, decoded.scores(), 0.0f);
+
+        // >32-bit varint tag aliasing field 1 must be rejected
+        byte[] overflowTag = new byte[] { (byte) 0x8A, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x01, 0x00 };
+        expectThrows(RescoreProtocolException.class, () -> RescoreProtoCodec.decodeResponse(overflowTag, 0, overflowTag.length));
     }
 }

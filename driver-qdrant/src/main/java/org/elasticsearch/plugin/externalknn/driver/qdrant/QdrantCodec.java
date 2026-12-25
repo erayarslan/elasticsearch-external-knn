@@ -18,6 +18,8 @@ package org.elasticsearch.plugin.externalknn.driver.qdrant;
 
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -36,6 +38,9 @@ import java.util.Arrays;
  * built-in {@link XContentParser} (zero third-party JSON dependencies).
  */
 public final class QdrantCodec {
+
+    private static final Logger logger = LogManager.getLogger(QdrantCodec.class);
+    private static final int MAX_SANITIZED_ERROR_CHARS = 256;
 
     public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
     public static final int MAX_ERROR_BODY_BYTES = 4096;
@@ -160,6 +165,7 @@ public final class QdrantCodec {
         long[] ids = new long[initialCap];
         float[] scores = new float[initialCap];
         int hitCount = 0;
+        int skippedCount = 0;
 
         boolean sawResult = false;
         boolean invalidResultType = false;
@@ -201,11 +207,12 @@ public final class QdrantCodec {
                             } else if ("points".equals(resField)) {
                                 sawPoints = true;
                                 if (token == XContentParser.Token.START_ARRAY) {
-                                    HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                                    HitBuffer hb = new HitBuffer(ids, scores, hitCount, skippedCount);
                                     parsePointsArray(parser, idField, maxHits, idFromPointId, metric, hb);
                                     ids = hb.ids;
                                     scores = hb.scores;
                                     hitCount = hb.count;
+                                    skippedCount = hb.skipped;
                                 } else {
                                     invalidResultType = true;
                                     parser.skipChildren();
@@ -219,11 +226,12 @@ public final class QdrantCodec {
                         }
                     } else if (token == XContentParser.Token.START_ARRAY) {
                         // Also accept flat array { "result": [ ... ] } (/points/search compatibility)
-                        HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                        HitBuffer hb = new HitBuffer(ids, scores, hitCount, skippedCount);
                         parsePointsArray(parser, idField, maxHits, idFromPointId, metric, hb);
                         ids = hb.ids;
                         scores = hb.scores;
                         hitCount = hb.count;
+                        skippedCount = hb.skipped;
                     } else {
                         invalidResultType = true;
                         parser.skipChildren();
@@ -239,10 +247,18 @@ public final class QdrantCodec {
         }
 
         if (errorStatus != null && errorStatus.isEmpty() == false) {
-            throw new QdrantProtocolException("Qdrant query returned error status: " + errorStatus);
+            throw new QdrantProtocolException("Qdrant query returned error status: " + sanitizeErrorText(errorStatus));
         }
         if (sawResult == false || invalidResultType) {
             throw new QdrantProtocolException("Malformed Qdrant JSON response: missing or invalid [result]");
+        }
+        if (skippedCount > 0) {
+            logger.warn(
+                "Qdrant response discarded [{}] hit(s) missing required ID field [{}] or score (id_from_point_id={})",
+                skippedCount,
+                idField,
+                idFromPointId
+            );
         }
         if (hitCount == 0) {
             return KnnHitList.EMPTY;
@@ -254,11 +270,13 @@ public final class QdrantCodec {
         long[] ids;
         float[] scores;
         int count;
+        int skipped;
 
-        HitBuffer(long[] ids, float[] scores, int count) {
+        HitBuffer(long[] ids, float[] scores, int count, int skipped) {
             this.ids = ids;
             this.scores = scores;
             this.count = count;
+            this.skipped = skipped;
         }
     }
 
@@ -290,6 +308,8 @@ public final class QdrantCodec {
                 out.ids[out.count] = pt.id;
                 out.scores[out.count] = pt.score;
                 out.count++;
+            } else {
+                out.skipped++;
             }
         }
     }
@@ -452,11 +472,24 @@ public final class QdrantCodec {
         try {
             val = Long.parseLong(raw.trim());
         } catch (NumberFormatException ex) {
-            throw new QdrantProtocolException("Invalid long value [" + raw + "] in Qdrant " + label, ex);
+            throw new QdrantProtocolException("Invalid long value [" + sanitizeErrorText(raw) + "] in Qdrant " + label, ex);
         }
         if (val < 0L) {
             throw new QdrantProtocolException("Negative long value [" + val + "] in Qdrant " + label);
         }
         return val;
+    }
+
+    private static String sanitizeErrorText(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int len = Math.min(raw.length(), MAX_SANITIZED_ERROR_CHARS);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            sb.append((c >= 0x20 && c <= 0x7E) ? c : ' ');
+        }
+        return sb.toString().trim();
     }
 }

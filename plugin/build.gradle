@@ -34,7 +34,7 @@ base {
 
 esplugin {
   name = 'external-knn'
-  description = 'The External KNN plugin offloads HNSW vector search to external vector backends (Redis, Vespa, Qdrant, Milvus) via pluggable drivers.'
+  description = 'The External KNN plugin offloads HNSW vector search (Redis, Vespa, Qdrant, Milvus) and shard-local gRPC external_rescore to external backends via pluggable drivers.'
   classname = 'org.elasticsearch.plugin.externalknn.ExternalKnnPlugin'
 }
 

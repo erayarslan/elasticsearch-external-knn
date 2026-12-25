@@ -23,14 +23,26 @@ import org.elasticsearch.plugin.externalknn.rescore.model.MissingScorePolicy;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreRequest;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreScoreMode;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreScoreNormalization;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.rescore.RescorerBuilder;
 
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Per-request handoff slot stored in Elasticsearch's {@code ThreadContext} transient map to decouple
- * Stage 1 (sub-millisecond {@code doc_values} ID extraction on the ES {@code search} thread) from
- * Stage 2 (non-blocking remote gRPC RPC executed in {@link ExternalRescoreTransportInterceptor}).
+ * Per-request handoff slot stored in Elasticsearch's {@code ThreadContext} transient map to:
+ * <ol>
+ *   <li>Decouple Stage 1 (sub-millisecond {@code doc_values} ID extraction on the ES {@code search}
+ *       thread) from Stage 2 (non-blocking remote gRPC RPC executed in
+ *       {@link ExternalRescoreTransportInterceptor}) on eligible multi-shard queries.</li>
+ *   <li>Safely signal a 0-hit {@code missing_score_policy: "drop"} outcome on synchronous fallback
+ *       paths so ES {@code RescorePhase.execute}'s {@code scoreDocs[0].score} read never throws
+ *       {@link ArrayIndexOutOfBoundsException}.</li>
+ * </ol>
  */
 public final class ExternalRescoreAsyncHandoff {
 
@@ -38,7 +50,7 @@ public final class ExternalRescoreAsyncHandoff {
 
     public record PendingAsyncRescore(
         ManagedRescoreProvider provider,
-        RescoreRequest request,
+        @Nullable RescoreRequest request,
         ShardDocIdExtractor.ExtractedWindow extractedWindow,
         TopDocs originalTopDocs,
         RescoreScoreNormalization normalization,
@@ -51,15 +63,48 @@ public final class ExternalRescoreAsyncHandoff {
         int shardId
     ) {}
 
-    private final ExternalRescoreBuilder targetTailBuilder;
+    private final ShardSearchRequest shardRequest;
+    private final boolean asyncEligible;
+    private final AtomicInteger seenRescorerInvocations = new AtomicInteger(0);
     private final AtomicReference<PendingAsyncRescore> pending = new AtomicReference<>();
+    private final AtomicBoolean syncEmptyDrop = new AtomicBoolean(false);
 
-    public ExternalRescoreAsyncHandoff(ExternalRescoreBuilder targetTailBuilder) {
-        this.targetTailBuilder = Objects.requireNonNull(targetTailBuilder, "targetTailBuilder must not be null");
+    public ExternalRescoreAsyncHandoff(ShardSearchRequest shardRequest, boolean asyncEligible) {
+        this.shardRequest = Objects.requireNonNull(shardRequest, "shardRequest must not be null");
+        this.asyncEligible = asyncEligible;
     }
 
+    /**
+     * Checks against the post-rewrite {@link ShardSearchRequest#source()} whether {@code candidate}
+     * is the tail {@link ExternalRescoreBuilder} eligible for Stage 2 async handoff.
+     */
     public boolean matchesTailBuilder(ExternalRescoreBuilder candidate) {
-        return this.targetTailBuilder == candidate;
+        if (asyncEligible == false || candidate == null) {
+            return false;
+        }
+        SearchSourceBuilder source = shardRequest.source();
+        if (source == null) {
+            return false;
+        }
+        @SuppressWarnings("rawtypes")
+        List<RescorerBuilder> rescores = source.rescores();
+        if (rescores == null || rescores.isEmpty()) {
+            return false;
+        }
+        RescorerBuilder<?> tail = rescores.get(rescores.size() - 1);
+        if (tail != candidate) {
+            return false;
+        }
+        // Guard against a Java API caller inserting the exact same ExternalRescoreBuilder instance
+        // multiple times in source.rescores(): only hand off on the final occurrence.
+        int totalSameInstance = 0;
+        for (RescorerBuilder<?> rb : rescores) {
+            if (rb == candidate) {
+                totalSameInstance++;
+            }
+        }
+        int invocation = seenRescorerInvocations.incrementAndGet();
+        return invocation == totalSameInstance;
     }
 
     public boolean publish(PendingAsyncRescore work) {
@@ -69,5 +114,13 @@ public final class ExternalRescoreAsyncHandoff {
     @Nullable
     public PendingAsyncRescore consume() {
         return pending.getAndSet(null);
+    }
+
+    public void markSyncEmptyDrop() {
+        syncEmptyDrop.set(true);
+    }
+
+    public boolean consumeSyncEmptyDrop() {
+        return syncEmptyDrop.getAndSet(false);
     }
 }

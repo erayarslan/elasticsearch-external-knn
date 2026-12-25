@@ -65,7 +65,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Apples-to-apples local benchmark comparing:
  * <ol>
  *   <li><b>ES Native {@code rescore}</b>: flat {@code dense_vector} ({@code index: false}) rescored via
- *       Painless {@code script_score} {@code (cosineSimilarity(params.query_vector, 'embedding') + 1.0) / 2.0}.</li>
+ *       compiled {@link NativeCosineScriptPlugin} ({@code lang: "bench_cosine"}) invoking Elasticsearch's
+ *       exact Panama SIMD {@code DenseVector.cosineSimilarity(float[])} inside {@code script_score}.</li>
  *   <li><b>ES + {@code external_rescore} (Go gRPC {@code RescoreEngine})</b>: vector-less ES index
  *       ({@code _source: false}, {@code long} {@code doc_values} {@code doc_id}) using two-stage async
  *       {@code TransportInterceptor} handoff over persistent multiplexed HTTP/2 {@code h2c} gRPC to
@@ -358,6 +359,9 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
             printSummaryTable(results);
         } finally {
             IOUtils.closeWhileHandlingException(node);
+            try {
+                http.close();
+            } catch (Throwable ignored) {}
             deleteTreeQuietly(tempRoot);
         }
     }
@@ -462,30 +466,35 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
         String[] extPayloads = buildPayloads(cfg, queryVectors, queryTerms, queryCategories, 20, false, false);
 
         double maxScoreDiff = 0.0;
-        int exactTop20Matches = 0;
+        int exactTopMatches = 0;
+        int totalCompared = 0;
         int checked = Math.min(10, cfg.queryPool());
         for (int q = 0; q < checked; q++) {
-            HitSummary esHits = parseHits(postJson(http, esBase + "/" + ES_RESCORE_INDEX + "/_search", esPayloads[q]));
-            HitSummary extHits = parseHits(postJson(http, esBase + "/" + EXT_RESCORE_INDEX + "/_search", extPayloads[q]));
+            HitSummary esHits = parseHits(postSearchChecked(http, esBase + "/" + ES_RESCORE_INDEX + "/_search", esPayloads[q]));
+            HitSummary extHits = parseHits(postSearchChecked(http, esBase + "/" + EXT_RESCORE_INDEX + "/_search", extPayloads[q]));
             if (esHits.ids().size() != extHits.ids().size() || esHits.ids().isEmpty()) {
                 throw new IllegalStateException(
                     "Parity mismatch on query " + q + ": es=" + esHits.ids().size() + " ext=" + extHits.ids().size()
                 );
             }
             for (int i = 0; i < esHits.ids().size(); i++) {
+                totalCompared++;
                 if (esHits.ids().get(i).equals(extHits.ids().get(i))) {
-                    exactTop20Matches++;
+                    exactTopMatches++;
                 }
                 maxScoreDiff = Math.max(maxScoreDiff, Math.abs(esHits.scores().get(i) - extHits.scores().get(i)));
             }
         }
+        double matchPct = totalCompared == 0 ? 0.0 : (100.0 * exactTopMatches) / totalCompared;
         System.out.printf(
             Locale.ROOT,
             "Parity Check (%d queries x top-20): exact ID matches=%d/%d (%.1f%%), max score diff=%.2e%n%n",
-            checked, exactTop20Matches, checked * 20, (100.0 * exactTop20Matches) / (checked * 20), maxScoreDiff
+            checked, exactTopMatches, totalCompared, matchPct, maxScoreDiff
         );
-        if (maxScoreDiff > 1e-4) {
-            throw new IllegalStateException("Score parity check failed: maxScoreDiff=" + maxScoreDiff);
+        if (maxScoreDiff > 1e-4 || exactTopMatches < totalCompared) {
+            throw new IllegalStateException(
+                "Parity check failed: exactMatches=" + exactTopMatches + "/" + totalCompared + ", maxScoreDiff=" + maxScoreDiff
+            );
         }
     }
 
@@ -596,11 +605,8 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
                     }
                     String body = payloads[idx % payloads.length];
                     long t0 = System.nanoTime();
-                    String resp = postJson(http, url, body);
+                    postSearchChecked(http, url, body);
                     long elapsed = System.nanoTime() - t0;
-                    if (resp.contains("\"failed\":0") == false) {
-                        throw new IOException("Search returned failed shards: " + resp.substring(0, Math.min(400, resp.length())));
-                    }
                     latencies[idx] = elapsed;
                 }
             }));
@@ -753,6 +759,38 @@ public final class ExternalRescoreVsEsRescoreBenchmark {
             throw new IOException("PUT " + url + " failed (" + resp.statusCode() + "): " + resp.body());
         }
         return resp.body();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String postSearchChecked(HttpClient http, String url, String body) throws Exception {
+        HttpResponse<String> resp = http.send(
+            HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(60))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                .build(),
+            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+        if (resp.statusCode() >= 300) {
+            throw new IOException("POST " + url + " failed (" + resp.statusCode() + "): " + resp.body());
+        }
+        if (resp.headers().firstValue("X-External-Knn-Degraded").isPresent()) {
+            throw new IOException(
+                "Search returned degraded response header: " + resp.headers().allValues("X-External-Knn-Degraded-Reason")
+            );
+        }
+        String json = resp.body();
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            if (Boolean.TRUE.equals(root.get("timed_out"))) {
+                throw new IOException("Search timed out: " + json.substring(0, Math.min(400, json.length())));
+            }
+            Map<String, Object> shards = (Map<String, Object>) root.get("_shards");
+            if (shards == null || ((Number) shards.getOrDefault("failed", 1)).intValue() != 0) {
+                throw new IOException("Search returned failed shards: " + json.substring(0, Math.min(400, json.length())));
+            }
+        }
+        return json;
     }
 
     private static String postJson(HttpClient http, String url, String body) throws Exception {

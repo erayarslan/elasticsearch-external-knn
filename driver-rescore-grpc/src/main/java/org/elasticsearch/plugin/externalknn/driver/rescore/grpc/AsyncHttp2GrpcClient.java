@@ -29,6 +29,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
@@ -64,10 +65,10 @@ import javax.net.ssl.SSLParameters;
 /**
  * Pure-Java zero-dependency non-blocking HTTP/2 gRPC client (RFC 9113 + RFC 7541 stateless HPACK)
  * supporting plaintext {@code h2c} prior-knowledge and TLS ALPN {@code h2}, multi-selector I/O
- * sharding, zero-copy frame parsing, coalesced {@code HEADERS+DATA} writes, off-selector Protobuf
- * response decoding, persistent multiplexed connections per replica, round-robin load balancing
- * with 1 failover retry on transient/UNAVAILABLE failures, {@code grpc-timeout} propagation, and
- * immediate HTTP/2 {@code RST_STREAM} cancellation.
+ * sharding, async off-selector DNS resolution, zero-copy frame parsing, coalesced {@code HEADERS+DATA}
+ * writes, off-selector Protobuf response decoding, persistent multiplexed connections per replica,
+ * round-robin load balancing with 1 failover retry on transient/UNAVAILABLE failures,
+ * {@code grpc-timeout} propagation, and immediate HTTP/2 {@code RST_STREAM} cancellation.
  */
 public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
@@ -78,6 +79,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     // HTTP/2 constants (RFC 9113)
     private static final byte[] CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final ByteBuffer EMPTY_BYTE_BUFFER = ByteBuffer.allocate(0);
     private static final int FRAME_HEADER_LEN = 9;
     private static final int LOCAL_INITIAL_WINDOW_SIZE = 4 * 1024 * 1024;
     private static final int DEFAULT_WINDOW_SIZE = 65_535;
@@ -85,6 +87,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     private static final int LOCAL_MAX_FRAME_SIZE = 16_384;
     private static final int MAX_STREAM_ID = Integer.MAX_VALUE - 4;
     private static final int MAX_SELECTOR_SHARDS = 4;
+    private static final int MAX_INITIAL_RESPONSE_PREALLOC = 64 * 1024;
+    private static final int MAX_HEADER_BLOCK_BYTES = 128 * 1024;
+    private static final int MAX_PENDING_WRITE_BUFFERS = 2048;
     private static final long MIN_RETRY_REMAINING_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
 
     // Frame types
@@ -107,6 +112,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     private static final int FLAG_PRIORITY = 0x20;
 
     // HTTP/2 error codes
+    private static final int H2_ERR_FLOW_CONTROL = 0x3;
     private static final int H2_ERR_REFUSED_STREAM = 0x7;
     private static final int H2_ERR_CANCEL = 0x8;
 
@@ -126,6 +132,8 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     @Nullable
     private final SSLContext sslContext;
     private final Executor callbackExecutor;
+    @Nullable
+    private final Semaphore dnsPermits;
 
     private final byte[][] endpointHeaderPrefixes;
     private final Semaphore concurrencyPermits;
@@ -147,6 +155,36 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         Executor selectorExecutor,
         Executor callbackExecutor
     ) throws IOException {
+        this(
+            providerName,
+            endpoints,
+            connectionsPerEndpoint,
+            timeoutNanos,
+            connectTimeoutNanos,
+            maxConcurrentRequests,
+            authHeaderName,
+            authHeaderValue,
+            sslContext,
+            selectorExecutor,
+            callbackExecutor,
+            null
+        );
+    }
+
+    public AsyncHttp2GrpcClient(
+        String providerName,
+        List<GrpcEndpoint> endpoints,
+        int connectionsPerEndpoint,
+        long timeoutNanos,
+        long connectTimeoutNanos,
+        int maxConcurrentRequests,
+        @Nullable String authHeaderName,
+        @Nullable String authHeaderValue,
+        @Nullable SSLContext sslContext,
+        Executor selectorExecutor,
+        Executor callbackExecutor,
+        @Nullable Semaphore dnsPermits
+    ) throws IOException {
         this.providerName = Objects.requireNonNull(providerName, "providerName must not be null");
         if (endpoints == null || endpoints.isEmpty()) {
             throw new IllegalArgumentException("endpoints must not be empty");
@@ -158,7 +196,18 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         this.maxConcurrentRequests = Math.max(1, maxConcurrentRequests);
         this.sslContext = sslContext;
         this.callbackExecutor = Objects.requireNonNull(callbackExecutor, "callbackExecutor must not be null");
+        this.dnsPermits = dnsPermits;
         this.concurrencyPermits = new Semaphore(this.maxConcurrentRequests);
+
+        String normalizedAuthHeader = authHeaderName != null && authHeaderName.isEmpty() == false
+            ? authHeaderName.toLowerCase(Locale.ROOT)
+            : null;
+        if (normalizedAuthHeader != null) {
+            HpackCodec.validateHeaderToken("auth_header", normalizedAuthHeader);
+        }
+        if (authHeaderValue != null && authHeaderValue.isEmpty() == false) {
+            HpackCodec.validateHeaderValue("auth_value", authHeaderValue);
+        }
 
         int epCount = this.endpoints.size();
         this.endpointHeaderPrefixes = new byte[epCount][];
@@ -169,7 +218,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 ep.tls(),
                 ep.authority(),
                 RESCORE_GRPC_PATH,
-                authHeaderName,
+                normalizedAuthHeader,
                 authHeaderValue
             );
             this.endpointConnRr[i] = new AtomicInteger(0);
@@ -190,6 +239,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         throw rex;
                     }
                     break;
+                } catch (RuntimeException | Error ex) {
+                    shard.abortBeforeStart();
+                    throw ex;
                 }
             }
         } catch (RuntimeException | Error | IOException ex) {
@@ -261,16 +313,39 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     }
 
     private void routeToEndpoint(RpcAttempt attempt) {
+        if (closed.get()) {
+            attempt.completeExceptionally(new ClientClosedException("gRPC rescore client [" + providerName + "] is closed"));
+            return;
+        }
         int epIdx = attempt.currentEndpointIdx;
         int connSlot = Math.floorMod(endpointConnRr[epIdx].getAndIncrement(), connectionsPerEndpoint);
         int flatSlot = epIdx * connectionsPerEndpoint + connSlot;
-        SelectorShard target = shards[flatSlot % shards.length];
+        SelectorShard target = selectLiveShard(flatSlot % shards.length);
+        if (target == null) {
+            attempt.completeExceptionally(new ClientClosedException("gRPC rescore client [" + providerName + "] is closed"));
+            return;
+        }
         attempt.activeShard = target;
         if (attempt.cancelled || attempt.resultFuture.isDone()) {
             attempt.releasePermitOnce.run();
             return;
         }
-        target.enqueue(() -> target.dispatchAttempt(attempt, epIdx, flatSlot));
+        target.enqueueDispatch(attempt, epIdx, flatSlot);
+    }
+
+    @Nullable
+    private SelectorShard selectLiveShard(int preferredIdx) {
+        SelectorShard preferred = shards[preferredIdx];
+        if (preferred.isExited() == false) {
+            return preferred;
+        }
+        for (int i = 1; i < shards.length; i++) {
+            SelectorShard candidate = shards[(preferredIdx + i) % shards.length];
+            if (candidate.isExited() == false) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -285,6 +360,25 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
     }
 
+    private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        if (host.indexOf(':') >= 0) {
+            return true; // IPv6 literal
+        }
+        int dots = 0;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c == '.') {
+                dots++;
+            } else if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return dots == 3;
+    }
+
     private final class SelectorShard {
         private final Selector selector;
         private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
@@ -293,13 +387,19 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         private final List<RpcAttempt> pendingAttempts = new ArrayList<>();
         private final CountDownLatch loopExitedLatch = new CountDownLatch(1);
         private volatile Thread selectorThread;
+        private volatile boolean exited;
 
         SelectorShard(int totalSlots) throws IOException {
             this.selector = Selector.open();
             this.connectionSlots = new H2Connection[totalSlots];
         }
 
+        boolean isExited() {
+            return exited;
+        }
+
         void abortBeforeStart() {
+            exited = true;
             loopExitedLatch.countDown();
             try {
                 selector.close();
@@ -308,7 +408,32 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
         void enqueue(Runnable task) {
             tasks.add(task);
+            if (closed.get() || exited) {
+                drainClosedTasks();
+                return;
+            }
             selector.wakeup();
+        }
+
+        void enqueueDispatch(RpcAttempt attempt, int epIdx, int flatSlot) {
+            Runnable dispatchTask = () -> dispatchAttempt(attempt, epIdx, flatSlot);
+            tasks.add(dispatchTask);
+            if (closed.get() || exited) {
+                drainClosedTasks();
+                return;
+            }
+            selector.wakeup();
+        }
+
+        private void drainClosedTasks() {
+            Runnable task;
+            while ((task = tasks.poll()) != null) {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    logger.debug("Error draining closed selector task for [{}]", providerName, t);
+                }
+            }
         }
 
         void wakeup() {
@@ -364,6 +489,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     logger.error("Unexpected error in external_rescore HTTP/2 selector loop for [{}]", providerName, t);
                 }
             } finally {
+                exited = true;
                 shutdownAllOnSelector();
                 loopExitedLatch.countDown();
             }
@@ -401,7 +527,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             Iterator<RpcAttempt> it = pendingAttempts.iterator();
             while (it.hasNext()) {
                 RpcAttempt a = it.next();
-                if (a.finished || a.activeShard != this) {
+                if (a.activeShard != this || a.finished) {
                     it.remove();
                     continue;
                 }
@@ -426,18 +552,29 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void cleanupDrainingConnections() {
+            long now = System.nanoTime();
             Iterator<H2Connection> it = drainingConnections.iterator();
             while (it.hasNext()) {
                 H2Connection conn = it.next();
-                if (conn.isClosed() || (conn.activeStreams.isEmpty() && conn.queuedAttempts.isEmpty() && conn.hasPendingWrites() == false)) {
-                    conn.closeQuietly();
+                boolean drainExpired = conn.drainDeadlineNanos > 0L && now >= conn.drainDeadlineNanos;
+                if (conn.isClosed()
+                    || drainExpired
+                    || (conn.activeStreams.isEmpty() && conn.queuedAttempts.isEmpty() && conn.hasPendingWrites() == false)) {
+                    if (drainExpired && conn.isClosed() == false) {
+                        conn.failConnection(
+                            new TimeoutException("Draining HTTP/2 connection timed out [" + conn.endpoint.authority() + "]"),
+                            false
+                        );
+                    } else {
+                        conn.closeQuietly();
+                    }
                     it.remove();
                 }
             }
         }
 
         void dispatchAttempt(RpcAttempt attempt, int epIdx, int flatSlot) {
-            if (closed.get()) {
+            if (closed.get() || exited) {
                 attempt.completeExceptionally(new ClientClosedException("gRPC rescore client [" + providerName + "] is closed"));
                 return;
             }
@@ -473,7 +610,6 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             if (existing != null && existing.canAcceptNewStream()) {
                 return existing;
             }
-            // Check if another connection for the same endpoint owned by this shard is already open
             int baseSlot = epIdx * connectionsPerEndpoint;
             for (int c = 0; c < connectionsPerEndpoint; c++) {
                 int slot = baseSlot + c;
@@ -485,10 +621,8 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
             }
             if (existing != null && existing.isClosed() == false) {
-                if (existing.isDraining()) {
-                    drainingConnections.add(existing);
-                } else {
-                    return existing; // still connecting/handshaking
+                if (existing.isDraining() == false) {
+                    return existing; // still resolving DNS / connecting / handshaking
                 }
             }
             GrpcEndpoint ep = endpoints.get(epIdx);
@@ -496,7 +630,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 H2Connection fresh = new H2Connection(this, epIdx, preferredFlatSlot, ep);
                 connectionSlots[preferredFlatSlot] = fresh;
                 return fresh;
-            } catch (IOException ex) {
+            } catch (IOException | RuntimeException ex) {
                 logger.debug("Failed to initiate TCP connection to [{}]: {}", ep.authority(), ex.getMessage());
                 connectionSlots[preferredFlatSlot] = null;
                 return null;
@@ -546,11 +680,13 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             }
             drainingConnections.clear();
             for (RpcAttempt a : pendingAttempts) {
-                if (a.finished == false && a.activeShard == this) {
+                if (a.activeShard == this && a.finished == false) {
                     a.completeExceptionally(closedEx);
                 }
             }
             pendingAttempts.clear();
+            // Drain any tasks that raced with shutdown so no queued CompletableFuture ever hangs.
+            drainClosedTasks();
             try {
                 selector.close();
             } catch (IOException ignored) {}
@@ -568,7 +704,6 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         @Nullable
         volatile SelectorShard activeShard;
 
-        // Mutated only by the active SelectorShard thread
         @Nullable
         SelectorShard trackedOnShard;
         int currentEndpointIdx;
@@ -578,7 +713,6 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         H2Connection connection;
         int streamId = -1;
 
-        // Per-stream send/recv state
         int sendOffset;
         int sendWindow;
         int unackedRecvBytes;
@@ -630,7 +764,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         | ((src[off + 3] & 0xFF) << 8)
                         | (src[off + 4] & 0xFF);
                     if (msgLen >= 0 && msgLen <= RescoreProtoCodec.MAX_MESSAGE_BYTES) {
-                        initialCap = Math.max(needed, 5 + msgLen);
+                        // Cap upfront pre-allocation to prevent 5-byte LPM OOM amplification attacks
+                        // while still allocating exact size in 1 shot for typical <= 64 KiB responses.
+                        initialCap = Math.max(needed, Math.min(5 + msgLen, MAX_INITIAL_RESPONSE_PREALLOC));
                     }
                 }
                 respBuf = new byte[initialCap];
@@ -718,6 +854,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     }
 
     private enum ConnState {
+        RESOLVING_DNS,
         CONNECTING,
         TLS_HANDSHAKING,
         OPEN,
@@ -730,12 +867,14 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         final int endpointIdx;
         final int flatSlot;
         final GrpcEndpoint endpoint;
-        final SocketChannel channel;
-        final SelectionKey key;
         final long connectDeadlineNanos;
+        @Nullable
+        SocketChannel channel;
+        @Nullable
+        SelectionKey key;
         ConnState state;
+        long drainDeadlineNanos;
 
-        // TLS state (only when endpoint.tls())
         @Nullable
         SSLEngine sslEngine;
         @Nullable
@@ -743,11 +882,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         @Nullable
         ByteBuffer netOut;
 
-        // Plaintext HTTP/2 framing buffers
         final Queue<ByteBuffer> plainWriteQueue = new ArrayDeque<>();
         ByteBuffer plainReadBuf = ByteBuffer.allocate(64 * 1024);
 
-        // HTTP/2 protocol state
         int nextStreamId = 1;
         int peerMaxFrameSize = LOCAL_MAX_FRAME_SIZE;
         int peerInitialWindowSize = DEFAULT_WINDOW_SIZE;
@@ -755,10 +892,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         long connSendWindow = DEFAULT_WINDOW_SIZE;
         int connUnackedRecvBytes = 0;
 
-        // CONTINUATION reassembly state
         int continuationStreamId = -1;
         boolean continuationEndStream;
-        final ByteArrayOutputStream headerBlockBuf = new ByteArrayOutputStream(512);
+        ByteArrayOutputStream headerBlockBuf = new ByteArrayOutputStream(512);
 
         final Queue<RpcAttempt> queuedAttempts = new ArrayDeque<>();
         final Map<Integer, RpcAttempt> activeStreams = new HashMap<>();
@@ -769,13 +905,76 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             this.flatSlot = flatSlot;
             this.endpoint = endpoint;
             this.connectDeadlineNanos = System.nanoTime() + connectTimeoutNanos;
-            this.channel = SocketChannel.open();
+            if (isIpLiteral(endpoint.host())) {
+                startTcpConnect(new InetSocketAddress(endpoint.host(), endpoint.port()));
+            } else {
+                this.state = ConnState.RESOLVING_DNS;
+                startAsyncDnsResolution();
+            }
+        }
+
+        private void startAsyncDnsResolution() {
+            Runnable resolveTask = () -> {
+                boolean acquired = false;
+                if (dnsPermits != null) {
+                    if (dnsPermits.tryAcquire() == false) {
+                        shard.enqueue(
+                            () -> failConnection(
+                                new IOException("DNS resolution concurrency saturated for [" + endpoint.authority() + "]"),
+                                true
+                            )
+                        );
+                        return;
+                    }
+                    acquired = true;
+                }
+                try {
+                    InetAddress addr = InetAddress.getByName(endpoint.host());
+                    InetSocketAddress sockAddr = new InetSocketAddress(addr, endpoint.port());
+                    shard.enqueue(() -> onDnsResolved(sockAddr));
+                } catch (Throwable t) {
+                    shard.enqueue(() -> failConnection(t, true));
+                } finally {
+                    if (acquired) {
+                        dnsPermits.release();
+                    }
+                }
+            };
             try {
-                channel.configureBlocking(false);
-                channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-                channel.setOption(StandardSocketOptions.SO_KEEPALIVE, true);
-                boolean connected = channel.connect(new InetSocketAddress(endpoint.host(), endpoint.port()));
-                this.key = channel.register(shard.selector, connected ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT, this);
+                callbackExecutor.execute(resolveTask);
+            } catch (RejectedExecutionException rex) {
+                failConnection(rex, true);
+            }
+        }
+
+        private void onDnsResolved(InetSocketAddress addr) {
+            if (state != ConnState.RESOLVING_DNS) {
+                return;
+            }
+            if (System.nanoTime() >= connectDeadlineNanos) {
+                failConnection(
+                    new TimeoutException("Timed out resolving gRPC endpoint [" + endpoint.authority() + "]"),
+                    true
+                );
+                return;
+            }
+            try {
+                startTcpConnect(addr);
+            } catch (IOException | RuntimeException ex) {
+                failConnection(ex, true);
+            }
+        }
+
+        private void startTcpConnect(InetSocketAddress addr) throws IOException {
+            SocketChannel ch = SocketChannel.open();
+            try {
+                ch.configureBlocking(false);
+                ch.setOption(StandardSocketOptions.TCP_NODELAY, true);
+                ch.setOption(StandardSocketOptions.SO_KEEPALIVE, true);
+                boolean connected = ch.connect(addr);
+                SelectionKey k = ch.register(shard.selector, connected ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT, this);
+                this.channel = ch;
+                this.key = k;
                 if (connected) {
                     onTcpConnected();
                 } else {
@@ -783,14 +982,14 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
             } catch (IOException | RuntimeException ex) {
                 try {
-                    channel.close();
+                    ch.close();
                 } catch (IOException ignored) {}
                 throw ex;
             }
         }
 
         boolean isConnectingOrHandshaking() {
-            return state == ConnState.CONNECTING || state == ConnState.TLS_HANDSHAKING;
+            return state == ConnState.RESOLVING_DNS || state == ConnState.CONNECTING || state == ConnState.TLS_HANDSHAKING;
         }
 
         boolean isDraining() {
@@ -815,7 +1014,10 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             attempt.connection = this;
             if (state == ConnState.OPEN && activeStreams.size() < peerMaxConcurrentStreams && nextStreamId <= MAX_STREAM_ID) {
                 startStream(attempt);
-            } else if (state == ConnState.CONNECTING || state == ConnState.TLS_HANDSHAKING || state == ConnState.OPEN) {
+            } else if (state == ConnState.RESOLVING_DNS
+                || state == ConnState.CONNECTING
+                || state == ConnState.TLS_HANDSHAKING
+                || state == ConnState.OPEN) {
                 queuedAttempts.add(attempt);
             } else {
                 attempt.connection = null;
@@ -857,19 +1059,14 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
         private void enterOpenState() {
             this.state = ConnState.OPEN;
-            // Coalesce HTTP/2 preface + initial SETTINGS + connection WINDOW_UPDATE into a single write
             int connDelta = LOCAL_INITIAL_WINDOW_SIZE - DEFAULT_WINDOW_SIZE;
             int totalLen = CLIENT_PREFACE.length + (FRAME_HEADER_LEN + 24) + (connDelta > 0 ? (FRAME_HEADER_LEN + 4) : 0);
             ByteBuffer initBuf = ByteBuffer.allocate(totalLen);
             initBuf.put(CLIENT_PREFACE);
             putFrameHeader(initBuf, 24, TYPE_SETTINGS, 0, 0);
-            // SETTINGS_HEADER_TABLE_SIZE (0x1) = 0
             putSetting(initBuf, 0x1, 0);
-            // SETTINGS_ENABLE_PUSH (0x2) = 0
             putSetting(initBuf, 0x2, 0);
-            // SETTINGS_INITIAL_WINDOW_SIZE (0x4) = 4 MiB
             putSetting(initBuf, 0x4, LOCAL_INITIAL_WINDOW_SIZE);
-            // SETTINGS_MAX_FRAME_SIZE (0x5) = 16384
             putSetting(initBuf, 0x5, LOCAL_MAX_FRAME_SIZE);
             if (connDelta > 0) {
                 putFrameHeader(initBuf, 4, TYPE_WINDOW_UPDATE, 0, 0);
@@ -918,7 +1115,6 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 && dataLen <= peerMaxFrameSize
                 && connSendWindow >= dataLen
                 && attempt.sendWindow >= dataLen) {
-                // Fast path: single coalesced HEADERS(END_HEADERS) + DATA(END_STREAM) write
                 ByteBuffer buf = ByteBuffer.allocate(FRAME_HEADER_LEN + headerBlock.length + FRAME_HEADER_LEN + dataLen);
                 putFrameHeader(buf, headerBlock.length, TYPE_HEADERS, FLAG_END_HEADERS, streamId);
                 buf.put(headerBlock);
@@ -960,7 +1156,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             while (attempt.sendOffset < total) {
                 long avail = Math.min(connSendWindow, attempt.sendWindow);
                 if (avail <= 0L) {
-                    return; // Wait for peer WINDOW_UPDATE
+                    return;
                 }
                 int chunk = (int) Math.min(Math.min(avail, peerMaxFrameSize), total - attempt.sendOffset);
                 boolean endStream = (attempt.sendOffset + chunk == total);
@@ -987,6 +1183,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void writeSettingsAck() {
+            checkControlWriteQueueBound();
             ByteBuffer buf = ByteBuffer.allocate(FRAME_HEADER_LEN);
             putFrameHeader(buf, 0, TYPE_SETTINGS, FLAG_ACK, 0);
             buf.flip();
@@ -994,11 +1191,20 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void writePingAck(byte[] src, int off) {
+            checkControlWriteQueueBound();
             ByteBuffer buf = ByteBuffer.allocate(FRAME_HEADER_LEN + 8);
             putFrameHeader(buf, 8, TYPE_PING, FLAG_ACK, 0);
             buf.put(src, off, 8);
             buf.flip();
             enqueuePlain(buf);
+        }
+
+        private void checkControlWriteQueueBound() {
+            if (plainWriteQueue.size() >= MAX_PENDING_WRITE_BUFFERS) {
+                throw new RescoreProtocolException(
+                    "HTTP/2 outbound write queue exceeded limit [" + MAX_PENDING_WRITE_BUFFERS + "] (control-frame flood protection)"
+                );
+            }
         }
 
         private void writeWindowUpdate(int streamId, int increment) {
@@ -1089,7 +1295,13 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
                 int read = channel.read(netIn);
                 if (read < 0) {
-                    failConnection(new IOException("Peer closed TLS HTTP/2 connection [" + endpoint.authority() + "]"), true);
+                    // Process any already-buffered TLS records before failing on TCP EOF.
+                    if (netIn.position() > 0 && state != ConnState.TLS_HANDSHAKING) {
+                        unwrapBufferedNetIn();
+                    }
+                    if (state != ConnState.CLOSED) {
+                        failConnection(new IOException("Peer closed TLS HTTP/2 connection [" + endpoint.authority() + "]"), true);
+                    }
                     return;
                 }
                 if (state == ConnState.TLS_HANDSHAKING) {
@@ -1099,9 +1311,21 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     }
                     continue;
                 }
-                netIn.flip();
-                boolean unwrappedAny = false;
-                while (netIn.hasRemaining()) {
+                unwrapBufferedNetIn();
+                if (read == 0) {
+                    return;
+                }
+            }
+        }
+
+        private void unwrapBufferedNetIn() throws IOException {
+            if (netIn == null || netIn.position() == 0 || state == ConnState.CLOSED) {
+                return;
+            }
+            netIn.flip();
+            boolean unwrappedAny = false;
+            try {
+                while (netIn.hasRemaining() && state != ConnState.CLOSED) {
                     SSLEngineResult res = sslEngine.unwrap(netIn, plainReadBuf);
                     if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
                         plainReadBuf = growBuffer(
@@ -1111,7 +1335,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     } else if (res.getStatus() == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
                         break;
                     } else if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
-                        netIn.compact();
+                        if (unwrappedAny) {
+                            parseFramesFromPlainReadBuf();
+                        }
                         failConnection(new IOException("TLS peer sent close_notify [" + endpoint.authority() + "]"), true);
                         return;
                     } else {
@@ -1119,32 +1345,39 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                             unwrappedAny = true;
                         }
                         runDelegatedTasks(sslEngine);
-                        if (res.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                        if (sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                             wrapAndFlushTls();
                         }
                     }
                 }
+            } finally {
                 netIn.compact();
-                if (unwrappedAny) {
-                    parseFramesFromPlainReadBuf();
-                }
-                if (read == 0) {
-                    return;
-                }
+            }
+            if (unwrappedAny && state != ConnState.CLOSED) {
+                parseFramesFromPlainReadBuf();
             }
         }
 
         private void advanceTlsHandshake() throws IOException {
             while (state == ConnState.TLS_HANDSHAKING) {
+                // Always flush buffered TLS handshake records first so partial TCP writes never spin.
+                if (netOut.position() > 0 && drainNetOut() == false) {
+                    updateInterestOps();
+                    return;
+                }
                 SSLEngineResult.HandshakeStatus hs = sslEngine.getHandshakeStatus();
                 switch (hs) {
                     case NEED_TASK -> runDelegatedTasks(sslEngine);
                     case NEED_WRAP -> {
-                        ByteBuffer empty = ByteBuffer.allocate(0);
-                        SSLEngineResult res = sslEngine.wrap(empty, netOut);
+                        SSLEngineResult res = sslEngine.wrap(EMPTY_BYTE_BUFFER, netOut);
                         if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
                             netOut = growBuffer(netOut, netOut.capacity() * 2);
                             continue;
+                        }
+                        if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
+                            drainNetOut();
+                            failConnection(new IOException("TLS closed during handshake wrap with [" + endpoint.authority() + "]"), true);
+                            return;
                         }
                         if (drainNetOut() == false) {
                             updateInterestOps();
@@ -1198,16 +1431,20 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 );
             }
             enterOpenState();
-            if (plainReadBuf.position() > 0) {
+            if (plainReadBuf.position() > 0 && state != ConnState.CLOSED) {
                 parseFramesFromPlainReadBuf();
             }
             if (netIn != null && netIn.position() > 0 && state != ConnState.CLOSED) {
-                readAndUnwrapTls();
+                // Unwrap already-buffered post-handshake TLS records before reading socket EOF.
+                unwrapBufferedNetIn();
             }
         }
 
         private void flushWrites() {
-            if (state == ConnState.CLOSED || state == ConnState.CONNECTING || state == ConnState.TLS_HANDSHAKING) {
+            if (state == ConnState.CLOSED
+                || state == ConnState.RESOLVING_DNS
+                || state == ConnState.CONNECTING
+                || state == ConnState.TLS_HANDSHAKING) {
                 updateInterestOps();
                 return;
             }
@@ -1233,6 +1470,28 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         private void wrapAndFlushTls() throws IOException {
             if (drainNetOut() == false) {
                 return;
+            }
+            // Handle post-handshake TLS records (e.g. TLS 1.3 KeyUpdate / alerts) even when no app frames are queued.
+            while (true) {
+                SSLEngineResult.HandshakeStatus hs = sslEngine.getHandshakeStatus();
+                if (hs == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                    runDelegatedTasks(sslEngine);
+                } else if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                    SSLEngineResult res = sslEngine.wrap(EMPTY_BYTE_BUFFER, netOut);
+                    if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                        netOut = growBuffer(netOut, netOut.capacity() * 2);
+                        continue;
+                    }
+                    if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
+                        drainNetOut();
+                        throw new IOException("SSLEngine closed during post-handshake wrap");
+                    }
+                    if (drainNetOut() == false) {
+                        return;
+                    }
+                } else {
+                    break;
+                }
             }
             while (plainWriteQueue.isEmpty() == false) {
                 ByteBuffer head = plainWriteQueue.peek();
@@ -1269,7 +1528,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void updateInterestOps() {
-            if (state == ConnState.CLOSED || key.isValid() == false) {
+            if (state == ConnState.CLOSED || key == null || key.isValid() == false) {
                 return;
             }
             if (state == ConnState.CONNECTING) {
@@ -1324,6 +1583,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 if (type != TYPE_CONTINUATION || streamId != continuationStreamId) {
                     throw new RescoreProtocolException("Expected HTTP/2 CONTINUATION frame for stream [" + continuationStreamId + "]");
                 }
+                if (headerBlockBuf.size() + len > MAX_HEADER_BLOCK_BYTES) {
+                    throw new RescoreProtocolException(
+                        "HTTP/2 header block exceeded max size [" + MAX_HEADER_BLOCK_BYTES + "]"
+                    );
+                }
                 headerBlockBuf.write(buf, off, len);
                 if ((flags & FLAG_END_HEADERS) != 0) {
                     int sid = continuationStreamId;
@@ -1331,7 +1595,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     byte[] block = headerBlockBuf.toByteArray();
                     continuationStreamId = -1;
                     continuationEndStream = false;
-                    headerBlockBuf.reset();
+                    if (block.length > 8192) {
+                        headerBlockBuf = new ByteArrayOutputStream(512);
+                    } else {
+                        headerBlockBuf.reset();
+                    }
                     processCompleteHeaderBlock(sid, endStream, block, 0, block.length);
                 }
                 return;
@@ -1342,10 +1610,15 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 case TYPE_HEADERS -> handleHeadersFrame(flags, streamId, buf, off, len);
                 case TYPE_WINDOW_UPDATE -> handleWindowUpdateFrame(streamId, buf, off, len);
                 case TYPE_SETTINGS -> handleSettingsFrame(flags, streamId, buf, off, len);
-                case TYPE_PING -> handlePingFrame(flags, buf, off, len);
+                case TYPE_PING -> handlePingFrame(flags, streamId, buf, off, len);
                 case TYPE_RST_STREAM -> handleRstStreamFrame(streamId, buf, off, len);
-                case TYPE_GOAWAY -> handleGoAwayFrame(buf, off, len);
-                case TYPE_PRIORITY -> { /* ignored */ }
+                case TYPE_GOAWAY -> handleGoAwayFrame(streamId, buf, off, len);
+                case TYPE_PRIORITY -> {
+                    if (streamId == 0 || len != 5) {
+                        throw new RescoreProtocolException("Invalid PRIORITY frame (stream=" + streamId + ", len=" + len + ")");
+                    }
+                }
+                case TYPE_CONTINUATION -> throw new RescoreProtocolException("Unexpected HTTP/2 CONTINUATION frame without preceding HEADERS");
                 case TYPE_PUSH_PROMISE -> throw new RescoreProtocolException("Peer sent PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0");
                 default -> { /* ignore unknown extension frames per RFC 9113 §4.1 */ }
             }
@@ -1356,6 +1629,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 throw new RescoreProtocolException("SETTINGS frame on non-zero stream [" + streamId + "]");
             }
             if ((flags & FLAG_ACK) != 0) {
+                if (len != 0) {
+                    throw new RescoreProtocolException("SETTINGS ACK frame with non-zero length [" + len + "]");
+                }
                 return;
             }
             if ((len % 6) != 0) {
@@ -1377,7 +1653,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         int delta = (int) val - peerInitialWindowSize;
                         peerInitialWindowSize = (int) val;
                         for (RpcAttempt a : activeStreams.values()) {
-                            a.sendWindow += delta;
+                            long updated = (long) a.sendWindow + delta;
+                            if (updated > Integer.MAX_VALUE) {
+                                throw new RescoreProtocolException("HTTP/2 stream send window overflow on SETTINGS update");
+                            }
+                            a.sendWindow = (int) updated;
                         }
                         flushFlowControlledData();
                     }
@@ -1394,7 +1674,10 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             drainQueuedAttempts();
         }
 
-        private void handlePingFrame(int flags, byte[] buf, int off, int len) {
+        private void handlePingFrame(int flags, int streamId, byte[] buf, int off, int len) {
+            if (streamId != 0) {
+                throw new RescoreProtocolException("PING frame on non-zero stream [" + streamId + "]");
+            }
             if (len != 8) {
                 throw new RescoreProtocolException("Invalid PING frame length [" + len + "]");
             }
@@ -1415,12 +1698,23 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 throw new RescoreProtocolException("Invalid WINDOW_UPDATE increment [" + inc + "]");
             }
             if (streamId == 0) {
+                if (connSendWindow + inc > Integer.MAX_VALUE) {
+                    throw new RescoreProtocolException("HTTP/2 connection send window overflow");
+                }
                 connSendWindow += inc;
                 flushFlowControlledData();
             } else {
                 RpcAttempt a = activeStreams.get(streamId);
                 if (a != null) {
-                    a.sendWindow += inc;
+                    long updated = (long) a.sendWindow + inc;
+                    if (updated > Integer.MAX_VALUE) {
+                        activeStreams.remove(streamId);
+                        writeRstStream(streamId, H2_ERR_FLOW_CONTROL);
+                        a.completeExceptionally(new RescoreProtocolException("HTTP/2 stream send window overflow"));
+                        drainQueuedAttempts();
+                        return;
+                    }
+                    a.sendWindow = (int) updated;
                     if (a.sendOffset < a.grpcFrame.length) {
                         writeStreamData(a);
                     }
@@ -1429,6 +1723,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void handleHeadersFrame(int flags, int streamId, byte[] buf, int off, int len) {
+            if (streamId == 0) {
+                throw new RescoreProtocolException("HEADERS frame on stream 0");
+            }
             int start = off;
             int end = off + len;
             if ((flags & FLAG_PADDED) != 0) {
@@ -1444,14 +1741,18 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             if (start > end) {
                 throw new RescoreProtocolException("Invalid HEADERS frame padding/priority bounds");
             }
+            int fragLen = end - start;
+            if (fragLen > MAX_HEADER_BLOCK_BYTES) {
+                throw new RescoreProtocolException("HTTP/2 HEADERS block exceeds max size [" + MAX_HEADER_BLOCK_BYTES + "]");
+            }
             boolean endStream = (flags & FLAG_END_STREAM) != 0;
             if ((flags & FLAG_END_HEADERS) != 0) {
-                processCompleteHeaderBlock(streamId, endStream, buf, start, end - start);
+                processCompleteHeaderBlock(streamId, endStream, buf, start, fragLen);
             } else {
                 continuationStreamId = streamId;
                 continuationEndStream = endStream;
                 headerBlockBuf.reset();
-                headerBlockBuf.write(buf, start, end - start);
+                headerBlockBuf.write(buf, start, fragLen);
             }
         }
 
@@ -1485,6 +1786,9 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void handleDataFrame(int flags, int streamId, byte[] buf, int off, int len) {
+            if (streamId == 0) {
+                throw new RescoreProtocolException("DATA frame on stream 0");
+            }
             if (len > 0) {
                 connUnackedRecvBytes += len;
                 if (connUnackedRecvBytes >= WINDOW_UPDATE_THRESHOLD) {
@@ -1577,9 +1881,13 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void handleRstStreamFrame(int streamId, byte[] buf, int off, int len) {
-            int errCode = len >= 4
-                ? (((buf[off] & 0xFF) << 24) | ((buf[off + 1] & 0xFF) << 16) | ((buf[off + 2] & 0xFF) << 8) | (buf[off + 3] & 0xFF))
-                : -1;
+            if (streamId == 0 || len != 4) {
+                throw new RescoreProtocolException("Invalid RST_STREAM frame (stream=" + streamId + ", len=" + len + ")");
+            }
+            int errCode = ((buf[off] & 0xFF) << 24)
+                | ((buf[off + 1] & 0xFF) << 16)
+                | ((buf[off + 2] & 0xFF) << 8)
+                | (buf[off + 3] & 0xFF);
             RpcAttempt attempt = activeStreams.remove(streamId);
             drainQueuedAttempts();
             if (attempt == null) {
@@ -1597,19 +1905,17 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             );
         }
 
-        private void handleGoAwayFrame(byte[] buf, int off, int len) {
-            int lastStreamId = len >= 4
-                ? (((buf[off] & 0x7F) << 24) | ((buf[off + 1] & 0xFF) << 16) | ((buf[off + 2] & 0xFF) << 8) | (buf[off + 3] & 0xFF))
-                : 0;
+        private void handleGoAwayFrame(int streamId, byte[] buf, int off, int len) {
+            if (streamId != 0 || len < 8) {
+                throw new RescoreProtocolException("Invalid GOAWAY frame (stream=" + streamId + ", len=" + len + ")");
+            }
+            int lastStreamId = ((buf[off] & 0x7F) << 24)
+                | ((buf[off + 1] & 0xFF) << 16)
+                | ((buf[off + 2] & 0xFF) << 8)
+                | (buf[off + 3] & 0xFF);
             transitionToDraining();
 
             List<RpcAttempt> toRetry = new ArrayList<>();
-            while (queuedAttempts.isEmpty() == false) {
-                RpcAttempt q = queuedAttempts.poll();
-                if (q != null) {
-                    toRetry.add(q);
-                }
-            }
             Iterator<Map.Entry<Integer, RpcAttempt>> it = activeStreams.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<Integer, RpcAttempt> entry = it.next();
@@ -1631,8 +1937,25 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         private void transitionToDraining() {
             if (state == ConnState.OPEN) {
                 state = ConnState.DRAINING;
+                drainDeadlineNanos = System.nanoTime() + Math.max(timeoutNanos, TimeUnit.SECONDS.toNanos(5));
                 shard.detachConnection(flatSlot, this);
                 shard.drainingConnections.add(this);
+                // Re-route any queued attempts immediately so stream-ID exhaustion or GOAWAY never strands them.
+                List<RpcAttempt> queued = new ArrayList<>(queuedAttempts.size());
+                while (queuedAttempts.isEmpty() == false) {
+                    RpcAttempt q = queuedAttempts.poll();
+                    if (q != null) {
+                        queued.add(q);
+                    }
+                }
+                for (RpcAttempt a : queued) {
+                    a.connection = null;
+                    shard.handleAttemptFailure(
+                        a,
+                        new RescoreProtocolException("HTTP/2 connection draining", GRPC_UNAVAILABLE, true),
+                        true
+                    );
+                }
             }
         }
 
@@ -1661,12 +1984,16 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
         void closeQuietly() {
             state = ConnState.CLOSED;
-            try {
-                key.cancel();
-            } catch (Throwable ignored) {}
-            try {
-                channel.close();
-            } catch (IOException ignored) {}
+            if (key != null) {
+                try {
+                    key.cancel();
+                } catch (Throwable ignored) {}
+            }
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (IOException ignored) {}
+            }
         }
 
         private static void putFrameHeader(ByteBuffer buf, int length, int type, int flags, int streamId) {

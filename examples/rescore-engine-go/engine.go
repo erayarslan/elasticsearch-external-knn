@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,12 @@ type VectorStore struct {
 // NewSyntheticVectorStore generates deterministic L2-normalized vectors for doc IDs 1..numDocs
 // using SplitMix64 (matching ExternalRescoreVsEsRescoreBenchmark.java bit-for-bit).
 func NewSyntheticVectorStore(numDocs, dims int, seed int64) *VectorStore {
+	if numDocs < 0 || dims <= 0 {
+		panic("numDocs must be >= 0 and dims must be > 0")
+	}
+	if numDocs > 0 && dims > math.MaxInt/numDocs {
+		panic("numDocs * dims overflows int")
+	}
 	data := make([]float32, numDocs*dims)
 	denseRows := make([]int32, numDocs+1)
 	for i := range denseRows {
@@ -51,14 +58,22 @@ func NewSyntheticVectorStore(numDocs, dims int, seed int64) *VectorStore {
 
 // NewMapVectorStore builds a VectorStore from arbitrary ID -> vector pairs (useful for tests/custom loaders).
 func NewMapVectorStore(dims int, vectors map[int64][]float32) *VectorStore {
+	if dims <= 0 {
+		panic("dims must be > 0")
+	}
 	data := make([]float32, 0, len(vectors)*dims)
 	sparse := make(map[int64]int32, len(vectors))
 	row := int32(0)
 	for id, v := range vectors {
+		if len(v) != dims {
+			panic("vector dimension mismatch in NewMapVectorStore")
+		}
 		off := len(data)
 		data = append(data, make([]float32, dims)...)
 		copy(data[off:off+dims], v)
-		normalizeInPlace(data[off : off+dims])
+		if !normalizeInPlace(data[off : off+dims]) {
+			panic("vector must be finite with non-zero L2 norm in NewMapVectorStore")
+		}
 		sparse[id] = row
 		row++
 	}
@@ -87,24 +102,33 @@ func (s *VectorStore) lookupRow(id int64) int32 {
 
 // CosineRescoreServer implements externalknn.rescore.v1.RescoreEngine over standard gRPC.
 type CosineRescoreServer struct {
-	store         *VectorStore
-	authToken     string
-	requestsTotal atomic.Uint64
-	docsScored    atomic.Uint64
+	store          *VectorStore
+	authEnabled    bool
+	authTokenBytes []byte
+	authBearerBytes []byte
+	requestsTotal  atomic.Uint64
+	docsScored     atomic.Uint64
 }
 
 func NewCosineRescoreServer(store *VectorStore, authToken string) *CosineRescoreServer {
-	return &CosineRescoreServer{
-		store:     store,
-		authToken: strings.TrimSpace(authToken),
+	trimmed := strings.TrimSpace(authToken)
+	if authToken != "" && trimmed == "" {
+		panic("authToken must not be whitespace-only")
 	}
+	srv := &CosineRescoreServer{store: store}
+	if trimmed != "" {
+		srv.authEnabled = true
+		srv.authTokenBytes = []byte(trimmed)
+		srv.authBearerBytes = []byte("Bearer " + trimmed)
+	}
+	return srv
 }
 
 func (s *CosineRescoreServer) RequestsTotal() uint64 { return s.requestsTotal.Load() }
 func (s *CosineRescoreServer) DocsScored() uint64    { return s.docsScored.Load() }
 
 func (s *CosineRescoreServer) Rescore(ctx context.Context, req *pb.RescoreRequest) (*pb.RescoreResponse, error) {
-	if s.authToken != "" {
+	if s.authEnabled {
 		if err := s.verifyAuth(ctx); err != nil {
 			return nil, err
 		}
@@ -190,9 +214,10 @@ func (s *CosineRescoreServer) verifyAuth(ctx context.Context) error {
 		return status.Error(codes.Unauthenticated, "missing authorization metadata")
 	}
 	vals := md.Get("authorization")
-	expectedBearer := "Bearer " + s.authToken
 	for _, v := range vals {
-		if v == expectedBearer || v == s.authToken {
+		vb := []byte(v)
+		if subtle.ConstantTimeCompare(vb, s.authBearerBytes) == 1 ||
+			subtle.ConstantTimeCompare(vb, s.authTokenBytes) == 1 {
 			return nil
 		}
 	}

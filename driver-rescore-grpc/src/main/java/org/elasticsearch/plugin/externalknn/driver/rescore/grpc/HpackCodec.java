@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Zero-dependency RFC 7541 HPACK encoder/decoder tailored for stateless HTTP/2 gRPC clients
@@ -235,10 +236,13 @@ final class HpackCodec {
         writeLiteralNewName(out, "grpc-accept-encoding", "identity", false);
         // Optional credentials (never indexed: 0x10 prefix)
         if (authHeaderName != null && authHeaderName.isEmpty() == false && authHeaderValue != null && authHeaderValue.isEmpty() == false) {
-            if ("authorization".equals(authHeaderName)) {
+            String normalizedName = authHeaderName.toLowerCase(Locale.ROOT);
+            validateHeaderToken("auth_header", normalizedName);
+            validateHeaderValue("auth_value", authHeaderValue);
+            if ("authorization".equals(normalizedName)) {
                 writeLiteralIndexedName(out, 23, authHeaderValue, true);
             } else {
-                writeLiteralNewName(out, authHeaderName, authHeaderValue, true);
+                writeLiteralNewName(out, normalizedName, authHeaderValue, true);
             }
         }
         return out.toByteArray();
@@ -255,17 +259,18 @@ final class HpackCodec {
     ) {
         long clampedMs = Math.max(1L, timeoutMillis);
         String timeoutVal = clampedMs + "m";
+        String safeIndex = sanitizeAsciiMetadataValue(indexName);
         String shardVal = Integer.toString(shardId);
         int est = staticPrefix.length
             + HDR_GRPC_TIMEOUT_NAME.length + timeoutVal.length() + 4
-            + HDR_ES_INDEX_NAME.length + indexName.length() + 4
+            + HDR_ES_INDEX_NAME.length + safeIndex.length() + 4
             + HDR_ES_SHARD_ID_NAME.length + shardVal.length() + 4;
         OutBuf out = new OutBuf(est);
         out.writeBytes(staticPrefix);
         out.writeBytes(HDR_GRPC_TIMEOUT_NAME);
         writeRawString(out, timeoutVal);
         out.writeBytes(HDR_ES_INDEX_NAME);
-        writeRawString(out, indexName);
+        writeRawString(out, safeIndex);
         out.writeBytes(HDR_ES_SHARD_ID_NAME);
         writeRawString(out, shardVal);
         return out.toByteArray();
@@ -297,12 +302,14 @@ final class HpackCodec {
         int[] cursor = { offset };
         int end = offset + length;
 
+        boolean seenHeader = false;
         while (cursor[0] < end) {
             if (headers.size() >= MAX_HEADER_BLOCK_HEADERS) {
                 throw new RescoreProtocolException("HPACK header block exceeds max headers [" + MAX_HEADER_BLOCK_HEADERS + "]");
             }
             int first = block[cursor[0]] & 0xFF;
             if ((first & 0x80) != 0) {
+                seenHeader = true;
                 // Indexed Header Field (1xxxxxxx)
                 int index = decodeInt(block, cursor, end, 7);
                 if (index <= 0 || index >= STATIC_TABLE.length) {
@@ -312,6 +319,7 @@ final class HpackCodec {
                 }
                 headers.add(new Header(STATIC_TABLE[index][0], STATIC_TABLE[index][1]));
             } else if ((first & 0x40) != 0) {
+                seenHeader = true;
                 // Literal Header Field with Incremental Indexing (01xxxxxx)
                 // With max dynamic table size 0, RFC 7541 §4.4 immediately evicts any entry, leaving table empty.
                 int nameIdx = decodeInt(block, cursor, end, 6);
@@ -319,7 +327,12 @@ final class HpackCodec {
                 String value = decodeString(block, cursor, end);
                 headers.add(new Header(name, value));
             } else if ((first & 0x20) != 0) {
-                // Dynamic Table Size Update (001xxxxx)
+                // Dynamic Table Size Update (001xxxxx): RFC 7541 §4.2 requires it before any header field.
+                if (seenHeader) {
+                    throw new RescoreProtocolException(
+                        "HPACK dynamic table size update encountered after header field (RFC 7541 §4.2 violation)"
+                    );
+                }
                 int newSize = decodeInt(block, cursor, end, 5);
                 if (newSize != 0) {
                     throw new RescoreProtocolException(
@@ -327,6 +340,7 @@ final class HpackCodec {
                     );
                 }
             } else {
+                seenHeader = true;
                 // Literal without Indexing (0000xxxx) or Never Indexed (0001xxxx)
                 int nameIdx = decodeInt(block, cursor, end, 4);
                 String name = resolveName(block, cursor, end, nameIdx);
@@ -460,9 +474,9 @@ final class HpackCodec {
             throw new RescoreProtocolException("Truncated HPACK integer");
         }
         int mask = (1 << prefixBits) - 1;
-        int value = block[cursor[0]++] & mask;
+        long value = block[cursor[0]++] & mask;
         if (value < mask) {
-            return value;
+            return (int) value;
         }
         int shift = 0;
         while (true) {
@@ -470,15 +484,68 @@ final class HpackCodec {
                 throw new RescoreProtocolException("Truncated multi-byte HPACK integer");
             }
             int b = block[cursor[0]++] & 0xFF;
-            if (shift > 28) {
+            if (shift > 28 || (shift == 28 && (b & 0x7F) > 7)) {
                 throw new RescoreProtocolException("Overflowing HPACK integer");
             }
-            value += (b & 0x7F) << shift;
+            value += ((long) (b & 0x7F)) << shift;
+            if (value > Integer.MAX_VALUE) {
+                throw new RescoreProtocolException("Overflowing HPACK integer");
+            }
             if ((b & 0x80) == 0) {
-                return value;
+                return (int) value;
             }
             shift += 7;
         }
+    }
+
+    static void validateHeaderToken(String label, String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (ok == false) {
+                throw new IllegalArgumentException("[" + label + "] contains invalid HTTP/2 header name character");
+            }
+        }
+    }
+
+    static void validateHeaderValue(String label, String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                throw new IllegalArgumentException(
+                    "[" + label + "] must contain printable ASCII characters only (no CR/LF/control/non-ASCII)"
+                );
+            }
+        }
+    }
+
+    static String sanitizeAsciiMetadataValue(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        boolean allPrintableAscii = true;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                allPrintableAscii = false;
+                break;
+            }
+        }
+        if (allPrintableAscii) {
+            return raw;
+        }
+        byte[] utf8 = raw.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(utf8.length * 2);
+        final char[] hex = "0123456789ABCDEF".toCharArray();
+        for (byte b : utf8) {
+            int u = b & 0xFF;
+            if (u >= 0x20 && u <= 0x7E && u != '%') {
+                sb.append((char) u);
+            } else {
+                sb.append('%').append(hex[(u >>> 4) & 0xF]).append(hex[u & 0xF]);
+            }
+        }
+        return sb.toString();
     }
 
     private static void writeLiteralIndexedName(OutBuf out, int staticNameIndex, String value, boolean neverIndex) {

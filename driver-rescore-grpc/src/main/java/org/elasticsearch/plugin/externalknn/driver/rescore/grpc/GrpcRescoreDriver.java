@@ -32,6 +32,8 @@ import org.elasticsearch.plugin.externalknn.spi.ClientClosedException;
 import org.elasticsearch.plugin.externalknn.spi.DriverContext;
 
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +82,8 @@ public final class GrpcRescoreDriver implements RescoreDriver {
     private String currentApiKey;
     @Nullable
     private SSLContext currentSslContext;
+    @Nullable
+    private byte[] currentCaCertDigest;
 
     public GrpcRescoreDriver(
         String providerName,
@@ -95,7 +99,9 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             .get(nodeSettings);
 
         this.currentApiKey = extractOptionalApiKey(secureSettings, providerName);
-        this.currentSslContext = buildOptionalSslContext(secureSettings, providerName);
+        SslMaterial ssl = buildOptionalSslMaterial(secureSettings, providerName);
+        this.currentSslContext = ssl != null ? ssl.context() : null;
+        this.currentCaCertDigest = ssl != null ? ssl.sha256() : null;
         this.snapshot = createSnapshotLocked(providerSettings);
     }
 
@@ -140,32 +146,86 @@ public final class GrpcRescoreDriver implements RescoreDriver {
 
     @Override
     public void updateDynamicSettings(Settings providerSettings) {
-        AsyncHttp2GrpcClient oldClient;
-        long prevTimeoutNanos;
+        AsyncHttp2GrpcClient oldClient = null;
+        long prevTimeoutNanos = 0L;
         synchronized (configLock) {
             if (closed.get()) {
                 return;
             }
             RuntimeSnapshot prev = this.snapshot;
-            RuntimeSnapshot next = createSnapshotLocked(providerSettings);
-            this.snapshot = next;
+            List<GrpcEndpoint> endpoints = GrpcRescoreSettings.parseAndValidateEndpoints(providerName, providerSettings);
+            long timeoutNanos = ExternalRescoreSettings.PROVIDER_TIMEOUT
+                .getConcreteSettingForNamespace(providerName)
+                .get(providerSettings)
+                .nanos();
+            long connectTimeoutNanos = ExternalRescoreSettings.PROVIDER_CONNECT_TIMEOUT
+                .getConcreteSettingForNamespace(providerName)
+                .get(providerSettings)
+                .nanos();
+            int maxConcurrent = ExternalRescoreSettings.PROVIDER_MAX_CONCURRENT_REQUESTS
+                .getConcreteSettingForNamespace(providerName)
+                .get(providerSettings);
+            String authHeader = ExternalRescoreSettings.PROVIDER_AUTH_HEADER
+                .getConcreteSettingForNamespace(providerName)
+                .get(providerSettings);
+            String authScheme = ExternalRescoreSettings.PROVIDER_AUTH_SCHEME
+                .getConcreteSettingForNamespace(providerName)
+                .get(providerSettings);
+
+            // Skip rebuilding HTTP/2 client & selectors when only metadata settings (e.g. id_field,
+            // score_normalization, fallback_on_error) changed.
+            if (prev.endpoints().equals(endpoints)
+                && prev.timeoutNanos() == timeoutNanos
+                && prev.connectTimeoutNanos() == connectTimeoutNanos
+                && prev.maxConcurrentRequests() == maxConcurrent
+                && Objects.equals(prev.authHeader(), authHeader)
+                && Objects.equals(prev.authScheme(), authScheme)) {
+                return;
+            }
+
+            AsyncHttp2GrpcClient nextClient = buildClient(
+                endpoints,
+                timeoutNanos,
+                connectTimeoutNanos,
+                maxConcurrent,
+                authHeader,
+                authScheme,
+                currentApiKey,
+                currentSslContext
+            );
+            this.snapshot = new RuntimeSnapshot(
+                nextClient,
+                endpoints,
+                timeoutNanos,
+                connectTimeoutNanos,
+                maxConcurrent,
+                authHeader,
+                authScheme
+            );
             oldClient = prev.client();
             prevTimeoutNanos = prev.timeoutNanos();
             retiringClients.add(oldClient);
         }
-        scheduleClientClose(oldClient, prevTimeoutNanos);
+        if (oldClient != null) {
+            scheduleClientClose(oldClient, prevTimeoutNanos);
+        }
     }
 
     @Override
     public void reloadCredentials(Settings secureSettings) {
-        AsyncHttp2GrpcClient oldClient;
-        long prevTimeoutNanos;
+        AsyncHttp2GrpcClient oldClient = null;
+        long prevTimeoutNanos = 0L;
         synchronized (configLock) {
             if (closed.get()) {
                 return;
             }
             String nextApiKey = extractOptionalApiKey(secureSettings, providerName);
-            SSLContext nextSslContext = buildOptionalSslContext(secureSettings, providerName);
+            SslMaterial nextSsl = buildOptionalSslMaterial(secureSettings, providerName);
+            SSLContext nextSslContext = nextSsl != null ? nextSsl.context() : null;
+            byte[] nextDigest = nextSsl != null ? nextSsl.sha256() : null;
+            if (Objects.equals(this.currentApiKey, nextApiKey) && Arrays.equals(this.currentCaCertDigest, nextDigest)) {
+                return;
+            }
             RuntimeSnapshot prev = this.snapshot;
             AsyncHttp2GrpcClient nextClient = buildClient(
                 prev.endpoints(),
@@ -179,6 +239,7 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             );
             this.currentApiKey = nextApiKey;
             this.currentSslContext = nextSslContext;
+            this.currentCaCertDigest = nextDigest;
             this.snapshot = new RuntimeSnapshot(
                 nextClient,
                 prev.endpoints(),
@@ -192,7 +253,9 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             prevTimeoutNanos = prev.timeoutNanos();
             retiringClients.add(oldClient);
         }
-        scheduleClientClose(oldClient, prevTimeoutNanos);
+        if (oldClient != null) {
+            scheduleClientClose(oldClient, prevTimeoutNanos);
+        }
     }
 
     @Override
@@ -280,7 +343,8 @@ public final class GrpcRescoreDriver implements RescoreDriver {
                 effectiveAuthValue,
                 sslContext,
                 driverContext.selectorExecutor(),
-                driverContext.executor()
+                driverContext.executor(),
+                driverContext.dnsPermits()
             );
         } catch (IOException ex) {
             throw new IllegalStateException("Failed to initialize gRPC rescore client for provider [" + providerName + "]", ex);
@@ -327,6 +391,8 @@ public final class GrpcRescoreDriver implements RescoreDriver {
         CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(closeTask);
     }
 
+    private record SslMaterial(SSLContext context, byte[] sha256) {}
+
     @Nullable
     private static String extractOptionalApiKey(@Nullable Settings secureSettings, String providerName) {
         if (secureSettings == null) {
@@ -341,12 +407,16 @@ public final class GrpcRescoreDriver implements RescoreDriver {
                 return null;
             }
             String s = secret.toString().trim();
-            return s.isEmpty() ? null : s;
+            if (s.isEmpty()) {
+                return null;
+            }
+            GrpcRescoreSettings.validateApiKey(providerName, s);
+            return s;
         }
     }
 
     @Nullable
-    private static SSLContext buildOptionalSslContext(@Nullable Settings secureSettings, String providerName) {
+    private static SslMaterial buildOptionalSslMaterial(@Nullable Settings secureSettings, String providerName) {
         byte[] caPem = HttpClientSupport.extractOptionalPemBytes(
             secureSettings,
             ExternalRescoreSettings.PROVIDER_TLS_CA_CERT,
@@ -356,12 +426,22 @@ public final class GrpcRescoreDriver implements RescoreDriver {
             return null;
         }
         try {
-            return HttpClientSupport.buildSslContextFromPem(
+            byte[] digest = sha256(caPem);
+            SSLContext ctx = HttpClientSupport.buildSslContextFromPem(
                 caPem,
                 ExternalRescoreSettings.PROVIDERS_PREFIX + providerName + ".tls.ca_cert"
             );
+            return new SslMaterial(ctx, digest);
         } finally {
             Arrays.fill(caPem, (byte) 0);
+        }
+    }
+
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 not available", ex);
         }
     }
 }

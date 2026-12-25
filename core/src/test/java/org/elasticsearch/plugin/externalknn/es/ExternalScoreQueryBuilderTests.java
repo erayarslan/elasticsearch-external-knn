@@ -220,8 +220,8 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
 
         // Malformed StreamInput: huge numShards causing overflow or exceeding MAX_SHARDS
         BytesStreamOutput hugeShards = new BytesStreamOutput();
-        hugeShards.writeOptionalString(null);
         hugeShards.writeFloat(1.0f);
+        hugeShards.writeOptionalString(null);
         hugeShards.writeString("ext_id");
         hugeShards.writeOptionalString("uuid-1");
         hugeShards.writeBoolean(true);
@@ -230,8 +230,8 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
 
         // Malformed StreamInput: truncated payload failing ensureCanReadBytes before huge allocation
         BytesStreamOutput truncated = new BytesStreamOutput();
-        truncated.writeOptionalString(null);
         truncated.writeFloat(1.0f);
+        truncated.writeOptionalString(null);
         truncated.writeString("ext_id");
         truncated.writeOptionalString(null);
         truncated.writeBoolean(false);
@@ -240,8 +240,8 @@ public class ExternalScoreQueryBuilderTests extends ESTestCase {
 
         // Malformed StreamInput: duplicate delta == 0 at index > start
         BytesStreamOutput dupDelta = new BytesStreamOutput();
-        dupDelta.writeOptionalString(null);
         dupDelta.writeFloat(1.0f);
+        dupDelta.writeOptionalString(null);
         dupDelta.writeString("ext_id");
         dupDelta.writeOptionalString(null);
         dupDelta.writeBoolean(false);

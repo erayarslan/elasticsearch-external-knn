@@ -76,5 +76,27 @@ public class HpackCodecTests extends ESTestCase {
         expectThrows(RescoreProtocolException.class, () -> HpackCodec.decodeHeaderBlock(new byte[] { 0x21 }, 0, 1));
         // Indexed entry 62 (first dynamic index) must be rejected (0x80 | 62 = 0xBE)
         expectThrows(RescoreProtocolException.class, () -> HpackCodec.decodeHeaderBlock(new byte[] { (byte) 0xBE }, 0, 1));
+        // 32-bit overflow wraparound in Dynamic Table Size Update (2^32) must be rejected
+        byte[] overflowSizeUpdate = new byte[] { 0x3F, (byte) 0xE1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x0F };
+        expectThrows(RescoreProtocolException.class, () -> HpackCodec.decodeHeaderBlock(overflowSizeUpdate, 0, overflowSizeUpdate.length));
+        // Mid-block Dynamic Table Size Update after header field violates RFC 7541 §4.2
+        byte[] midBlockUpdate = new byte[] { (byte) (0x80 | 8), 0x20 };
+        expectThrows(RescoreProtocolException.class, () -> HpackCodec.decodeHeaderBlock(midBlockUpdate, 0, midBlockUpdate.length));
+        // Non-ASCII index names must be percent-encoded into valid ASCII metadata
+        byte[] utf8Block = HpackCodec.encodeGrpcRequestHeaders(
+            false,
+            "127.0.0.1:50051",
+            AsyncHttp2GrpcClient.RESCORE_GRPC_PATH,
+            50L,
+            "ürün_日本語",
+            0,
+            null,
+            null
+        );
+        List<HpackCodec.Header> utf8Headers = HpackCodec.decodeHeaderBlock(utf8Block, 0, utf8Block.length);
+        String encodedIdx = utf8Headers.stream().filter(h -> "x-es-index".equals(h.name())).findFirst().orElseThrow().value();
+        for (int i = 0; i < encodedIdx.length(); i++) {
+            assertTrue("Expected printable ASCII metadata", encodedIdx.charAt(i) >= 0x20 && encodedIdx.charAt(i) <= 0x7E);
+        }
     }
 }

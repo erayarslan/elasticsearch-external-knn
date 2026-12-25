@@ -31,7 +31,7 @@ func TestRescoreEngineGrpcEndToEnd(t *testing.T) {
 	}
 	defer lis.Close()
 
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.ForceServerCodecV2(pb.FastProtoCodec()))
 	pb.RegisterRescoreEngineServer(srv, NewCosineRescoreServer(store, "bench-secret"))
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)

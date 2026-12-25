@@ -58,6 +58,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
 
@@ -264,7 +265,6 @@ public final class AsyncQdrantClient implements AutoCloseable {
                 nextLease = new HttpClientSupport.ClientLease(nextClient);
                 oldLeaseToRetire = prev.clientLease();
                 prevTimeoutNanos = prev.timeoutNanos();
-                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
             }
             configRef.set(
                 new ConfigSnapshot(
@@ -287,6 +287,9 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     nextLease
                 )
             );
+            if (oldLeaseToRetire != null) {
+                HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
+            }
         }
         if (oldLeaseToRetire != null) {
             HttpClientSupport.scheduleClientForcedShutdown(
@@ -325,7 +328,6 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     nextLease = new HttpClientSupport.ClientLease(nextClient);
                     oldLeaseToRetire = prev.clientLease();
                     prevTimeoutNanos = prev.timeoutNanos();
-                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
                 }
                 configRef.set(
                     new ConfigSnapshot(
@@ -348,6 +350,9 @@ public final class AsyncQdrantClient implements AutoCloseable {
                         nextLease
                     )
                 );
+                if (oldLeaseToRetire != null) {
+                    HttpClientSupport.beginClientRetirement(oldLeaseToRetire, retiringClients);
+                }
             }
         } finally {
             if (caCertPem != null) {
@@ -513,11 +518,11 @@ public final class AsyncQdrantClient implements AutoCloseable {
         Exception[] shardErrors = new Exception[total];
         AtomicInteger remaining = new AtomicInteger(total);
         AtomicBoolean failedFast = new AtomicBoolean(false);
-        Runnable[] cancelHandles = new Runnable[total];
+        AtomicReferenceArray<Runnable> cancelHandles = new AtomicReferenceArray<>(total);
 
         Runnable cancelAllSiblings = () -> {
             for (int j = 0; j < total; j++) {
-                Runnable h = cancelHandles[j];
+                Runnable h = cancelHandles.get(j);
                 if (h != null) {
                     try {
                         h.run();
@@ -558,7 +563,7 @@ public final class AsyncQdrantClient implements AutoCloseable {
                     }
                 }
             });
-            cancelHandles[idx] = handle;
+            cancelHandles.set(idx, handle);
             if (failedFast.get()) {
                 handle.run();
                 return;
@@ -632,7 +637,9 @@ public final class AsyncQdrantClient implements AutoCloseable {
         ActionListener<KnnHitList> listener
     ) {
         QdrantEndpoint endpoint = endpoints.get((startIndex + attempt) % endpoints.size());
-        executeSingleEndpoint(endpoint, deadlineNanos, spec, new ActionListener<>() {
+        long now = System.nanoTime();
+        long attemptDeadlineNanos = now + computeAttemptBudgetNanos(deadlineNanos - now, maxAttempts - attempt);
+        executeSingleEndpoint(endpoint, attemptDeadlineNanos, spec, new ActionListener<>() {
             @Override
             public void onResponse(KnnHitList hits) {
                 listener.onResponse(hits);
@@ -912,9 +919,21 @@ public final class AsyncQdrantClient implements AutoCloseable {
         return new IllegalStateException("Qdrant execution error: " + t.getClass().getSimpleName(), t);
     }
 
+    private static long computeAttemptBudgetNanos(long remainingNanos, int remainingAttempts) {
+        if (remainingAttempts <= 1 || remainingNanos < 2L * MIN_RETRY_BUDGET_NANOS) {
+            return remainingNanos;
+        }
+        long budgeted = (remainingNanos * 3L) / 5L;
+        long maxAllowed = remainingNanos - MIN_RETRY_BUDGET_NANOS;
+        return Math.max(MIN_RETRY_BUDGET_NANOS, Math.min(budgeted, maxAllowed));
+    }
+
     private static boolean isRetryableFailure(Exception failure) {
-        if (failure instanceof TimeoutException || failure instanceof ClientClosedException) {
+        if (failure instanceof ClientClosedException) {
             return false;
+        }
+        if (failure instanceof TimeoutException) {
+            return true;
         }
         if (failure instanceof QdrantProtocolException qpe) {
             return qpe.retryable();

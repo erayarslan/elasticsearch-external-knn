@@ -219,7 +219,6 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         private volatile Boolean fallbackOnErrorOverride;
         private volatile Settings appliedSettings;
         private final AtomicInteger activeDispatches = new AtomicInteger(0);
-        private final AtomicInteger activeSyncFallbacks = new AtomicInteger(0);
         private final AtomicBoolean retired = new AtomicBoolean(false);
         private final AtomicBoolean closeInitiated = new AtomicBoolean(false);
         private volatile Runnable onDrained;
@@ -291,22 +290,6 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             this.appliedSettings = newAppliedSettings;
         }
 
-        boolean tryAcquireSyncSlot(int limit) {
-            while (true) {
-                int cur = activeSyncFallbacks.get();
-                if (cur >= limit) {
-                    return false;
-                }
-                if (activeSyncFallbacks.compareAndSet(cur, cur + 1)) {
-                    return true;
-                }
-            }
-        }
-
-        void releaseSyncSlot() {
-            activeSyncFallbacks.decrementAndGet();
-        }
-
         boolean tryAcquireDispatch() {
             while (true) {
                 if (retired.get()) {
@@ -336,6 +319,12 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             if (activeDispatches.get() == 0) {
                 triggerCloseOnce();
             }
+        }
+
+        void markClosedWithoutCallback() {
+            this.onDrained = null;
+            retired.set(true);
+            closeInitiated.set(true);
         }
 
         void forceCloseNow() {
@@ -377,6 +366,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     private final Set<ManagedRescoreProvider> retiringProviders = ConcurrentHashMap.newKeySet();
     private final Set<ScheduledFuture<?>> retirementFutures = ConcurrentHashMap.newKeySet();
     private final Object providerLifecycleLock = new Object();
+    private final AtomicInteger activeSyncFallbacks = new AtomicInteger(0);
     private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     public ExternalRescoreService(
@@ -385,6 +375,17 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         ThreadPool threadPool,
         @Nullable Client nodeClient,
         RescoreDriverRegistry driverRegistry
+    ) {
+        this(settings, clusterService, threadPool, nodeClient, driverRegistry, null);
+    }
+
+    public ExternalRescoreService(
+        Settings settings,
+        ClusterService clusterService,
+        ThreadPool threadPool,
+        @Nullable Client nodeClient,
+        RescoreDriverRegistry driverRegistry,
+        @Nullable Executor sharedBoundedSelectorExecutor
     ) {
         Objects.requireNonNull(settings, "settings must not be null");
         Objects.requireNonNull(clusterService, "clusterService must not be null");
@@ -402,17 +403,21 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         this.nodeClient = nodeClient;
         ThreadPool.Info selectorPool = threadPool.info(ExternalKnnService.SELECTOR_EXECUTOR_NAME);
         Executor workers = selectorPool == null ? threadPool.generic() : threadPool.executor(ExternalKnnService.EXECUTOR_NAME);
-        Executor selectors = threadPool.executor(
-            selectorPool == null ? ExternalKnnService.EXECUTOR_NAME : ExternalKnnService.SELECTOR_EXECUTOR_NAME
-        );
-        int selectorLimit = selectorPool == null ? maxWorkerThreads : selectorPool.getMax();
+        Executor boundedSelectors;
+        if (sharedBoundedSelectorExecutor != null) {
+            boundedSelectors = sharedBoundedSelectorExecutor;
+        } else {
+            Executor selectors = selectorPool == null ? threadPool.generic() : threadPool.executor(ExternalKnnService.SELECTOR_EXECUTOR_NAME);
+            int selectorLimit = selectorPool == null ? maxWorkerThreads : selectorPool.getMax();
+            boundedSelectors = boundedSelectorExecutor(selectors, Math.max(1, selectorLimit));
+        }
         this.driverContext = new DriverContext(
             workers,
             threadPool.getThreadContext(),
             threadPool.scheduler(),
             maxWorkerThreads,
             new Semaphore(sharedDnsPermits),
-            boundedSelectorExecutor(selectors, Math.max(1, selectorLimit))
+            boundedSelectors
         );
         this.threadContext = threadPool.getThreadContext();
         this.defaultProvider = new AtomicReference<>(ExternalRescoreSettings.DEFAULT_PROVIDER.get(settings));
@@ -522,20 +527,27 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
 
     private SecureSettingsSnapshot snapshotSecureSettings(Settings source) {
         Map<String, char[]> copied = new HashMap<>();
-        for (AffixSetting<SecureString> affix : secureAffixSettings) {
-            for (String ns : affix.getNamespaces(source)) {
-                Setting<SecureString> concrete = affix.getConcreteSettingForNamespace(ns);
-                if (concrete.exists(source) == false) {
-                    continue;
-                }
-                try (SecureString val = concrete.get(source)) {
-                    if (val != null) {
-                        copied.put(concrete.getKey(), val.getChars().clone());
+        try {
+            for (AffixSetting<SecureString> affix : secureAffixSettings) {
+                for (String ns : affix.getNamespaces(source)) {
+                    Setting<SecureString> concrete = affix.getConcreteSettingForNamespace(ns);
+                    if (concrete.exists(source) == false) {
+                        continue;
+                    }
+                    try (SecureString val = concrete.get(source)) {
+                        if (val != null) {
+                            copied.put(concrete.getKey(), val.getChars().clone());
+                        }
                     }
                 }
             }
+            return new SecureSettingsSnapshot(copied);
+        } catch (Throwable t) {
+            for (char[] chars : copied.values()) {
+                Arrays.fill(chars, '\0');
+            }
+            throw t;
         }
-        return new SecureSettingsSnapshot(copied);
     }
 
     @Nullable
@@ -838,6 +850,9 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     }
 
     private void retireProvider(ManagedRescoreProvider retired) {
+        if (stopped.get() || retired.isCloseInitiated()) {
+            return;
+        }
         AtomicReference<ScheduledFuture<?>> safetyFutureRef = new AtomicReference<>();
         Runnable doCloseDriver = () -> {
             ScheduledFuture<?> sf = safetyFutureRef.get();
@@ -868,7 +883,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                 );
                 safetyFutureRef.set(sf);
                 retirementFutures.add(sf);
-                if (stopped.get() || retired.isCloseInitiated()) {
+                if (stopped.get() || retired.isCloseInitiated() || sf.isDone()) {
                     sf.cancel(false);
                     retirementFutures.remove(sf);
                     if (stopped.get()) {
@@ -881,7 +896,11 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                 return;
             }
         }
-        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(retired::forceCloseNow);
+        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(() -> {
+            if (stopped.get() == false && retired.isCloseInitiated() == false) {
+                retired.forceCloseNow();
+            }
+        });
     }
 
     public boolean isStopped() {
@@ -899,11 +918,12 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
 
     /**
      * Releases an ephemeral shard {@code ReaderContext} owned by a multi-shard {@code query_then_fetch}
-     * {@link QuerySearchResult} when Stage 2 async rescoring aborts and sends an error instead of returning
-     * the result to the coordinator (so the coordinator never receives the context ID to free it).
+     * {@link QuerySearchResult} when Stage 2 async rescoring aborts (or drops 100% of hits so
+     * {@code qsr.hasSearchContext()} flips to {@code false}). Callers must invoke this under the
+     * restored request {@link ThreadContext} so X-Pack Security authorizes the close action.
      */
     public void freeAbandonedQueryContext(QuerySearchResult qsr) {
-        if (nodeClient == null || qsr == null || qsr.hasSearchContext() == false) {
+        if (nodeClient == null || qsr == null || qsr.getContextId() == null) {
             return;
         }
         try {
@@ -929,6 +949,22 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
     public int syncFallbackConcurrencyCap(ManagedRescoreProvider provider) {
         int headroom = Math.max(1, searchPoolMax - 2);
         return Math.min(provider.driver().maxConcurrentRequests(), headroom);
+    }
+
+    private boolean tryAcquireNodeSyncSlot(int limit) {
+        while (true) {
+            int cur = activeSyncFallbacks.get();
+            if (cur >= limit) {
+                return false;
+            }
+            if (activeSyncFallbacks.compareAndSet(cur, cur + 1)) {
+                return true;
+            }
+        }
+    }
+
+    private void releaseNodeSyncSlot() {
+        activeSyncFallbacks.decrementAndGet();
     }
 
     public ManagedRescoreProvider resolveProvider(@Nullable String requestedProvider) throws ClientClosedException {
@@ -1021,31 +1057,68 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         }
     }
 
+    public RescoreResponse rescoreBlocking(ManagedRescoreProvider provider, RescoreRequest request) throws Exception {
+        return rescoreBlocking(provider, request, null);
+    }
+
     /**
      * Synchronous fallback path used only when the two-stage async transport handoff is not eligible
      * (1-shard query+fetch, {@code collapse}, {@code explain: true}, {@code profile: true}, or non-tail
-     * chained rescorer). Protected by {@code min(max_concurrent_requests, max(1, searchPoolMax - 2))}
-     * so sync fallback never starves unrelated Elasticsearch searches.
+     * chained rescorer). Protected by a node-wide {@code min(max_concurrent_requests, max(1, searchPoolMax - 2))}
+     * concurrency cap and cooperative search cancellation polling so sync fallback never starves
+     * unrelated Elasticsearch searches or ignores {@code _tasks/_cancel}.
      */
-    public RescoreResponse rescoreBlocking(ManagedRescoreProvider provider, RescoreRequest request) throws Exception {
+    public RescoreResponse rescoreBlocking(
+        ManagedRescoreProvider provider,
+        RescoreRequest request,
+        @Nullable Runnable cancellationChecker
+    ) throws Exception {
         int syncCap = syncFallbackConcurrencyCap(provider);
-        if (provider.tryAcquireSyncSlot(syncCap) == false) {
+        if (tryAcquireNodeSyncSlot(syncCap) == false) {
             throw new RejectedExecutionException(
                 "external_rescore sync fallback concurrency limit [" + syncCap + "] reached for provider [" + provider.name() + "]"
             );
         }
         try {
+            if (cancellationChecker != null) {
+                cancellationChecker.run();
+            }
             CompletableFuture<RescoreResponse> future = rescoreAsync(provider, request);
             long outerWaitNanos = Math.max(TimeUnit.SECONDS.toNanos(1), provider.driver().timeoutNanos() + TimeUnit.SECONDS.toNanos(2));
+            long deadlineNanos = System.nanoTime() + outerWaitNanos;
+            long pollSliceNanos = TimeUnit.MILLISECONDS.toNanos(25);
             try {
-                return future.get(outerWaitNanos, TimeUnit.NANOSECONDS);
+                while (true) {
+                    if (cancellationChecker != null) {
+                        try {
+                            cancellationChecker.run();
+                        } catch (Throwable cancelEx) {
+                            future.cancel(true);
+                            throw cancelEx;
+                        }
+                    }
+                    long remaining = deadlineNanos - System.nanoTime();
+                    if (remaining <= 0L) {
+                        future.cancel(true);
+                        throw new TimeoutException("Timed out waiting for external_rescore provider [" + provider.name() + "]");
+                    }
+                    long wait = cancellationChecker != null ? Math.min(remaining, pollSliceNanos) : remaining;
+                    try {
+                        return future.get(wait, TimeUnit.NANOSECONDS);
+                    } catch (TimeoutException sliceTimeout) {
+                        if (cancellationChecker == null || (deadlineNanos - System.nanoTime()) <= 0L) {
+                            future.cancel(true);
+                            throw new TimeoutException("Timed out waiting for external_rescore provider [" + provider.name() + "]");
+                        }
+                    }
+                }
             } catch (InterruptedException e) {
                 future.cancel(true);
                 Thread.currentThread().interrupt();
                 throw new TaskCancelledException("Interrupted waiting for external_rescore provider [" + provider.name() + "]");
-            } catch (TimeoutException e) {
+            } catch (java.util.concurrent.CancellationException e) {
                 future.cancel(true);
-                throw new TimeoutException("Timed out waiting for external_rescore provider [" + provider.name() + "]");
+                throw new TaskCancelledException("Cancelled waiting for external_rescore provider [" + provider.name() + "]");
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause();
                 if (cause instanceof Exception ex) {
@@ -1057,7 +1130,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
                 throw new IllegalStateException("Unexpected external_rescore failure", cause);
             }
         } finally {
-            provider.releaseSyncSlot();
+            releaseNodeSyncSlot();
         }
     }
 
@@ -1076,6 +1149,25 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
         }
         threadContext.addResponseHeader(ExternalKnnService.WARNING_HEADER, "299 Elasticsearch-external-knn \"" + safe + "\"");
         threadContext.addResponseHeader(ExternalKnnService.DEGRADED_REASON_HEADER, safe);
+    }
+
+    public void validateCredentials(Settings settingsToLoad) {
+        Objects.requireNonNull(settingsToLoad, "settingsToLoad must not be null");
+        synchronized (providerLifecycleLock) {
+            if (stopped.get()) {
+                return;
+            }
+            SecureSettingsSnapshot nextSnapshot = snapshotSecureSettings(settingsToLoad);
+            try {
+                Settings nextSecureView = nextSnapshot.asSettings();
+                for (ManagedRescoreProvider managed : providers.values()) {
+                    RescoreDriverFactory factory = driverRegistry.requireFactory(managed.type());
+                    factory.validateSecureSettings(managed.name(), nextSecureView);
+                }
+            } finally {
+                nextSnapshot.release();
+            }
+        }
     }
 
     public void reloadCredentials(Settings settingsToLoad) {
@@ -1159,6 +1251,9 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             providers.clear();
             toClose.addAll(retiringProviders);
             retiringProviders.clear();
+            for (ManagedRescoreProvider managed : toClose) {
+                managed.markClosedWithoutCallback();
+            }
         }
         Set<RescoreDriver> closedDrivers = Collections.newSetFromMap(new IdentityHashMap<>());
         for (ManagedRescoreProvider managed : toClose) {

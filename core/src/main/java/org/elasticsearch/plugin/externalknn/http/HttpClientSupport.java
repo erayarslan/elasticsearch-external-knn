@@ -199,6 +199,9 @@ public final class HttpClientSupport {
                 futureRef.set(future);
                 if (retirementFutures != null) {
                     retirementFutures.add(future);
+                    if (future.isDone()) {
+                        retirementFutures.remove(future);
+                    }
                 }
                 if (closed.get()) {
                     future.cancel(false);
@@ -214,8 +217,9 @@ public final class HttpClientSupport {
                 if (closed.get()) {
                     closeAllClients(java.util.List.of(oldClient), 2_000L, providerName, logger);
                     retiringClients.remove(oldClient);
+                    return null;
                 }
-                return null;
+                // Fall through to delayedExecutor so retired HttpClients never leak when the ES scheduler rejects.
             }
         }
         // Fallback when no scheduler was provided (direct client usage): enforce forced shutdown

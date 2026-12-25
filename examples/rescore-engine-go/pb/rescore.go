@@ -115,20 +115,23 @@ func NewRescoreEngineClient(cc grpc.ClientConnInterface) *RescoreEngineClient {
 
 func (c *RescoreEngineClient) Rescore(ctx context.Context, in *RescoreRequest, opts ...grpc.CallOption) (*RescoreResponse, error) {
 	out := new(RescoreResponse)
-	if err := c.cc.Invoke(ctx, RescoreFullMethodName, in, out, opts...); err != nil {
+	callOpts := make([]grpc.CallOption, 0, len(opts)+1)
+	callOpts = append(callOpts, grpc.ForceCodecV2(FastProtoCodec()))
+	callOpts = append(callOpts, opts...)
+	if err := c.cc.Invoke(ctx, RescoreFullMethodName, in, out, callOpts...); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// fastProtoCodec implements google.golang.org/grpc/encoding.CodecV2 with zero-reflection protowire
-// encoding for RescoreRequest/RescoreResponse while delegating standard protobuf messages
-// (such as grpc.health.v1.Health) to google.golang.org/protobuf/proto.
-type fastProtoCodec struct{}
-
-func init() {
-	encoding.RegisterCodecV2(&fastProtoCodec{})
+// FastProtoCodec returns a zero-reflection protowire CodecV2 for RescoreRequest/RescoreResponse
+// (with standard proto.Message fallback for grpc.health.v1.Health) without mutating the process-wide
+// default gRPC "proto" codec registration.
+func FastProtoCodec() encoding.CodecV2 {
+	return fastProtoCodec{}
 }
+
+type fastProtoCodec struct{}
 
 func (fastProtoCodec) Name() string { return "proto" }
 
@@ -242,6 +245,26 @@ func marshalParamValue(pv ParamValue) []byte {
 	return b
 }
 
+const (
+	maxDecodedVectorDims = 65536
+	maxDecodedBatchSize  = 100000
+	maxDecodedParams     = 256
+)
+
+func growFloat32Slice(s []float32, extra int) []float32 {
+	needed := len(s) + extra
+	if cap(s) >= needed {
+		return s[:needed]
+	}
+	newCap := cap(s) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	next := make([]float32, needed, newCap)
+	copy(next, s)
+	return next
+}
+
 // UnmarshalRequest decodes canonical Proto3 (packed or unpacked) RescoreRequest bytes.
 func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 	*out = RescoreRequest{}
@@ -264,13 +287,10 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 				b = b[m:]
 				cnt := len(sub) >> 2
 				base := len(out.QueryVector)
-				if cap(out.QueryVector) < base+cnt {
-					next := make([]float32, base+cnt)
-					copy(next, out.QueryVector)
-					out.QueryVector = next
-				} else {
-					out.QueryVector = out.QueryVector[:base+cnt]
+				if base+cnt > maxDecodedVectorDims {
+					return fmt.Errorf("query_vector length %d exceeds max %d", base+cnt, maxDecodedVectorDims)
 				}
+				out.QueryVector = growFloat32Slice(out.QueryVector, cnt)
 				dst := out.QueryVector[base:]
 				for i := 0; i < cnt; i++ {
 					off := i << 2
@@ -282,6 +302,9 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 					return protowire.ParseError(m)
 				}
 				b = b[m:]
+				if len(out.QueryVector) >= maxDecodedVectorDims {
+					return fmt.Errorf("query_vector length exceeds max %d", maxDecodedVectorDims)
+				}
 				out.QueryVector = append(out.QueryVector, math.Float32frombits(v))
 			} else {
 				return fmt.Errorf("unexpected wire type %d for query_vector", typ)
@@ -294,9 +317,16 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 				}
 				b = b[m:]
 				if out.Ids == nil {
-					out.Ids = make([]int64, 0, len(sub)/2+8)
+					est := len(sub)/2 + 8
+					if est > maxDecodedBatchSize {
+						est = maxDecodedBatchSize
+					}
+					out.Ids = make([]int64, 0, est)
 				}
 				for len(sub) > 0 {
+					if len(out.Ids) >= maxDecodedBatchSize {
+						return fmt.Errorf("ids length exceeds max %d", maxDecodedBatchSize)
+					}
 					b0 := sub[0]
 					if b0 < 0x80 {
 						out.Ids = append(out.Ids, int64(b0))
@@ -326,6 +356,9 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 					return protowire.ParseError(m)
 				}
 				b = b[m:]
+				if len(out.Ids) >= maxDecodedBatchSize {
+					return fmt.Errorf("ids length exceeds max %d", maxDecodedBatchSize)
+				}
 				out.Ids = append(out.Ids, int64(v))
 			} else {
 				return fmt.Errorf("unexpected wire type %d for ids", typ)
@@ -342,13 +375,10 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 				b = b[m:]
 				cnt := len(sub) >> 2
 				base := len(out.DocScores)
-				if cap(out.DocScores) < base+cnt {
-					next := make([]float32, base+cnt)
-					copy(next, out.DocScores)
-					out.DocScores = next
-				} else {
-					out.DocScores = out.DocScores[:base+cnt]
+				if base+cnt > maxDecodedBatchSize {
+					return fmt.Errorf("doc_scores length %d exceeds max %d", base+cnt, maxDecodedBatchSize)
 				}
+				out.DocScores = growFloat32Slice(out.DocScores, cnt)
 				dst := out.DocScores[base:]
 				for i := 0; i < cnt; i++ {
 					off := i << 2
@@ -360,6 +390,9 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 					return protowire.ParseError(m)
 				}
 				b = b[m:]
+				if len(out.DocScores) >= maxDecodedBatchSize {
+					return fmt.Errorf("doc_scores length exceeds max %d", maxDecodedBatchSize)
+				}
 				out.DocScores = append(out.DocScores, math.Float32frombits(v))
 			} else {
 				return fmt.Errorf("unexpected wire type %d for doc_scores", typ)
@@ -379,6 +412,9 @@ func UnmarshalRequest(b []byte, out *RescoreRequest) error {
 			}
 			if out.Params == nil {
 				out.Params = make(map[string]ParamValue, 8)
+			}
+			if _, exists := out.Params[k]; !exists && len(out.Params) >= maxDecodedParams {
+				return fmt.Errorf("params count exceeds max %d", maxDecodedParams)
 			}
 			out.Params[k] = pv
 		default:
@@ -403,6 +439,9 @@ func unmarshalParamEntry(b []byte) (string, ParamValue, error) {
 		b = b[n:]
 		switch num {
 		case 1:
+			if typ != protowire.BytesType {
+				return "", pv, fmt.Errorf("unexpected wire type %d for param key", typ)
+			}
 			s, m := protowire.ConsumeString(b)
 			if m < 0 {
 				return "", pv, protowire.ParseError(m)
@@ -410,6 +449,9 @@ func unmarshalParamEntry(b []byte) (string, ParamValue, error) {
 			b = b[m:]
 			key = s
 		case 2:
+			if typ != protowire.BytesType {
+				return "", pv, fmt.Errorf("unexpected wire type %d for param value", typ)
+			}
 			sub, m := protowire.ConsumeBytes(b)
 			if m < 0 {
 				return "", pv, protowire.ParseError(m)
@@ -441,6 +483,9 @@ func unmarshalParamValue(b []byte) (ParamValue, error) {
 		b = b[n:]
 		switch num {
 		case 1:
+			if typ != protowire.BytesType {
+				return pv, fmt.Errorf("unexpected wire type %d for ParamValue.string_value", typ)
+			}
 			s, m := protowire.ConsumeString(b)
 			if m < 0 {
 				return pv, protowire.ParseError(m)
@@ -448,6 +493,9 @@ func unmarshalParamValue(b []byte) (ParamValue, error) {
 			b = b[m:]
 			pv = ParamValue{Kind: ParamKindString, StringValue: s}
 		case 2:
+			if typ != protowire.VarintType {
+				return pv, fmt.Errorf("unexpected wire type %d for ParamValue.int64_value", typ)
+			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
 				return pv, protowire.ParseError(m)
@@ -455,6 +503,9 @@ func unmarshalParamValue(b []byte) (ParamValue, error) {
 			b = b[m:]
 			pv = ParamValue{Kind: ParamKindInt64, Int64Value: int64(v)}
 		case 3:
+			if typ != protowire.Fixed64Type {
+				return pv, fmt.Errorf("unexpected wire type %d for ParamValue.double_value", typ)
+			}
 			v, m := protowire.ConsumeFixed64(b)
 			if m < 0 {
 				return pv, protowire.ParseError(m)
@@ -462,6 +513,9 @@ func unmarshalParamValue(b []byte) (ParamValue, error) {
 			b = b[m:]
 			pv = ParamValue{Kind: ParamKindDouble, DoubleValue: math.Float64frombits(v)}
 		case 4:
+			if typ != protowire.VarintType {
+				return pv, fmt.Errorf("unexpected wire type %d for ParamValue.bool_value", typ)
+			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
 				return pv, protowire.ParseError(m)
@@ -577,6 +631,9 @@ func UnmarshalResponse(b []byte, out *RescoreResponse) error {
 				return fmt.Errorf("unexpected wire type %d for missing_indices", typ)
 			}
 		case 3:
+			if typ != protowire.VarintType {
+				return fmt.Errorf("unexpected wire type %d for partial", typ)
+			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
 				return protowire.ParseError(m)
@@ -584,6 +641,9 @@ func UnmarshalResponse(b []byte, out *RescoreResponse) error {
 			b = b[m:]
 			out.Partial = v != 0
 		case 4:
+			if typ != protowire.BytesType {
+				return fmt.Errorf("unexpected wire type %d for warning", typ)
+			}
 			s, m := protowire.ConsumeString(b)
 			if m < 0 {
 				return protowire.ParseError(m)
@@ -591,6 +651,9 @@ func UnmarshalResponse(b []byte, out *RescoreResponse) error {
 			b = b[m:]
 			out.Warning = s
 		case 5:
+			if typ != protowire.VarintType {
+				return fmt.Errorf("unexpected wire type %d for engine_took_us", typ)
+			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
 				return protowire.ParseError(m)

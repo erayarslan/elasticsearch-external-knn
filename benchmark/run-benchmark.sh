@@ -444,7 +444,13 @@ HAS_ES_PROCESSORS=false
 HAS_CPU_PIN_INFO=false
 HAS_CHANNELS_PER_NODE=false
 HAS_TLS_CA_CERT=false
-for a in "${BENCH_ARGS[@]:-}"; do
+USER_ES_PROCESSORS=""
+for (( bi = 0; bi < ${#BENCH_ARGS[@]}; bi++ )); do
+  a="${BENCH_ARGS[$bi]}"
+  next_a=""
+  if (( bi + 1 < ${#BENCH_ARGS[@]} )); then
+    next_a="${BENCH_ARGS[$((bi + 1))]}"
+  fi
   [[ "$a" == --es-urls* || "$a" == --es-url* ]] && HAS_ES_URLS=true
   [[ "$a" == --redis-nodes* || "$a" == --redis-host* ]] && HAS_REDIS_NODES=true
   [[ "$a" == --qdrant-urls* || "$a" == --qdrant-url* ]] && HAS_QDRANT_URLS=true
@@ -458,15 +464,25 @@ for a in "${BENCH_ARGS[@]:-}"; do
   [[ "$a" == --shards* ]] && HAS_SHARDS=true
   if [[ "$a" == --es-processors=* ]]; then
     HAS_ES_PROCESSORS=true
-    export ES_CPUS_PER_NODE="${a#--es-processors=}"
+    USER_ES_PROCESSORS="${a#--es-processors=}"
+  elif [[ "$a" == "--es-processors" && -n "$next_a" ]]; then
+    HAS_ES_PROCESSORS=true
+    USER_ES_PROCESSORS="$next_a"
   fi
   [[ "$a" == --cpu-pin-info* ]] && HAS_CPU_PIN_INFO=true
   if [[ "$a" == --channels-per-node=* ]]; then
     HAS_CHANNELS_PER_NODE=true
     export REDIS_CHANNELS_PER_NODE="${a#--channels-per-node=}"
+  elif [[ "$a" == "--channels-per-node" && -n "$next_a" ]]; then
+    HAS_CHANNELS_PER_NODE=true
+    export REDIS_CHANNELS_PER_NODE="$next_a"
   fi
   [[ "$a" == --tls-ca-cert* ]] && HAS_TLS_CA_CERT=true
 done
+if [[ "${HAS_ES_PROCESSORS}" == "true" && "${EXTERNAL_CLUSTER}" == "false" ]]; then
+  echo "ERROR: --es-processors is only valid with --external-cluster; use --cpus-per-node=<N> for Docker mode." >&2
+  exit 1
+fi
 
 if [[ "${EXTERNAL_CLUSTER}" == "true" ]]; then
   if [[ "${HAS_ES_URLS}" == "false" ]]; then

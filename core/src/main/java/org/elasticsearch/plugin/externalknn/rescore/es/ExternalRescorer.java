@@ -17,8 +17,11 @@
 package org.elasticsearch.plugin.externalknn.rescore.es;
 
 import org.apache.lucene.search.Explanation;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopFieldDocs;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -35,14 +38,16 @@ import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreScoreMode;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreScoreNormalization;
 import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.rescore.RescoreContext;
 import org.elasticsearch.search.rescore.Rescorer;
 import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 
 /**
  * Shard-local {@link Rescorer} that extracts candidate {@code long} IDs from Lucene {@code doc_values}
@@ -78,6 +83,7 @@ public final class ExternalRescorer implements Rescorer {
         private final Object preparedDriverContext;
         @Nullable
         private volatile Map<Integer, ExplainEntry> explainCache;
+        private volatile boolean degradedOnFallback;
 
         public ExternalRescoreContext(
             int windowSize,
@@ -192,6 +198,14 @@ public final class ExternalRescorer implements Rescorer {
             Map<Integer, ExplainEntry> cache = this.explainCache;
             return cache != null ? cache.get(docId) : null;
         }
+
+        void markDegradedOnFallback() {
+            this.degradedOnFallback = true;
+        }
+
+        boolean isDegradedOnFallback() {
+            return this.degradedOnFallback;
+        }
     }
 
     @Override
@@ -205,6 +219,14 @@ public final class ExternalRescorer implements Rescorer {
             return topDocs;
         }
 
+        // Record which doc IDs fell within the rescore window so FetchPhase explain() never
+        // erroneously rescores unrescored tail documents when size > window_size.
+        Set<Integer> rescoredDocIds = new HashSet<>(Math.max(16, windowSize * 2));
+        for (int i = 0; i < windowSize; i++) {
+            rescoredDocIds.add(topDocs.scoreDocs[i].doc);
+        }
+        ctx.setRescoredDocs(rescoredDocIds);
+
         ShardDocIdExtractor.ExtractedWindow extracted = ShardDocIdExtractor.extract(
             topDocs,
             windowSize,
@@ -214,7 +236,48 @@ public final class ExternalRescorer implements Rescorer {
             ctx::checkCancellation
         );
 
-        // If no hit in the window has a value for id_field, apply missing policy locally with 0 RPCs.
+        ThreadContext tc = ctx.service().threadContext();
+        ExternalRescoreAsyncHandoff handoff = null;
+        if (tc != null && tc.getTransient(ExternalRescoreAsyncHandoff.THREAD_CONTEXT_KEY) instanceof ExternalRescoreAsyncHandoff h) {
+            handoff = h;
+        }
+
+        RescoreRequest request = extracted.hasAnyIds()
+            ? new RescoreRequest(
+                ctx.queryVector(),
+                extracted.ids(),
+                extracted.docScores(),
+                ctx.params(),
+                ctx.indexName(),
+                ctx.shardId(),
+                ctx.preparedDriverContext()
+            )
+            : null;
+
+        // Stage 1 async handoff: if TransportInterceptor installed an eligible handoff slot for this
+        // tail rescorer, publish the extracted window (including hasAnyIds == false so 0-hit DROP
+        // runs safely after RescorePhase.execute) and release the ES search thread immediately!
+        if (handoff != null && handoff.matchesTailBuilder(ctx.sourceBuilder())) {
+            PendingAsyncRescore work = new PendingAsyncRescore(
+                ctx.provider(),
+                request,
+                extracted,
+                topDocs,
+                ctx.normalization(),
+                ctx.scoreMode(),
+                ctx.queryWeight(),
+                ctx.rescoreQueryWeight(),
+                ctx.missingPolicy(),
+                ctx.fallbackOnError(),
+                ctx.indexName(),
+                ctx.shardId()
+            );
+            if (handoff.publish(work)) {
+                return topDocs;
+            }
+        }
+
+        // Synchronous path when no doc in the window has an id_field value: apply missing policy locally with 0 RPCs.
         if (extracted.hasAnyIds() == false) {
             ExternalRescoreScoring.RescoreOutcome outcome = ExternalRescoreScoring.apply(
                 topDocs,
@@ -229,55 +292,22 @@ public final class ExternalRescorer implements Rescorer {
                 true
             );
             ctx.setExplainCache(outcome.explainByDocId());
-            return outcome.topDocs();
-        }
-
-        RescoreRequest request = new RescoreRequest(
-            ctx.queryVector(),
-            extracted.ids(),
-            extracted.docScores(),
-            ctx.params(),
-            ctx.indexName(),
-            ctx.shardId(),
-            ctx.preparedDriverContext()
-        );
-
-        // Stage 1 async handoff: if TransportInterceptor installed a matching handoff slot for this
-        // tail rescorer, publish the extracted window and release the ES search thread immediately!
-        ThreadContext tc = ctx.service().threadContext();
-        if (tc != null) {
-            Object rawHandoff = tc.getTransient(ExternalRescoreAsyncHandoff.THREAD_CONTEXT_KEY);
-            if (rawHandoff instanceof ExternalRescoreAsyncHandoff handoff && handoff.matchesTailBuilder(ctx.sourceBuilder())) {
-                PendingAsyncRescore work = new PendingAsyncRescore(
-                    ctx.provider(),
-                    request,
-                    extracted,
-                    topDocs,
-                    ctx.normalization(),
-                    ctx.scoreMode(),
-                    ctx.queryWeight(),
-                    ctx.rescoreQueryWeight(),
-                    ctx.missingPolicy(),
-                    ctx.fallbackOnError(),
-                    ctx.indexName(),
-                    ctx.shardId()
-                );
-                if (handoff.publish(work)) {
-                    return topDocs;
-                }
-            }
+            return guardEmptySyncResult(topDocs, outcome.topDocs(), handoff);
         }
 
         // Synchronous fallback path (1-shard query+fetch, collapse, explain, profile, non-tail chained rescore)
         final RescoreResponse response;
         try {
-            response = ctx.service().rescoreBlocking(ctx.provider(), request);
+            response = ctx.service().rescoreBlocking(ctx.provider(), request, ctx::checkCancellation);
         } catch (TaskCancelledException tce) {
             throw tce;
+        } catch (CancellationException ce) {
+            throw new TaskCancelledException("external_rescore cancelled on shard [" + ctx.shardId() + "]");
         } catch (RescoreValidationException rve) {
             throw new IllegalArgumentException(rve.getMessage(), rve);
         } catch (Exception ex) {
             if (ctx.fallbackOnError()) {
+                ctx.markDegradedOnFallback();
                 logger.warn(
                     "external_rescore provider [{}] degraded to first-phase scores on index [{}], shard [{}]: {}",
                     ctx.provider().name(),
@@ -307,12 +337,7 @@ public final class ExternalRescorer implements Rescorer {
                     + "] failed on shard ["
                     + ctx.shardId()
                     + "]: backend unavailable or timed out"
-            ) {
-                @Override
-                public RestStatus status() {
-                    return RestStatus.INTERNAL_SERVER_ERROR;
-                }
-            };
+            );
         }
 
         if (response != null && response.partial()) {
@@ -336,9 +361,10 @@ public final class ExternalRescorer implements Rescorer {
                 true
             );
             ctx.setExplainCache(outcome.explainByDocId());
-            return outcome.topDocs();
+            return guardEmptySyncResult(topDocs, outcome.topDocs(), handoff);
         } catch (RuntimeException ex) {
             if (ctx.fallbackOnError()) {
+                ctx.markDegradedOnFallback();
                 logger.warn(
                     "external_rescore provider [{}] invalid response on index [{}], shard [{}]; preserving first-phase scores: {}",
                     ctx.provider().name(),
@@ -359,6 +385,36 @@ public final class ExternalRescorer implements Rescorer {
         }
     }
 
+    /**
+     * ES 9.2.1 {@code RescorePhase.execute} unconditionally accesses {@code topDocs.scoreDocs[0].score}
+     * after running rescorers. When {@code missing_score_policy: "drop"} eliminates 100% of hits on
+     * a synchronous path, return a 1-element placeholder to {@code RescorePhase} and signal
+     * {@link ExternalRescoreTransportInterceptor} to strip it cleanly before returning the shard response.
+     */
+    private static TopDocs guardEmptySyncResult(
+        TopDocs originalTopDocs,
+        TopDocs rescoredTopDocs,
+        @Nullable ExternalRescoreAsyncHandoff handoff
+    ) {
+        if (rescoredTopDocs.scoreDocs.length > 0 || originalTopDocs.scoreDocs.length == 0) {
+            return rescoredTopDocs;
+        }
+        if (handoff != null) {
+            handoff.markSyncEmptyDrop();
+        }
+        ScoreDoc origFirst = originalTopDocs.scoreDocs[0];
+        if (originalTopDocs instanceof TopFieldDocs origTfd && origFirst instanceof FieldDoc origFd) {
+            Object[] clonedFields = origFd.fields != null ? origFd.fields.clone() : null;
+            if (clonedFields != null && clonedFields.length > 0) {
+                clonedFields[0] = Float.valueOf(0.0f);
+            }
+            FieldDoc placeholder = new FieldDoc(origFd.doc, 0.0f, clonedFields, origFd.shardIndex);
+            return new TopFieldDocs(origTfd.totalHits, new FieldDoc[] { placeholder }, origTfd.fields);
+        }
+        ScoreDoc placeholder = new ScoreDoc(origFirst.doc, 0.0f, origFirst.shardIndex);
+        return new TopDocs(originalTopDocs.totalHits, new ScoreDoc[] { placeholder });
+    }
+
     @Override
     public Explanation explain(int topLevelDocID, IndexSearcher searcher, RescoreContext rescoreContext, Explanation sourceExplanation)
         throws IOException {
@@ -366,6 +422,35 @@ public final class ExternalRescorer implements Rescorer {
             return Explanation.noMatch("external_rescore: first-phase query did not match");
         }
         ExternalRescoreContext ctx = (ExternalRescoreContext) rescoreContext;
+        float origScore = sourceExplanation.getValue().floatValue();
+
+        // If 1-shard sync fallback degraded on error, preserve first-phase score without firing extra RPCs.
+        if (ctx.isDegradedOnFallback()) {
+            return Explanation.match(
+                origScore,
+                "external_rescore fallback (provider [" + ctx.provider().name() + "] error; preserved first-phase score)",
+                sourceExplanation
+            );
+        }
+
+        // If the query phase recorded the rescored window and this doc fell in the unrescored tail
+        // (size > window_size), explain the unrescored tail score without issuing an external RPC.
+        if (ctx.getRescoredDocs() != null && ctx.isRescored(topLevelDocID) == false) {
+            if (ctx.scoreMode() == RescoreScoreMode.REPLACE) {
+                return Explanation.match(
+                    origScore,
+                    "external_rescore: document outside rescore window (tail hit)",
+                    sourceExplanation
+                );
+            }
+            float scaled = ExternalRescoreScoring.sanitizeScore((double) origScore * ctx.queryWeight());
+            return Explanation.match(
+                scaled,
+                "external_rescore: document outside rescore window (scaled by query_weight=" + ctx.queryWeight() + ")",
+                sourceExplanation
+            );
+        }
+
         ExplainEntry cached = ctx.getExplainEntry(topLevelDocID);
         if (cached != null) {
             return buildExplanation(ctx, sourceExplanation, cached);
@@ -376,12 +461,11 @@ public final class ExternalRescorer implements Rescorer {
         Long idVal = ShardDocIdExtractor.extractSingleDocId(topLevelDocID, searcher, ctx.idField());
         if (idVal == null) {
             boolean dropped = ctx.missingPolicy() == MissingScorePolicy.DROP && ctx.scoreMode() == RescoreScoreMode.REPLACE;
-            float finalScore = ctx.scoreMode().combine(sourceExplanation.getValue().floatValue(), 0.0f, ctx.queryWeight(), ctx.rescoreQueryWeight());
+            float finalScore = ctx.scoreMode().combine(origScore, 0.0f, ctx.queryWeight(), ctx.rescoreQueryWeight());
             ExplainEntry missingEntry = new ExplainEntry(null, 0.0f, 0.0f, finalScore, true, dropped, 0L);
             return buildExplanation(ctx, sourceExplanation, missingEntry);
         }
 
-        float origScore = sourceExplanation.getValue().floatValue();
         RescoreRequest singleReq = new RescoreRequest(
             ctx.queryVector(),
             new long[] { idVal },
@@ -392,7 +476,7 @@ public final class ExternalRescorer implements Rescorer {
             ctx.preparedDriverContext()
         );
         try {
-            RescoreResponse resp = ctx.service().rescoreBlocking(ctx.provider(), singleReq);
+            RescoreResponse resp = ctx.service().rescoreBlocking(ctx.provider(), singleReq, ctx::checkCancellation);
             if (resp == null || resp.scores().length != 1) {
                 return Explanation.match(origScore, "external_rescore fallback (invalid backend response)", sourceExplanation);
             }
@@ -403,6 +487,12 @@ public final class ExternalRescorer implements Rescorer {
             float finalScore = ctx.scoreMode().combine(origScore, normalized, ctx.queryWeight(), ctx.rescoreQueryWeight());
             ExplainEntry entry = new ExplainEntry(idVal, raw, normalized, finalScore, isMissing, dropped, resp.engineTookUs());
             return buildExplanation(ctx, sourceExplanation, entry);
+        } catch (TaskCancelledException tce) {
+            throw tce;
+        } catch (CancellationException ce) {
+            throw new TaskCancelledException("external_rescore explain cancelled on shard [" + ctx.shardId() + "]");
+        } catch (RescoreValidationException rve) {
+            throw new IllegalArgumentException(rve.getMessage(), rve);
         } catch (Exception ex) {
             if (ctx.fallbackOnError()) {
                 return Explanation.match(

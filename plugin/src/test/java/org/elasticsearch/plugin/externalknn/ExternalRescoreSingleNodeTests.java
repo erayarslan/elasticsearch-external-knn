@@ -18,9 +18,15 @@ package org.elasticsearch.plugin.externalknn;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -80,6 +86,7 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
     private static final AtomicBoolean failServer1 = new AtomicBoolean(false);
     private static final AtomicBoolean invalidArgServer1 = new AtomicBoolean(false);
     private static final AtomicBoolean partialServer1 = new AtomicBoolean(false);
+    private static final AtomicBoolean failFirstRpcAndDelayRest = new AtomicBoolean(false);
     private static final AtomicLong delayServer1Ms = new AtomicLong(0L);
     private static final Set<Long> missingInEngine = ConcurrentHashMap.newKeySet();
 
@@ -88,6 +95,9 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         grpcServer1 = MockGrpcRescoreServer.h2c(req -> {
             if (invalidArgServer1.get()) {
                 return MockGrpcResponse.errorTrailersOnly(3, "bad vector dims");
+            }
+            if (failFirstRpcAndDelayRest.compareAndSet(true, false)) {
+                return MockGrpcResponse.errorTrailersOnly(13, "single-shard transient failure");
             }
             if (failServer1.get()) {
                 return MockGrpcResponse.errorTrailersOnly(13, "internal engine error");
@@ -114,6 +124,7 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         failServer1.set(false);
         invalidArgServer1.set(false);
         partialServer1.set(false);
+        failFirstRpcAndDelayRest.set(false);
         delayServer1Ms.set(0L);
         missingInEngine.clear();
         grpcServer1.resetCounts();
@@ -546,6 +557,238 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         }
     }
 
+    public void testSortByScorePitSafetyAllDroppedHitsAliasAndNullParsing() throws Exception {
+        createMappedIndex(
+            "catalog_edge",
+            Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build(),
+            """
+            {
+              "_source": { "enabled": false },
+              "properties": {
+                "doc_id":   { "type": "long", "index": false, "doc_values": true },
+                "id_alias": { "type": "alias", "path": "doc_id" },
+                "title":    { "type": "text" }
+              }
+            }
+            """
+        );
+        for (int i = 1; i <= 12; i++) {
+            client().prepareIndex("catalog_edge")
+                .setId(Integer.toString(i))
+                .setSource("doc_id", (long) i, "title", "wireless audio")
+                .get();
+        }
+        // One doc without doc_id to exercise missing doc_values shard handling
+        client().prepareIndex("catalog_edge")
+            .setId("200")
+            .setSource("title", "only_missing_dv")
+            .get();
+        client().admin().indices().prepareRefresh("catalog_edge").get();
+
+        // 1. Field alias id_field + sort: ["_score", "_shard_doc"] preserves TopFieldDocs & FieldDoc sort values!
+        String sortedAliasQuery = """
+            {
+              "size": 5,
+              "sort": [
+                { "_score": "desc" },
+                { "_shard_doc": "asc" }
+              ],
+              "query": { "match": { "title": "wireless audio" } },
+              "rescore": {
+                "window_size": 12,
+                "external_rescore": {
+                  "id_field": "id_alias",
+                  "vector": [0.1, 0.9]
+                }
+              }
+            }
+            """;
+        try (CapturedSearch cap = executeSearch("catalog_edge", sortedAliasQuery)) {
+            SearchHit[] hits = cap.response().getHits().getHits();
+            assertThat(hits.length, equalTo(5));
+            assertThat(hits[0].getId(), equalTo("12"));
+            assertNotNull("Expected sort values preserved on FieldDoc", hits[0].getSortValues());
+            assertThat(hits[0].getSortValues().length, equalTo(2));
+            assertThat(((Number) hits[0].getSortValues()[0]).doubleValue(), closeTo(hits[0].getScore(), 1e-5));
+        }
+
+        // 2. Point-In-Time (PIT) safety: backend error on PIT search MUST NOT destroy the live PIT ReaderContext!
+        BytesReference pitIdRef = client().execute(
+            TransportOpenPointInTimeAction.TYPE,
+            new OpenPointInTimeRequest("catalog_edge").keepAlive(TimeValue.timeValueMinutes(1))
+        ).actionGet().getPointInTimeId();
+        String pitId = java.util.Base64.getUrlEncoder().encodeToString(BytesReference.toBytes(pitIdRef));
+        try {
+            String pitQuery = String.format(
+                java.util.Locale.ROOT,
+                """
+                {
+                  "size": 4,
+                  "pit": { "id": "%s", "keep_alive": "1m" },
+                  "query": { "match": { "title": "wireless audio" } },
+                  "rescore": {
+                    "window_size": 12,
+                    "external_rescore": {
+                      "vector": [0.1, 0.9],
+                      "fallback_on_error": false
+                    }
+                  }
+                }
+                """,
+                pitId
+            );
+            // Trigger backend failure on PIT search
+            failServer1.set(true);
+            Exception pitErr = expectThrows(Exception.class, () -> {
+                try (CapturedSearch ignored = executeSearch(null, pitQuery)) {}
+            });
+            logger.info("PIT error caught: {}", pitErr.toString());
+            failServer1.set(false);
+
+            // Subsequent search using the exact same PIT MUST still succeed with all 3 shards healthy!
+            try (CapturedSearch afterPitErr = executeSearch(null, pitQuery)) {
+                assertThat(
+                    "Expected 0 failed shards after PIT error, total="
+                        + afterPitErr.response().getTotalShards()
+                        + " successful="
+                        + afterPitErr.response().getSuccessfulShards()
+                        + " failures="
+                        + java.util.Arrays.toString(afterPitErr.response().getShardFailures()),
+                    afterPitErr.response().getFailedShards(),
+                    equalTo(0)
+                );
+                SearchHit[] hits = afterPitErr.response().getHits().getHits();
+                assertThat("totalHits=" + afterPitErr.response().getHits().getTotalHits(), hits.length, equalTo(4));
+                assertThat(hits[0].getId(), equalTo("12"));
+                assertNotNull(hits[0].getSortValues());
+            }
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pitIdRef)).actionGet();
+        }
+
+        // 3. missing_score_policy: "drop" dropping 100% of hits (multi-shard missing DV + multi-shard missing in engine + 1-shard)
+        try (
+            CapturedSearch emptyDv = executeSearch(
+                "catalog_edge",
+                """
+                {
+                  "size": 5,
+                  "query": { "match": { "title": "only_missing_dv" } },
+                  "rescore": {
+                    "window_size": 5,
+                    "external_rescore": { "vector": [0.1], "missing_score_policy": "drop" }
+                  }
+                }
+                """
+            )
+        ) {
+            assertThat(emptyDv.response().getHits().getHits().length, equalTo(0));
+        }
+
+        for (long id = 1; id <= 12; id++) {
+            missingInEngine.add(id);
+        }
+        try (
+            CapturedSearch emptyEngine = executeSearch(
+                "catalog_edge",
+                """
+                {
+                  "size": 5,
+                  "query": { "match": { "title": "wireless audio" } },
+                  "rescore": {
+                    "window_size": 12,
+                    "external_rescore": { "vector": [0.1], "missing_score_policy": "drop" }
+                  }
+                }
+                """
+            )
+        ) {
+            assertThat(emptyEngine.response().getHits().getHits().length, equalTo(0));
+        }
+
+        // Also verify 1-shard sync path dropping 100% of hits (QueryFetchSearchResult) never crashes RescorePhase!
+        createMappedIndex(
+            "catalog_drop_1s",
+            Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build(),
+            """
+            {
+              "_source": { "enabled": false },
+              "properties": {
+                "doc_id": { "type": "long", "index": false, "doc_values": true },
+                "title":  { "type": "text" }
+              }
+            }
+            """
+        );
+        client().prepareIndex("catalog_drop_1s").setId("1").setSource("doc_id", 1L, "title", "dropme").get();
+        client().admin().indices().prepareRefresh("catalog_drop_1s").get();
+        try (
+            CapturedSearch drop1s = executeSearch(
+                "catalog_drop_1s",
+                """
+                {
+                  "size": 5,
+                  "query": { "match": { "title": "dropme" } },
+                  "rescore": {
+                    "window_size": 5,
+                    "external_rescore": { "vector": [0.1], "missing_score_policy": "drop" }
+                  }
+                }
+                """
+            )
+        ) {
+            assertThat(drop1s.response().getHits().getHits().length, equalTo(0));
+        }
+        missingInEngine.clear();
+
+        // 4. Multi-shard single-shard degradation survival: shard 1 fails fast (fallback_on_error=true) while
+        //    clean shards finish 60ms later; DegradationAggregator MUST preserve X-External-Knn-Degraded: true!
+        failFirstRpcAndDelayRest.set(true);
+        delayServer1Ms.set(60L);
+        try (
+            CapturedSearch singleDegraded = executeSearch(
+                "catalog_edge",
+                """
+                {
+                  "size": 5,
+                  "query": { "match": { "title": "wireless audio" } },
+                  "rescore": {
+                    "window_size": 12,
+                    "external_rescore": { "vector": [0.1, 0.9], "fallback_on_error": true }
+                  }
+                }
+                """
+            )
+        ) {
+            assertThat(singleDegraded.response().getFailedShards(), equalTo(0));
+            assertThat(singleDegraded.response().getHits().getHits().length, equalTo(5));
+            assertThat(
+                "Degradation header from early-finishing shard must survive later clean shards",
+                singleDegraded.responseHeaders().get(ExternalKnnService.DEGRADED_HEADER),
+                equalTo(List.of("true"))
+            );
+            assertNotNull(singleDegraded.responseHeaders().get(ExternalKnnService.DEGRADED_REASON_HEADER));
+        } finally {
+            failFirstRpcAndDelayRest.set(false);
+            delayServer1Ms.set(0L);
+        }
+
+        // 5. Explicit JSON null for non-nullable primitive query_weight -> ParsingException (HTTP 400)
+        expectThrows(
+            ParsingException.class,
+            () -> parseSearchSource(
+                """
+                {
+                  "rescore": {
+                    "window_size": 5,
+                    "external_rescore": { "vector": [0.1], "query_weight": null }
+                  }
+                }
+                """
+            )
+        );
+    }
+
     private void createMappedIndex(String index, Settings settings, String mappingJson) {
         client().admin().indices()
             .prepareCreate(index)
@@ -583,7 +826,8 @@ public class ExternalRescoreSingleNodeTests extends ESSingleNodeTestCase {
         Map<String, List<String>> capturedHeaders = new ConcurrentHashMap<>();
 
         try (ThreadContext.StoredContext ignored = tc.stashContext()) {
-            var req = client().prepareSearch(index).setSource(source).setRequestCache(requestCache);
+            var req = index != null ? client().prepareSearch(index) : client().prepareSearch();
+            req.setSource(source).setRequestCache(requestCache);
             req.execute(new ActionListener<>() {
                 @Override
                 public void onResponse(SearchResponse response) {

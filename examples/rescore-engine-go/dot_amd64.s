@@ -15,10 +15,11 @@ TEXT ·dotProductAVX512Asm(SB), NOSPLIT, $0-28
 	MOVQ b+8(FP), BX
 	MOVQ n+16(FP), CX
 
-	VXORPS Z0, Z0, Z0
-	VXORPS Z1, Z1, Z1
-	VXORPS Z2, Z2, Z2
-	VXORPS Z3, Z3, Z3
+	// Zero Z0..Z3 via 128-bit VXORPS Xn (baseline AVX; zero-extends all 512 bits without AVX512DQ).
+	VXORPS X0, X0, X0
+	VXORPS X1, X1, X1
+	VXORPS X2, X2, X2
+	VXORPS X3, X3, X3
 
 	CMPQ CX, $64
 	JL tail16_512

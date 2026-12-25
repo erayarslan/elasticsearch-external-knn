@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.externalknn.driver.rescore.grpc;
 
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.AffixSetting;
 import org.elasticsearch.common.settings.Setting.Property;
@@ -78,7 +79,34 @@ public final class GrpcRescoreSettings {
         return List.copyOf(parsed);
     }
 
+    public static void validateApiKey(String providerName, String apiKey) {
+        String keySetting = ExternalRescoreSettings.PROVIDERS_PREFIX + providerName + ".api_key";
+        for (int i = 0; i < apiKey.length(); i++) {
+            char c = apiKey.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                throw new IllegalArgumentException(
+                    "[" + keySetting + "] must contain printable ASCII characters only (no CR/LF/control/non-ASCII)"
+                );
+            }
+        }
+    }
+
     public static void validateSecureSettings(String providerName, Settings secureSettings) {
+        if (secureSettings == null) {
+            return;
+        }
+        try (
+            SecureString secret = ExternalRescoreSettings.PROVIDER_API_KEY
+                .getConcreteSettingForNamespace(providerName)
+                .get(secureSettings)
+        ) {
+            if (secret != null && secret.length() > 0) {
+                String trimmed = secret.toString().trim();
+                if (trimmed.isEmpty() == false) {
+                    validateApiKey(providerName, trimmed);
+                }
+            }
+        }
         byte[] caPem = HttpClientSupport.extractOptionalPemBytes(
             secureSettings,
             ExternalRescoreSettings.PROVIDER_TLS_CA_CERT,

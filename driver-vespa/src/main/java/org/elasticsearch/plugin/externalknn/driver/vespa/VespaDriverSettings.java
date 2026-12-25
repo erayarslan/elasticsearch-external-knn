@@ -70,7 +70,7 @@ public final class VespaDriverSettings {
                 throw new IllegalArgumentException(key + " must not be blank");
             }
             String trimmed = value.trim();
-            VespaQueryOptions.validateVespaIdentifier(key, trimmed);
+            VespaQueryOptions.validateVespaYqlIdentifier(key, trimmed, false);
             return trimmed;
         }, Property.NodeScope, Property.Dynamic)
     );

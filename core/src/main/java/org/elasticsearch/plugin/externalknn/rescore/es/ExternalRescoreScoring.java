@@ -16,8 +16,10 @@
 
 package org.elasticsearch.plugin.externalknn.rescore.es;
 
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopFieldDocs;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugin.externalknn.rescore.model.MissingScorePolicy;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
@@ -32,11 +34,13 @@ import java.util.Map;
 
 /**
  * Deterministic score normalization, blending, missing-doc policy, rescored-prefix ordering,
- * optional {@code from + size} trimming, and explain entry capture shared by both the async
- * transport handoff path and the synchronous fallback path.
+ * {@link TopFieldDocs}/{@link FieldDoc} preservation (for {@code sort: ["_score"]}, PIT, and
+ * {@code search_after}), optional {@code from + size} trimming, and explain entry capture shared
+ * by both the async transport handoff path and the synchronous fallback path.
  *
  * <p>Always returns {@code TopDocs} sorted strictly descending by score so both Elasticsearch's
- * {@code RescorePhase.topDocsSortedByScore} assertion and coordinator {@code TopDocs.merge} invariants hold.
+ * {@code RescorePhase.topDocsSortedByScore} assertion and coordinator {@code TopDocs.merge}
+ * invariants hold.
  */
 public final class ExternalRescoreScoring {
 
@@ -58,6 +62,18 @@ public final class ExternalRescoreScoring {
         @Nullable Map<Integer, ExplainEntry> explainByDocId
     ) {}
 
+    /**
+     * Builds an empty {@link TopDocs} preserving {@link TopFieldDocs} type and sort fields if the
+     * original top docs were field-sorted (so {@code SearchPhaseController.mergeTopDocs} never hits
+     * {@link ArrayStoreException}).
+     */
+    public static TopDocs emptyTopDocsPreservingType(TopDocs originalTopDocs) {
+        if (originalTopDocs instanceof TopFieldDocs origTfd) {
+            return new TopFieldDocs(origTfd.totalHits, new FieldDoc[0], origTfd.fields);
+        }
+        return new TopDocs(originalTopDocs.totalHits, new ScoreDoc[0]);
+    }
+
     public static RescoreOutcome apply(
         TopDocs originalTopDocs,
         ShardDocIdExtractor.ExtractedWindow extracted,
@@ -76,6 +92,9 @@ public final class ExternalRescoreScoring {
             float maxScore = origDocs.length == 0 ? Float.NaN : origDocs[0].score;
             return new RescoreOutcome(originalTopDocs, maxScore, captureExplain ? Map.of() : null);
         }
+
+        boolean isFieldDocs = originalTopDocs instanceof TopFieldDocs;
+        TopFieldDocs origTfd = isFieldDocs ? (TopFieldDocs) originalTopDocs : null;
 
         int rpcCount = extracted.ids().length;
         float[] rpcScores = null;
@@ -139,7 +158,7 @@ public final class ExternalRescoreScoring {
         boolean dropMissing = missingPolicy == MissingScorePolicy.DROP && scoreMode == RescoreScoreMode.REPLACE;
         Map<Integer, ExplainEntry> explainMap = captureExplain ? new HashMap<>(windowCount * 2) : null;
 
-        ScoreDoc[] rescoredPrefix = new ScoreDoc[windowCount];
+        ScoreDoc[] rescoredPrefix = isFieldDocs ? new FieldDoc[windowCount] : new ScoreDoc[windowCount];
         int keptRescored = 0;
         for (int w = 0; w < windowCount; w++) {
             ScoreDoc orig = origDocs[w];
@@ -156,7 +175,7 @@ public final class ExternalRescoreScoring {
             float raw = isMissing ? 0.0f : windowRawScores[w];
             float normalized = isMissing ? 0.0f : normalization.normalize(raw);
             float finalScore = scoreMode.combine(orig.score, normalized, queryWeight, rescoreQueryWeight);
-            ScoreDoc updated = new ScoreDoc(orig.doc, finalScore, orig.shardIndex);
+            ScoreDoc updated = copyWithUpdatedScore(orig, finalScore, isFieldDocs);
             rescoredPrefix[keptRescored++] = updated;
             if (explainMap != null) {
                 explainMap.put(
@@ -170,7 +189,7 @@ public final class ExternalRescoreScoring {
 
         int tailCount = Math.max(0, origDocs.length - windowCount);
         int totalKept = keptRescored + tailCount;
-        ScoreDoc[] combined = new ScoreDoc[totalKept];
+        ScoreDoc[] combined = isFieldDocs ? new FieldDoc[totalKept] : new ScoreDoc[totalKept];
         System.arraycopy(rescoredPrefix, 0, combined, 0, keptRescored);
 
         if (tailCount > 0) {
@@ -196,7 +215,7 @@ public final class ExternalRescoreScoring {
                         score = prevScore;
                     }
                     prevScore = score;
-                    combined[keptRescored + t] = new ScoreDoc(tailDoc.doc, score, tailDoc.shardIndex);
+                    combined[keptRescored + t] = copyWithUpdatedScore(tailDoc, score, isFieldDocs);
                 }
             } else {
                 // Match Elasticsearch QueryRescorer.combine semantics for blending modes:
@@ -204,20 +223,42 @@ public final class ExternalRescoreScoring {
                 for (int t = 0; t < tailCount; t++) {
                     ScoreDoc tailDoc = origDocs[windowCount + t];
                     float scaled = sanitizeScore((double) tailDoc.score * queryWeight);
-                    combined[keptRescored + t] = new ScoreDoc(tailDoc.doc, scaled, tailDoc.shardIndex);
+                    combined[keptRescored + t] = copyWithUpdatedScore(tailDoc, scaled, isFieldDocs);
                 }
                 Arrays.sort(combined, Rescorer.SCORE_DOC_COMPARATOR);
             }
         }
 
         int finalLength = (maxTrimSize >= 0) ? Math.min(totalKept, maxTrimSize) : totalKept;
-        ScoreDoc[] finalDocs = finalLength == combined.length ? combined : Arrays.copyOf(combined, finalLength);
+        ScoreDoc[] finalDocs;
+        if (finalLength == combined.length) {
+            finalDocs = combined;
+        } else if (isFieldDocs) {
+            finalDocs = Arrays.copyOf((FieldDoc[]) combined, finalLength);
+        } else {
+            finalDocs = Arrays.copyOf(combined, finalLength);
+        }
+
         float maxScore = finalDocs.length == 0 ? Float.NaN : finalDocs[0].score;
-        TopDocs outTopDocs = new TopDocs(originalTopDocs.totalHits, finalDocs);
+        TopDocs outTopDocs = isFieldDocs
+            ? new TopFieldDocs(origTfd.totalHits, (FieldDoc[]) finalDocs, origTfd.fields)
+            : new TopDocs(originalTopDocs.totalHits, finalDocs);
         return new RescoreOutcome(outTopDocs, maxScore, explainMap);
     }
 
-    private static float sanitizeScore(double value) {
+    private static ScoreDoc copyWithUpdatedScore(ScoreDoc orig, float newScore, boolean isFieldDocs) {
+        if (isFieldDocs && orig instanceof FieldDoc origFd) {
+            Object[] clonedFields = origFd.fields != null ? origFd.fields.clone() : null;
+            if (clonedFields != null && clonedFields.length > 0) {
+                // Mirror ES RescorePhase.rewriteFieldDocs: sort field 0 is always _score when rescore is valid.
+                clonedFields[0] = Float.valueOf(newScore);
+            }
+            return new FieldDoc(origFd.doc, newScore, clonedFields, origFd.shardIndex);
+        }
+        return new ScoreDoc(orig.doc, newScore, orig.shardIndex);
+    }
+
+    static float sanitizeScore(double value) {
         if (Double.isNaN(value) || value <= 0.0d) {
             return 0.0f;
         }

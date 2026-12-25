@@ -18,6 +18,8 @@ package org.elasticsearch.plugin.externalknn.driver.milvus;
 
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugin.externalknn.model.DistanceMetric;
 import org.elasticsearch.plugin.externalknn.model.KnnHitList;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -37,6 +39,9 @@ import java.util.List;
  * {@link XContentParser} (zero third-party JSON dependencies).
  */
 public final class MilvusCodec {
+
+    private static final Logger logger = LogManager.getLogger(MilvusCodec.class);
+    private static final int MAX_SANITIZED_ERROR_CHARS = 256;
 
     public static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
     public static final int MAX_ERROR_BODY_BYTES = 4096;
@@ -158,6 +163,7 @@ public final class MilvusCodec {
         long[] ids = new long[initialCap];
         float[] scores = new float[initialCap];
         int hitCount = 0;
+        int skippedCount = 0;
 
         boolean sawCode = false;
         int code = 0;
@@ -189,11 +195,12 @@ public final class MilvusCodec {
                 } else if ("data".equals(topField)) {
                     sawData = true;
                     if (token == XContentParser.Token.START_ARRAY) {
-                        HitBuffer hb = new HitBuffer(ids, scores, hitCount);
+                        HitBuffer hb = new HitBuffer(ids, scores, hitCount, skippedCount);
                         parseHitsArray(parser, idField, maxHits, idFromPrimaryKey, metric, hb);
                         ids = hb.ids;
                         scores = hb.scores;
                         hitCount = hb.count;
+                        skippedCount = hb.skipped;
                     } else if (token == XContentParser.Token.VALUE_NULL) {
                         // Go's encoding/json emits "data": null for nil slices on zero-hit searches.
                     } else {
@@ -211,7 +218,9 @@ public final class MilvusCodec {
         }
 
         if (sawCode && code != 0) {
-            String msg = errorMessage != null && errorMessage.isBlank() == false ? errorMessage : ("code=" + code);
+            String msg = errorMessage != null && errorMessage.isBlank() == false
+                ? sanitizeErrorText(errorMessage)
+                : ("code=" + code);
             throw new MilvusProtocolException("Milvus search returned error code [" + code + "]: " + msg);
         }
         if (sawData == false && sawCode == false) {
@@ -219,6 +228,14 @@ public final class MilvusCodec {
         }
         if (dataInvalidType) {
             throw new MilvusProtocolException("Malformed Milvus JSON response: expected array for [data]");
+        }
+        if (skippedCount > 0) {
+            logger.warn(
+                "Milvus response discarded [{}] hit(s) missing required ID field [{}] or finite distance (id_from_primary_key={})",
+                skippedCount,
+                idField,
+                idFromPrimaryKey
+            );
         }
         if (hitCount == 0) {
             return KnnHitList.EMPTY;
@@ -230,11 +247,13 @@ public final class MilvusCodec {
         long[] ids;
         float[] scores;
         int count;
+        int skipped;
 
-        HitBuffer(long[] ids, float[] scores, int count) {
+        HitBuffer(long[] ids, float[] scores, int count, int skipped) {
             this.ids = ids;
             this.scores = scores;
             this.count = count;
+            this.skipped = skipped;
         }
     }
 
@@ -289,6 +308,9 @@ public final class MilvusCodec {
         }
 
         if (hasSelectedId == false || Double.isFinite(rawDistance) == false || hb.count >= maxHits) {
+            if (hasSelectedId == false || Double.isFinite(rawDistance) == false) {
+                hb.skipped++;
+            }
             return;
         }
         float esScore = MilvusScoreConverter.toElasticsearchScore(metric, rawDistance);
@@ -328,7 +350,7 @@ public final class MilvusCodec {
                     "Milvus field ["
                         + fieldLabel
                         + "] contains non-numeric or negative ID ["
-                        + raw
+                        + sanitizeErrorText(raw)
                         + "] (for VarChar/UUID primary keys, set milvus.id_from_primary_key=false)"
                 );
             }
@@ -336,6 +358,19 @@ public final class MilvusCodec {
         }
         parser.skipChildren();
         throw new MilvusProtocolException("Milvus field [" + fieldLabel + "] must be an integer or numeric string, got [" + token + "]");
+    }
+
+    private static String sanitizeErrorText(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int len = Math.min(raw.length(), MAX_SANITIZED_ERROR_CHARS);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            sb.append((c >= 0x20 && c <= 0x7E) ? c : ' ');
+        }
+        return sb.toString().trim();
     }
 
     private static long parseDecimalNonNegativeLong(String s) {

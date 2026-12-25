@@ -327,6 +327,12 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             }
         }
 
+        void markClosedWithoutCallback() {
+            this.onDrained = null;
+            retired.set(true);
+            closeInitiated.set(true);
+        }
+
         void forceCloseNow() {
             retired.set(true);
             triggerCloseOnce();
@@ -380,6 +386,16 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         ThreadPool threadPool,
         DriverRegistry driverRegistry
     ) {
+        this(settings, clusterService, threadPool, driverRegistry, null);
+    }
+
+    public ExternalKnnService(
+        Settings settings,
+        ClusterService clusterService,
+        ThreadPool threadPool,
+        DriverRegistry driverRegistry,
+        @Nullable Executor sharedBoundedSelectorExecutor
+    ) {
         Objects.requireNonNull(settings, "settings must not be null");
         Objects.requireNonNull(clusterService, "clusterService must not be null");
         Objects.requireNonNull(threadPool, "threadPool must not be null");
@@ -395,16 +411,24 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         ThreadPool.Info selectorPool = threadPool.info(SELECTOR_EXECUTOR_NAME);
         // Embedders with only the original pool must also isolate long-running selectors.
         Executor workers = selectorPool == null ? threadPool.generic() : threadPool.executor(EXECUTOR_NAME);
-        Executor selectors = threadPool.executor(selectorPool == null ? EXECUTOR_NAME : SELECTOR_EXECUTOR_NAME);
         int selectorLimit = selectorPool == null ? maxWorkerThreads : selectorPool.getMax();
-        this.maxRedisProviders = Math.min(selectorLimit, Math.max(0, maxWorkerThreads - RESERVED_CALLBACK_THREADS));
+        Executor boundedSelectors;
+        if (sharedBoundedSelectorExecutor != null) {
+            boundedSelectors = sharedBoundedSelectorExecutor;
+        } else {
+            Executor selectors = selectorPool == null ? threadPool.executor(EXECUTOR_NAME) : threadPool.executor(SELECTOR_EXECUTOR_NAME);
+            boundedSelectors = boundedSelectorExecutor(selectors, Math.max(1, selectorLimit));
+        }
+        // Reserve 2x selector slot headroom for live provider hot-swap overlaps when selector pool is configured.
+        int selectorBackedLimit = selectorPool != null ? Math.max(1, selectorLimit / 2) : selectorLimit;
+        this.maxRedisProviders = Math.min(selectorBackedLimit, Math.max(0, maxWorkerThreads - RESERVED_CALLBACK_THREADS));
         this.driverContext = new DriverContext(
             workers,
             threadPool.getThreadContext(),
             threadPool.scheduler(),
             this.maxWorkerThreads,
             new Semaphore(sharedDnsPermits),
-            boundedSelectorExecutor(selectors, selectorLimit)
+            boundedSelectors
         );
         this.clusterStateSupplier = clusterService::state;
         this.threadContext = threadPool.getThreadContext();
@@ -466,23 +490,53 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         }
     }
 
+    /**
+     * Creates a single shared bounded selector {@link Executor} guarding the {@code external_knn_selector}
+     * pool with one {@link Semaphore} across both {@link ExternalKnnService} and
+     * {@code ExternalRescoreService}, preventing over-admission and silent unbounded queuing.
+     */
+    public static Executor createSharedBoundedSelectorExecutor(ThreadPool threadPool, Settings settings) {
+        ThreadPool.Info selectorPool = threadPool.info(SELECTOR_EXECUTOR_NAME);
+        int maxWorkers = resolveMaxWorkerThreads(threadPool, settings);
+        Executor selectors;
+        int selectorLimit;
+        if (selectorPool != null) {
+            selectors = threadPool.executor(SELECTOR_EXECUTOR_NAME);
+            selectorLimit = Math.max(1, selectorPool.getMax());
+        } else if (threadPool.info(EXECUTOR_NAME) != null) {
+            selectors = threadPool.executor(EXECUTOR_NAME);
+            selectorLimit = Math.max(1, maxWorkers);
+        } else {
+            selectors = threadPool.generic();
+            selectorLimit = Math.max(1, maxWorkers);
+        }
+        return boundedSelectorExecutor(selectors, selectorLimit);
+    }
+
     private SecureSettingsSnapshot snapshotSecureSettings(Settings source) {
         Map<String, char[]> copied = new HashMap<>();
-        for (AffixSetting<SecureString> affix : secureAffixSettings) {
-            Set<String> namespaces = affix.getNamespaces(source);
-            for (String ns : namespaces) {
-                Setting<SecureString> concrete = affix.getConcreteSettingForNamespace(ns);
-                if (concrete.exists(source) == false) {
-                    continue;
-                }
-                try (SecureString val = concrete.get(source)) {
-                    if (val != null) {
-                        copied.put(concrete.getKey(), val.getChars().clone());
+        try {
+            for (AffixSetting<SecureString> affix : secureAffixSettings) {
+                Set<String> namespaces = affix.getNamespaces(source);
+                for (String ns : namespaces) {
+                    Setting<SecureString> concrete = affix.getConcreteSettingForNamespace(ns);
+                    if (concrete.exists(source) == false) {
+                        continue;
+                    }
+                    try (SecureString val = concrete.get(source)) {
+                        if (val != null) {
+                            copied.put(concrete.getKey(), val.getChars().clone());
+                        }
                     }
                 }
             }
+            return new SecureSettingsSnapshot(copied);
+        } catch (Throwable t) {
+            for (char[] chars : copied.values()) {
+                Arrays.fill(chars, '\0');
+            }
+            throw t;
         }
-        return new SecureSettingsSnapshot(copied);
     }
 
     @Nullable
@@ -873,6 +927,9 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
     }
 
     private void retireProvider(ManagedProvider retired) {
+        if (stopped.get() || retired.isCloseInitiated()) {
+            return;
+        }
         AtomicReference<ScheduledFuture<?>> safetyFutureRef = new AtomicReference<>();
         Runnable doCloseDriver = () -> {
             ScheduledFuture<?> sf = safetyFutureRef.get();
@@ -903,7 +960,7 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                 );
                 safetyFutureRef.set(sf);
                 retirementFutures.add(sf);
-                if (stopped.get() || retired.isCloseInitiated()) {
+                if (stopped.get() || retired.isCloseInitiated() || sf.isDone()) {
                     sf.cancel(false);
                     retirementFutures.remove(sf);
                     if (stopped.get()) {
@@ -916,7 +973,11 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
                 return;
             }
         }
-        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(retired::forceCloseNow);
+        CompletableFuture.delayedExecutor(graceMs, TimeUnit.MILLISECONDS).execute(() -> {
+            if (stopped.get() == false && retired.isCloseInitiated() == false) {
+                retired.forceCloseNow();
+            }
+        });
     }
 
     public boolean isStopped() {
@@ -1068,16 +1129,24 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         if (stopped.get()) {
             throw new ClientClosedException("ExternalKnnService is stopped");
         }
-        if (provider.tryAcquireDispatch() == false) {
-            throw new ClientClosedException("external_knn provider [" + provider.name() + "] was replaced or removed");
+        ManagedProvider active = provider;
+        if (active.tryAcquireDispatch() == false) {
+            // Re-resolve once in case a live driver-type replacement swapped the provider concurrently.
+            ManagedProvider refreshed = providers.get(provider.name());
+            if (refreshed != null && refreshed != active && refreshed.type().equals(active.type()) && refreshed.tryAcquireDispatch()) {
+                active = refreshed;
+            } else {
+                throw new ClientClosedException("external_knn provider [" + provider.name() + "] was replaced or removed");
+            }
         }
+        final ManagedProvider boundProvider = active;
         AtomicBoolean dispatchReleased = new AtomicBoolean(false);
         Runnable releaseOnce = () -> {
             if (dispatchReleased.compareAndSet(false, true)) {
-                provider.releaseDispatch();
+                boundProvider.releaseDispatch();
             }
         };
-        KnnDriver driver = provider.driver();
+        KnnDriver driver = boundProvider.driver();
         CompletableFuture<KnnHitList> future = new CompletableFuture<>();
         try {
             driver.searchShard(shard, request, new ActionListener<>() {
@@ -1161,20 +1230,27 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             listener.onFailure(new ClientClosedException("ExternalKnnService is stopped"));
             return;
         }
-        if (provider.tryAcquireDispatch() == false) {
-            listener.onFailure(
-                new ClientClosedException("external_knn provider [" + provider.name() + "] was replaced or removed")
-            );
-            return;
+        ManagedProvider active = provider;
+        if (active.tryAcquireDispatch() == false) {
+            ManagedProvider refreshed = providers.get(provider.name());
+            if (refreshed != null && refreshed != active && refreshed.type().equals(active.type()) && refreshed.tryAcquireDispatch()) {
+                active = refreshed;
+            } else {
+                listener.onFailure(
+                    new ClientClosedException("external_knn provider [" + provider.name() + "] was replaced or removed")
+                );
+                return;
+            }
         }
+        final ManagedProvider boundProvider = active;
         AtomicBoolean dispatchReleased = new AtomicBoolean(false);
         Runnable releaseOnce = () -> {
             if (dispatchReleased.compareAndSet(false, true)) {
-                provider.releaseDispatch();
+                boundProvider.releaseDispatch();
             }
         };
         try {
-            provider.driver().searchGlobal(
+            boundProvider.driver().searchGlobal(
                 request,
                 new ActionListener<>() {
                     @Override
@@ -1211,6 +1287,25 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         } catch (Throwable t) {
             releaseOnce.run();
             throw t;
+        }
+    }
+
+    public void validateCredentials(Settings settingsToLoad) {
+        Objects.requireNonNull(settingsToLoad, "settingsToLoad must not be null");
+        synchronized (providerLifecycleLock) {
+            if (stopped.get()) {
+                return;
+            }
+            SecureSettingsSnapshot nextSnapshot = snapshotSecureSettings(settingsToLoad);
+            try {
+                Settings nextSecureView = nextSnapshot.asSettings();
+                for (ManagedProvider managed : providers.values()) {
+                    KnnDriverFactory factory = driverRegistry.requireFactory(managed.type());
+                    factory.validateSecureSettings(managed.name(), nextSecureView);
+                }
+            } finally {
+                nextSnapshot.release();
+            }
         }
     }
 
@@ -1303,6 +1398,9 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             providers.clear();
             toClose.addAll(retiringProviders);
             retiringProviders.clear();
+            for (ManagedProvider managed : toClose) {
+                managed.markClosedWithoutCallback();
+            }
         }
         Set<KnnDriver> closedDrivers = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (ManagedProvider managed : toClose) {

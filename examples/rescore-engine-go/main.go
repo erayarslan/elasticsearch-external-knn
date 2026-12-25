@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,6 +31,16 @@ func main() {
 	authToken := flag.String("auth-token", "", "optional expected Bearer API key")
 	flag.Parse()
 
+	if *numDocs < 0 {
+		log.Fatalf("--docs must be >= 0, got %d", *numDocs)
+	}
+	if *dims <= 0 || *dims > 65536 {
+		log.Fatalf("--dims must be in [1, 65536], got %d", *dims)
+	}
+	if *authToken != "" && strings.TrimSpace(*authToken) == "" {
+		log.Fatalf("--auth-token must not be whitespace-only")
+	}
+
 	genStart := time.Now()
 	log.Printf("Generating %d x %dd normalized float32 vectors (seed=%d)...", *numDocs, *dims, *seed)
 	store := NewSyntheticVectorStore(*numDocs, *dims, *seed)
@@ -42,6 +53,7 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer(
+		grpc.ForceServerCodecV2(pb.FastProtoCodec()),
 		grpc.MaxRecvMsgSize(16<<20),
 		grpc.MaxSendMsgSize(16<<20),
 		grpc.MaxConcurrentStreams(1024),
@@ -73,7 +85,14 @@ func main() {
 				rescoreSrv.DocsScored(),
 			)
 		})
-		readySrv = &http.Server{Addr: *httpReadyAddr, Handler: mux}
+		readySrv = &http.Server{
+			Addr:              *httpReadyAddr,
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
 		go func() {
 			if err := readySrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Printf("readiness HTTP server error: %v", err)
@@ -91,7 +110,17 @@ func main() {
 		if readySrv != nil {
 			_ = readySrv.Close()
 		}
-		grpcServer.GracefulStop()
+		done := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			log.Printf("GracefulStop timed out after 5s; forcing Stop()")
+			grpcServer.Stop()
+		}
 	}()
 
 	log.Printf("RescoreEngine gRPC listening on %s (service=%s, simd=%s)", lis.Addr().String(), pb.ServiceName, dotBackendName)

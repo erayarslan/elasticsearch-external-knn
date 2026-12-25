@@ -1287,6 +1287,7 @@ public class AsyncRedisKnnClient implements Closeable {
             tryShardTargetAttempt(
                 List.of(target),
                 0,
+                false,
                 mode,
                 commandBuffer,
                 decodeSpec,
@@ -1304,6 +1305,22 @@ public class AsyncRedisKnnClient implements Closeable {
             public void onResponse(TopologySnapshot snapshot) {
                 ConnectionRole replicaRole = mode == TopologyMode.CLUSTER ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
                 if (mode == TopologyMode.CLUSTER && snapshot.builtInClusterSearch()) {
+                    String partialCoverageMsg = null;
+                    if (snapshot.failedDiscoveryCount() > 0) {
+                        requestTopologyRefreshWithCooldown();
+                        if (AsyncRedisKnnClient.this.allowPartialResults == false) {
+                            Exception err = snapshot.discoveryError() != null
+                                ? snapshot.discoveryError()
+                                : new IOException(
+                                    "Redis Cluster has [" + snapshot.failedDiscoveryCount() + "] uncovered slot range(s)"
+                                );
+                            listener.onFailure(err);
+                            return;
+                        }
+                        partialCoverageMsg = "Redis Cluster has ["
+                            + snapshot.failedDiscoveryCount()
+                            + "] uncovered slot range(s); returning partial results";
+                    }
                     final BuiltInClusterSelection clusterSelection;
                     try {
                         clusterSelection = snapshot.builtInClusterSelection(AsyncRedisKnnClient.this.readFrom, replicaRole);
@@ -1313,6 +1330,7 @@ public class AsyncRedisKnnClient implements Closeable {
                     }
                     searchBuiltInClusterNode(
                         clusterSelection,
+                        partialCoverageMsg,
                         commandBuffer,
                         decodeSpec,
                         keyIdPrefix,
@@ -1321,6 +1339,20 @@ public class AsyncRedisKnnClient implements Closeable {
                         deadlineNanos,
                         listener
                     );
+                    return;
+                }
+                if (mode == TopologyMode.CLUSTER && snapshot.failedDiscoveryCount() > 0) {
+                    // In legacy CLUSTER shard mode, uncovered slot ranges shrink shards.size() and would
+                    // silently shift shardId % shards.size() onto the wrong master; fail safely instead.
+                    requestTopologyRefreshWithCooldown();
+                    Exception err = snapshot.discoveryError() != null
+                        ? snapshot.discoveryError()
+                        : new IOException(
+                            "Redis Cluster shard [" + shardId + "] unavailable: "
+                                + snapshot.failedDiscoveryCount()
+                                + " uncovered slot range(s)"
+                        );
+                    listener.onFailure(err);
                     return;
                 }
                 ClusterShard shard = snapshot.indexedShard(shardId);
@@ -1346,6 +1378,7 @@ public class AsyncRedisKnnClient implements Closeable {
                 tryShardTargetAttempt(
                     plan,
                     0,
+                    false,
                     mode,
                     commandBuffer,
                     decodeSpec,
@@ -1430,6 +1463,7 @@ public class AsyncRedisKnnClient implements Closeable {
     private void tryShardTargetAttempt(
         List<PoolKey> plan,
         int attempt,
+        boolean followedRedirect,
         TopologyMode mode,
         ByteBuffer commandBuffer,
         Resp2Codec.FtSearchDecodeSpec decodeSpec,
@@ -1481,21 +1515,53 @@ public class AsyncRedisKnnClient implements Closeable {
                 if (retryable
                     && closed.get() == false
                     && AsyncRedisKnnClient.this.topologyMode == mode
-                    && (attempt + 1) < plan.size()
                     && (deadlineNanos - System.nanoTime()) >= MIN_ATTEMPT_TIMEOUT_NANOS) {
-                    tryShardTargetAttempt(
-                        plan,
-                        attempt + 1,
-                        mode,
-                        commandBuffer,
-                        decodeSpec,
-                        keyIdPrefix,
-                        k,
-                        deduplicateSingleReply,
-                        deadlineNanos,
-                        listener
-                    );
-                    return;
+                    if (mode == TopologyMode.CLUSTER
+                        && followedRedirect == false
+                        && AsyncRedisKnnClient.this.readFrom != RedisReadFrom.REPLICA_ONLY) {
+                        RedisEndpoint redirectEp = tryParseClusterMovedEndpoint(e, target.endpoint().host());
+                        if (redirectEp != null && redirectEp.equals(target.endpoint()) == false) {
+                            List<PoolKey> redirectedPlan = new ArrayList<>(1 + Math.max(0, plan.size() - attempt - 1));
+                            PoolKey redirectKey = new PoolKey(redirectEp, ConnectionRole.DATA_MASTER);
+                            redirectedPlan.add(redirectKey);
+                            for (int pIdx = attempt + 1; pIdx < plan.size(); pIdx++) {
+                                PoolKey fallback = plan.get(pIdx);
+                                if (fallback.equals(redirectKey) == false) {
+                                    redirectedPlan.add(fallback);
+                                }
+                            }
+                            tryShardTargetAttempt(
+                                redirectedPlan,
+                                0,
+                                true,
+                                mode,
+                                commandBuffer,
+                                decodeSpec,
+                                keyIdPrefix,
+                                k,
+                                deduplicateSingleReply,
+                                deadlineNanos,
+                                listener
+                            );
+                            return;
+                        }
+                    }
+                    if ((attempt + 1) < plan.size()) {
+                        tryShardTargetAttempt(
+                            plan,
+                            attempt + 1,
+                            followedRedirect,
+                            mode,
+                            commandBuffer,
+                            decodeSpec,
+                            keyIdPrefix,
+                            k,
+                            deduplicateSingleReply,
+                            deadlineNanos,
+                            listener
+                        );
+                        return;
+                    }
                 }
                 listener.onFailure(e);
             }
@@ -1573,6 +1639,22 @@ public class AsyncRedisKnnClient implements Closeable {
             public void onResponse(TopologySnapshot snapshot) {
                 ConnectionRole replicaRole = mode == TopologyMode.CLUSTER ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
                 if (mode == TopologyMode.CLUSTER && snapshot.builtInClusterSearch()) {
+                    String partialCoverageMsg = null;
+                    if (snapshot.failedDiscoveryCount() > 0) {
+                        requestTopologyRefreshWithCooldown();
+                        if (AsyncRedisKnnClient.this.allowPartialResults == false) {
+                            Exception err = snapshot.discoveryError() != null
+                                ? snapshot.discoveryError()
+                                : new IOException(
+                                    "Redis Cluster has [" + snapshot.failedDiscoveryCount() + "] uncovered slot range(s)"
+                                );
+                            listener.onFailure(err);
+                            return;
+                        }
+                        partialCoverageMsg = "Redis Cluster has ["
+                            + snapshot.failedDiscoveryCount()
+                            + "] uncovered slot range(s); returning partial results";
+                    }
                     final BuiltInClusterSelection clusterSelection;
                     try {
                         clusterSelection = snapshot.builtInClusterSelection(AsyncRedisKnnClient.this.readFrom, replicaRole);
@@ -1582,6 +1664,7 @@ public class AsyncRedisKnnClient implements Closeable {
                     }
                     searchBuiltInClusterNode(
                         clusterSelection,
+                        partialCoverageMsg,
                         commandBuffer,
                         decodeSpec,
                         keyIdPrefix,
@@ -1739,7 +1822,7 @@ public class AsyncRedisKnnClient implements Closeable {
 
         if (expiredWaiters != null && expiredWaiters.isEmpty() == false) {
             TimeoutException expiredErr = new TimeoutException("Timed out waiting for Redis topology discovery");
-            dispatchWaiterNotifications(expiredWaiters, null, expiredErr);
+            dispatchWaiterNotifications(expiredWaiters, null, expiredErr, true);
         }
 
         // Invoke outside discoveryLock to prevent lock-inversion or re-entrant deadlock.
@@ -1960,7 +2043,8 @@ public class AsyncRedisKnnClient implements Closeable {
         }
         if (expired != null && expired.isEmpty() == false) {
             TimeoutException expiredErr = new TimeoutException("Timed out waiting for Redis topology discovery");
-            dispatchWaiterNotifications(expired, null, expiredErr);
+            // Always dispatch off Elasticsearch's single-threaded ThreadPool.scheduler() even for 1 waiter.
+            dispatchWaiterNotifications(expired, null, expiredErr, true);
         }
     }
 
@@ -2002,19 +2086,20 @@ public class AsyncRedisKnnClient implements Closeable {
                 discoveryWaiterSweepFuture = null;
             }
         }
-        dispatchWaiterNotifications(toComplete, snapshot, error);
+        dispatchWaiterNotifications(toComplete, snapshot, error, false);
     }
 
     private void dispatchWaiterNotifications(
         List<DiscoveryWaiter> toComplete,
         @Nullable TopologySnapshot snapshot,
-        @Nullable Exception error
+        @Nullable Exception error,
+        boolean forceAsync
     ) {
         int count = toComplete.size();
         for (int i = 0; i < count; i++) {
             final DiscoveryWaiter waiter = toComplete.get(i);
             Runnable notify = () -> notifySingleWaiter(waiter, snapshot, error);
-            if (count > 1) {
+            if (forceAsync || count > 1) {
                 try {
                     if (threadContext != null) {
                         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
@@ -3054,6 +3139,7 @@ public class AsyncRedisKnnClient implements Closeable {
      */
     private void searchBuiltInClusterNode(
         BuiltInClusterSelection selection,
+        @Nullable String partialCoverageMsg,
         ByteBuffer commandBuffer,
         Resp2Codec.FtSearchDecodeSpec decodeSpec,
         @Nullable String keyIdPrefix,
@@ -3081,6 +3167,9 @@ public class AsyncRedisKnnClient implements Closeable {
         tryBuiltInClusterTarget(
             primary,
             fallback,
+            null,
+            false,
+            partialCoverageMsg,
             primaryStartIdx,
             -1,
             primaryAttempts,
@@ -3099,6 +3188,9 @@ public class AsyncRedisKnnClient implements Closeable {
     private void tryBuiltInClusterTarget(
         List<PoolKey> primaryTargets,
         List<PoolKey> fallbackTargets,
+        @Nullable PoolKey redirectOverride,
+        boolean followedRedirect,
+        @Nullable String partialCoverageMsg,
         int primaryStartIdx,
         int fallbackStartIdx,
         int primaryAttempts,
@@ -3117,10 +3209,14 @@ public class AsyncRedisKnnClient implements Closeable {
             return;
         }
         long now = System.nanoTime();
-        long attemptDeadlineNanos = computeBuiltInClusterAttemptDeadline(now, deadlineNanos, maxAttempts - attempt);
+        int remainingAttempts = Math.max(1, maxAttempts - attempt + (redirectOverride != null ? 1 : 0));
+        long attemptDeadlineNanos = computeBuiltInClusterAttemptDeadline(now, deadlineNanos, remainingAttempts);
         final PoolKey target;
         final int effectiveFallbackStart;
-        if (attempt < primaryAttempts) {
+        if (redirectOverride != null) {
+            target = redirectOverride;
+            effectiveFallbackStart = fallbackStartIdx;
+        } else if (attempt < primaryAttempts) {
             target = primaryTargets.get((primaryStartIdx + attempt) % primaryTargets.size());
             effectiveFallbackStart = fallbackStartIdx;
         } else {
@@ -3147,7 +3243,7 @@ public class AsyncRedisKnnClient implements Closeable {
                     handleFailure(e);
                     return;
                 }
-                listener.onResponse(gathered);
+                listener.onResponse(partialCoverageMsg != null ? gathered.withPartialFailureMessage(partialCoverageMsg) : gathered);
             }
 
             @Override
@@ -3165,25 +3261,55 @@ public class AsyncRedisKnnClient implements Closeable {
                 if (retryable
                     && closed.get() == false
                     && AsyncRedisKnnClient.this.topologyMode == TopologyMode.CLUSTER
-                    && (attempt + 1) < maxAttempts
                     && (deadlineNanos - System.nanoTime()) >= MIN_ATTEMPT_TIMEOUT_NANOS) {
-                    tryBuiltInClusterTarget(
-                        primaryTargets,
-                        fallbackTargets,
-                        primaryStartIdx,
-                        effectiveFallbackStart,
-                        primaryAttempts,
-                        attempt + 1,
-                        maxAttempts,
-                        commandBuffer,
-                        decodeSpec,
-                        keyIdPrefix,
-                        k,
-                        deduplicateSingleReply,
-                        deadlineNanos,
-                        listener
-                    );
-                    return;
+                    if (followedRedirect == false && AsyncRedisKnnClient.this.readFrom != RedisReadFrom.REPLICA_ONLY) {
+                        RedisEndpoint redirectEp = tryParseClusterMovedEndpoint(e, target.endpoint().host());
+                        if (redirectEp != null && redirectEp.equals(target.endpoint()) == false) {
+                            tryBuiltInClusterTarget(
+                                primaryTargets,
+                                fallbackTargets,
+                                new PoolKey(redirectEp, ConnectionRole.DATA_MASTER),
+                                true,
+                                partialCoverageMsg,
+                                primaryStartIdx,
+                                effectiveFallbackStart,
+                                primaryAttempts,
+                                attempt + 1,
+                                maxAttempts,
+                                commandBuffer,
+                                decodeSpec,
+                                keyIdPrefix,
+                                k,
+                                deduplicateSingleReply,
+                                deadlineNanos,
+                                listener
+                            );
+                            return;
+                        }
+                    }
+                    int nextAttempt = redirectOverride != null ? attempt : (attempt + 1);
+                    if (nextAttempt < maxAttempts) {
+                        tryBuiltInClusterTarget(
+                            primaryTargets,
+                            fallbackTargets,
+                            null,
+                            followedRedirect,
+                            partialCoverageMsg,
+                            primaryStartIdx,
+                            effectiveFallbackStart,
+                            primaryAttempts,
+                            nextAttempt,
+                            maxAttempts,
+                            commandBuffer,
+                            decodeSpec,
+                            keyIdPrefix,
+                            k,
+                            deduplicateSingleReply,
+                            deadlineNanos,
+                            listener
+                        );
+                        return;
+                    }
                 }
                 listener.onFailure(e);
             }
@@ -3364,7 +3490,9 @@ public class AsyncRedisKnnClient implements Closeable {
                     && closed.get() == false
                     && AsyncRedisKnnClient.this.topologyMode == mode
                     && (deadlineNanos - System.nanoTime()) >= MIN_ATTEMPT_TIMEOUT_NANOS) {
-                    if (mode == TopologyMode.CLUSTER && followedRedirect == false) {
+                    if (mode == TopologyMode.CLUSTER
+                        && followedRedirect == false
+                        && AsyncRedisKnnClient.this.readFrom != RedisReadFrom.REPLICA_ONLY) {
                         // Only follow MOVED redirects (ASK requires atomic ASKING+cmd for single-key migration;
                         // for shard-wide FT.SEARCH, fall through plan and refresh topology instead).
                         RedisEndpoint redirectEp = tryParseClusterMovedEndpoint(e, target.endpoint().host());

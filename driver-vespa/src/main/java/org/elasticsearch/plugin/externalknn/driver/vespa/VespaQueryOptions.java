@@ -438,6 +438,54 @@ public final class VespaQueryOptions implements DriverQueryOptions {
     }
 
     /**
+     * Stricter Vespa YQL identifier validator for schema, vector field, {@code id_field}, and
+     * {@code query_tensor} names: disallows {@code '-'} (which YQL parses as subtraction) and
+     * optionally restricts dotted struct paths ({@code allowDots}).
+     */
+    public static void validateVespaYqlIdentifier(String fieldName, String value, boolean allowDots) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("[" + fieldName + "] must not be blank");
+        }
+        if (value.length() > QueryValidation.MAX_IDENTIFIER_LENGTH) {
+            throw new IllegalArgumentException(
+                "[" + fieldName + "] exceeds max length [" + QueryValidation.MAX_IDENTIFIER_LENGTH + "]"
+            );
+        }
+        boolean atSegmentStart = true;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '.') {
+                if (allowDots == false || atSegmentStart) {
+                    throw new IllegalArgumentException("[" + fieldName + "] contains invalid '.' in Vespa YQL identifier");
+                }
+                atSegmentStart = true;
+                continue;
+            }
+            if (atSegmentStart) {
+                if (isAsciiIdentStart(c) == false) {
+                    throw new IllegalArgumentException(
+                        "[" + fieldName + "] segment must start with [a-zA-Z_], got [" + c + "]"
+                    );
+                }
+                atSegmentStart = false;
+            } else {
+                boolean allowed = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_';
+                if (allowed == false) {
+                    throw new IllegalArgumentException(
+                        "[" + fieldName + "] contains invalid Vespa YQL identifier character [" + c + "]"
+                    );
+                }
+            }
+        }
+        if (atSegmentStart) {
+            throw new IllegalArgumentException("[" + fieldName + "] must not end with '.'");
+        }
+    }
+
+    /**
      * Validates a Vespa YQL {@code where} filter predicate against control characters, statement
      * terminators ({@code ;}), grouping pipe operators ({@code |}), unbalanced quotes/parentheses/braces/brackets,
      * excessive nesting depth, and disallowed embedded query operators ({@code nearestNeighbor}, {@code userInput}).

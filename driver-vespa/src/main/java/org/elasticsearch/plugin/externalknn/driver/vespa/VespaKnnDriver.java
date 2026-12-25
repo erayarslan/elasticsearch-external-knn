@@ -138,7 +138,7 @@ public final class VespaKnnDriver implements KnnDriver {
         String schemaToValidate = shardMode ? QueryValidation.resolveShardIdTemplate(request.index(), 0) : request.index();
         if ("*".equals(schemaToValidate) == false) {
             try {
-                VespaQueryOptions.validateVespaIdentifier("index", schemaToValidate);
+                VespaQueryOptions.validateVespaYqlIdentifier("index", schemaToValidate, false);
             } catch (IllegalArgumentException ex) {
                 throw new DriverQueryValidationException(ex.getMessage());
             }
@@ -146,9 +146,9 @@ public final class VespaKnnDriver implements KnnDriver {
         boolean usesTopLevelIdFieldOnVespa = vespaOpts == null
             || (Boolean.TRUE.equals(vespaOpts.idFromDocumentId()) == false && vespaOpts.idField() == null);
         try {
-            VespaQueryOptions.validateVespaIdentifier("field", request.vectorField());
+            VespaQueryOptions.validateVespaYqlIdentifier("field", request.vectorField(), true);
             if (usesTopLevelIdFieldOnVespa) {
-                VespaQueryOptions.validateVespaIdentifier("id_field", request.idField());
+                VespaQueryOptions.validateVespaYqlIdentifier("id_field", request.idField(), true);
             }
         } catch (IllegalArgumentException ex) {
             throw new DriverQueryValidationException(ex.getMessage());
