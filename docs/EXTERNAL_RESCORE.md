@@ -176,19 +176,19 @@ Measured on **100,000 × 768d** normalized `float32` vectors, **12 shards**, `_s
 
 **Parity & Index Footprint**
 - **Ranking & Score Parity:** `200/200` (**100.0%**) exact top-20 ID matches across 10 queries, max score diff **`1.00e-07`**.
-- **ES Disk Size:** `484.27 MiB` (ES native `dense_vector`) → **`0.69 MiB`** (vector-less ES) — **99.9% smaller ES disk** (`35.3×` faster ES bulk indexing: `34.21s` → `0.97s`).
+- **ES Disk Size:** `922.45 MiB` (ES native `dense_vector`) → **`4.13 MiB`** (vector-less ES) — **99.6% smaller ES disk** (`23.8×` faster ES bulk indexing: `25.51s` → `1.07s`).
 
 **Search Throughput & Latency**
 
 | Scenario (`12` shards, `window_size=1000`) | Engine | QPS | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|---:|
-| `size=1000, c=1` | ES Native Rescore | 55.4 | 17.11 | 22.89 | 34.02 |
-| `size=1000, c=1` | **ES + `external_rescore` (Go)** | **102.6** | **9.74** | **11.08** | **11.76** |
-| `size=1000, c=8` | ES Native Rescore | 153.8 | 50.73 | 69.76 | 73.97 |
-| `size=1000, c=8` | **ES + `external_rescore` (Go)** | **266.7** | **28.79** | **37.57** | **41.54** |
-| `size=1000, c=16` | ES Native Rescore | 152.9 | 101.53 | 121.26 | 125.96 |
-| `size=1000, c=16` | **ES + `external_rescore` (Go)** | **334.8** | **46.35** | **63.86** | **67.46** |
-| `size=20+agg, c=8` | ES Native Rescore | 332.4 | 22.98 | 33.47 | 40.90 |
-| `size=20+agg, c=8` | **ES + `external_rescore` (Go)** | **344.2** | **22.45** | **29.97** | **34.70** |
+| `size=1000, c=1` | ES Native Rescore | 55.8 | 16.99 | 23.37 | 37.77 |
+| `size=1000, c=1` | **ES + `external_rescore` (Go)** | **99.6** | **9.96** | **11.61** | **14.29** |
+| `size=1000, c=8` | ES Native Rescore | 158.2 | 49.31 | 63.93 | 76.77 |
+| `size=1000, c=8` | **ES + `external_rescore` (Go)** | **283.0** | **27.50** | **38.62** | **43.33** |
+| `size=1000, c=16` | ES Native Rescore | 168.8 | 91.90 | 114.51 | 130.21 |
+| `size=1000, c=16` | **ES + `external_rescore` (Go)** | **362.8** | **42.76** | **56.00** | **60.22** |
+| `size=20+agg, c=8` | ES Native Rescore | 290.3 | 26.43 | 39.91 | 49.00 |
+| `size=20+agg, c=8` | **ES + `external_rescore` (Go)** | **317.6** | **25.31** | **32.08** | **34.65** |
 
 > **Note:** Localhost loopback eliminates physical LAN RTT (~0.5–1.5 ms on a production LAN), while also sharing the same host CPU between ES and Go. Deploying the Go `RescoreEngine` on dedicated compute nodes offloads cosine CPU from Elasticsearch completely.

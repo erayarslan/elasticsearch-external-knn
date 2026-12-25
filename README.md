@@ -104,16 +104,16 @@ We ran six CPU-pinned configurations one at a time on **250,000 × 768d FLOAT32*
 
 | Configuration | Pure KNN | High-K | Filtered 1% | Hybrid | Hybrid Full | Live | Heavy 10s (`k=1000`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ES 6c | 392.4 | 409.5 | 573.9 | 370.4 | 270.8 | 252.1 | 106.4 |
-| ES 12c | 539.2 | 604.1 | 1161.5 | 501.2 | 383.1 | 382.0 | 200.6 |
-| Redis | 966.0 | 1154.4 | 385.2 | 775.2 | 507.1 | 437.2 | 162.8 |
-| Qdrant | 492.0 | 656.5 | 770.7 | 607.8 | 441.3 | 308.1 | 163.4 |
-| Milvus | 448.5 | 475.2 | 581.9 | 472.5 | 388.8 | 227.4 | 37.1 |
-| Vespa | 655.4 | 769.0 | 570.6 | 651.0 | 482.2 | 418.9 | 117.7 |
+| ES 6c | 331.1 | 431.9 | 617.7 | 366.4 | 281.4 | 241.5 | 115.6 |
+| ES 12c | 537.9 | 610.0 | 1183.8 | 522.7 | 376.7 | 405.4 | 211.5 |
+| Redis | 801.0 | 1065.6 | 397.7 | 838.0 | 522.6 | 505.9 | 170.2 |
+| Qdrant | 565.0 | 582.6 | 710.7 | 601.3 | 438.4 | 296.6 | 163.0 |
+| Milvus | 410.0 | 514.6 | 611.7 | 482.5 | 352.1 | 221.8 | 39.1 |
+| Vespa | 656.8 | 658.3 | 582.6 | 643.9 | 474.4 | 413.0 | 129.2 |
 
-At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,161.5` QPS coordinator / `1,152.7` QPS shard) and the 10-shard Heavy Hybrid workload (`200.6` QPS; **Qdrant** led external backends at `163.4` QPS, `1.54×` ES 6c, closely followed by **Redis** at `162.8` QPS and **Vespa** at `117.7` QPS).
+At concurrency 32, **Redis** led five of seven coordinator workloads (`Pure KNN`, `High-K`, `Hybrid`, `Hybrid Full`, and `Live Traffic`), while **Native 12-CPU Elasticsearch** led the 1% filter (`1,183.8` QPS coordinator / `1,126.2` QPS shard) and the 10-shard Heavy Hybrid workload (`211.5` QPS; **Redis** led external backends at `170.2` QPS, `1.47×` ES 6c, closely followed by **Qdrant** at `163.0` QPS and **Vespa** at `129.2` QPS).
 
-Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.7 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 55.63–59.97 upserts/s across configurations.
+Moving vectors out of Elasticsearch and resolving against native `_id` reduced the Elasticsearch index size from **762.7 MiB to 18.0 MiB** on average, a **97.6%** reduction (excluding external backend storage). The live workload targeted 60 upserts/s and achieved 55.50–58.80 upserts/s across configurations.
 
 See the [full results and reproduction steps](benchmark/README.md) for both modes at concurrency 1, 16 and 32, latency percentiles, indexing times, backend memory and measured write rates.
 
