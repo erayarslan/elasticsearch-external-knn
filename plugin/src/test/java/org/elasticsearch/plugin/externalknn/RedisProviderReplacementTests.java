@@ -66,6 +66,61 @@ public class RedisProviderReplacementTests extends ESTestCase {
         checkReplacement(9, false);
     }
 
+    public void testReplacingIdleGenerationWhilePriorDrainsReclaimsSelectorSlots() throws Exception {
+        var registry = ExternalKnnPlugin.defaultDriverRegistry();
+        Settings settings = Settings.builder().put("external_knn.max_worker_threads", 6).build();
+        var plugin = new ExternalKnnPlugin(settings);
+        var pool = new TestThreadPool("knn-idle-swap-test", plugin.getExecutorBuilders(settings).toArray(ExecutorBuilder<?>[]::new));
+        CountDownLatch oldArrived = new CountDownLatch(PROVIDER_COUNT);
+        CountDownLatch releaseOld = new CountDownLatch(1);
+        try (var server = new MockRedisServer(args -> {
+            if (oldArrived.getCount() > 0) {
+                oldArrived.countDown();
+                try {
+                    releaseOld.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 42 }, new float[] { 0.1f });
+        })) {
+            ClusterSettings updates = new ClusterSettings(settings, Set.copyOf(ExternalKnnSettings.getSettings(registry)));
+            ClusterService cs = mock(ClusterService.class);
+            when(cs.getClusterSettings()).thenReturn(updates);
+            when(cs.state()).thenReturn(ClusterState.EMPTY_STATE);
+            try (var service = new ExternalKnnService(settings, cs, pool, registry)) {
+                // Generation 1 ("old0..2") holds 3/6 selector slots with active in-flight requests.
+                updates.applySettings(providers("old", server.port()));
+                var oldPending = new ArrayList<CompletableFuture<ExternalKnnService.PartitionResult>>();
+                for (int i = 0; i < PROVIDER_COUNT; i++) {
+                    oldPending.add(search(service, "old" + i));
+                }
+                assertTrue("All 3 old requests must reach Redis", oldArrived.await(3, TimeUnit.SECONDS));
+
+                // Generation 2 ("mid0..2") takes the remaining 3/6 slots, completes its searches, and becomes IDLE.
+                updates.applySettings(providers("mid", server.port()));
+                for (int i = 0; i < PROVIDER_COUNT; i++) {
+                    assertArrayEquals(new long[] { 42 }, search(service, "mid" + i).get(3, TimeUnit.SECONDS).scoreQuery().ids());
+                }
+
+                // Replace idle Generation 2 -> Generation 3 ("third0..2") while Generation 1 is STILL draining!
+                // Phase 1 must immediately retire idle mid0..2 so third0..2 reclaims their 3 selector slots cleanly.
+                updates.applySettings(providers("third", server.port()));
+                for (int i = 0; i < PROVIDER_COUNT; i++) {
+                    assertArrayEquals(new long[] { 42 }, search(service, "third" + i).get(3, TimeUnit.SECONDS).scoreQuery().ids());
+                }
+
+                releaseOld.countDown();
+                for (var result : oldPending) {
+                    assertArrayEquals(new long[] { 42 }, result.get(3, TimeUnit.SECONDS).scoreQuery().ids());
+                }
+            }
+        } finally {
+            releaseOld.countDown();
+            ThreadPool.terminate(pool, 5, TimeUnit.SECONDS);
+        }
+    }
+
     private static CompletableFuture<ExternalKnnService.PartitionResult> search(ExternalKnnService service, String name) throws Exception {
         var result = new CompletableFuture<ExternalKnnService.PartitionResult>();
         service.searchAndPartitionWithDiagnostics(

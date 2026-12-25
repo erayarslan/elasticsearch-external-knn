@@ -704,7 +704,15 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
         Semaphore slots = new Semaphore(capacity);
         return loop -> {
             if (slots.tryAcquire() == false) {
-                throw new RejectedExecutionException("All external_knn selector slots are in use");
+                boolean acquired = false;
+                try {
+                    acquired = slots.tryAcquire(50, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (acquired == false) {
+                    throw new RejectedExecutionException("All external_knn selector slots are in use");
+                }
             }
             try {
                 selectors.execute(() -> {
@@ -844,12 +852,13 @@ public class ExternalKnnService extends AbstractLifecycleComponent {
             SecureSettingsSnapshot snap = retainLatestSecureSnapshot();
             Settings secureView = snap != null ? snap.asSettings() : Settings.EMPTY;
             try {
-                // Phase 1: remove logical providers. Their selectors retain slots until fully stopped.
+                // Phase 1: remove deleted providers and initiate retirement immediately so idle
+                // removed providers release selector permits before Phase 2/3 create replacements.
                 for (String name : phase1Removals) {
                     ManagedProvider removed = providers.remove(name);
                     if (removed != null) {
                         retiringProviders.add(removed);
-                        providersToRetire.add(removed);
+                        retireProvider(removed);
                     }
                 }
                 // Phase 2: in-place updates and Redis to non-Redis type swaps

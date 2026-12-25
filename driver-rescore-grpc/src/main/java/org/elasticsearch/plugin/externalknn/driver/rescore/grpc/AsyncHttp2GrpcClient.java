@@ -91,6 +91,8 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     private static final int MAX_HEADER_BLOCK_BYTES = 128 * 1024;
     private static final int MAX_PENDING_WRITE_BUFFERS = 2048;
     private static final int MAX_TLS_BUFFER_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_TLS_READ_ITERATIONS_PER_TICK = 32;
+    private static final int MAX_TLS_READ_BYTES_PER_TICK = 1024 * 1024;
     private static final int MAX_LOCAL_REROUTES = 2;
     private static final long MIN_RETRY_REMAINING_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
 
@@ -147,6 +149,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
     @Nullable
     private volatile Runnable onDrained;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicInteger plainReadBufGrowCount = new AtomicInteger(0);
     private final SelectorShard[] shards;
 
     public AsyncHttp2GrpcClient(
@@ -267,6 +270,10 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
 
     public int maxConcurrentRequests() {
         return maxConcurrentRequests;
+    }
+
+    int plainReadBufGrowCountForTest() {
+        return plainReadBufGrowCount.get();
     }
 
     public int selectorShardCount() {
@@ -722,6 +729,7 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 return existing;
             }
             int baseSlot = epIdx * connectionsPerEndpoint;
+            int unopenedSiblingSlot = -1;
             for (int c = 0; c < connectionsPerEndpoint; c++) {
                 int slot = baseSlot + c;
                 if (slot != preferredFlatSlot && shards[slot % shards.length] == this) {
@@ -729,26 +737,34 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     if (alt != null && alt.canAcceptNewStream()) {
                         return alt;
                     }
+                    if (alt == null && unopenedSiblingSlot < 0) {
+                        unopenedSiblingSlot = slot;
+                    }
                 }
             }
-            if (existing != null && existing.isClosed() == false) {
-                if (existing.isDraining() == false) {
-                    return existing; // still resolving DNS / connecting / handshaking
+            boolean openingSiblingForSaturated = false;
+            int targetSlot = preferredFlatSlot;
+            if (existing != null && existing.isClosed() == false && existing.isDraining() == false) {
+                if (existing.isConnectingOrHandshaking() || unopenedSiblingSlot < 0) {
+                    return existing;
                 }
+                // Preferred slot is OPEN but saturated at peerMaxConcurrentStreams; open an idle sibling slot.
+                targetSlot = unopenedSiblingSlot;
+                openingSiblingForSaturated = true;
             }
             GrpcEndpoint ep = endpoints.get(epIdx);
             try {
-                H2Connection fresh = new H2Connection(this, epIdx, preferredFlatSlot, ep);
+                H2Connection fresh = new H2Connection(this, epIdx, targetSlot, ep);
                 if (fresh.isClosed()) {
-                    connectionSlots[preferredFlatSlot] = null;
-                    return fresh; // submitAttempt surfaces fresh.closeCause without caching a closed slot
+                    connectionSlots[targetSlot] = null;
+                    return openingSiblingForSaturated ? existing : fresh;
                 }
-                connectionSlots[preferredFlatSlot] = fresh;
+                connectionSlots[targetSlot] = fresh;
                 return fresh;
             } catch (IOException | RuntimeException ex) {
                 logger.debug("Failed to initiate TCP connection to [{}]: {}", ep.authority(), ex.getMessage());
-                connectionSlots[preferredFlatSlot] = null;
-                return null;
+                connectionSlots[targetSlot] = null;
+                return openingSiblingForSaturated ? existing : null;
             }
         }
 
@@ -1444,7 +1460,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
         }
 
         private void readAndUnwrapTls() throws IOException {
-            while (state != ConnState.CLOSED) {
+            int iterations = 0;
+            int totalBytesRead = 0;
+            while (state != ConnState.CLOSED
+                && iterations < MAX_TLS_READ_ITERATIONS_PER_TICK
+                && totalBytesRead < MAX_TLS_READ_BYTES_PER_TICK) {
                 if (netOut != null && netOut.position() > 0) {
                     if (drainNetOut() == false) {
                         updateInterestOps();
@@ -1473,6 +1493,10 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                     }
                     return;
                 }
+                if (read > 0) {
+                    iterations++;
+                    totalBytesRead += read;
+                }
                 if (state == ConnState.TLS_HANDSHAKING) {
                     advanceTlsHandshake();
                     if (read == 0 || (state == ConnState.TLS_HANDSHAKING && netOut != null && netOut.position() > 0)) {
@@ -1497,10 +1521,24 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 while (netIn.hasRemaining() && state != ConnState.CLOSED) {
                     SSLEngineResult res = sslEngine.unwrap(netIn, plainReadBuf);
                     if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                        // Drain complete HTTP/2 frames before growing plainReadBuf so bursty multiplexed
+                        // TLS responses stay within the 64 KiB buffer instead of hitting MAX_TLS_BUFFER_BYTES.
+                        if (plainReadBuf.position() > 0) {
+                            int posBefore = plainReadBuf.position();
+                            unwrappedAny = false;
+                            parseFramesFromPlainReadBuf();
+                            if (state == ConnState.CLOSED) {
+                                return;
+                            }
+                            if (plainReadBuf.position() < posBefore) {
+                                continue;
+                            }
+                        }
                         plainReadBuf = growBuffer(
                             plainReadBuf,
                             Math.max(plainReadBuf.capacity() * 2, sslEngine.getSession().getApplicationBufferSize() + plainReadBuf.position())
                         );
+                        plainReadBufGrowCount.incrementAndGet();
                     } else if (res.getStatus() == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
                         break;
                     } else if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
@@ -1582,7 +1620,11 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                         netIn.compact();
                         if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
                             plainReadBuf = growBuffer(plainReadBuf, plainReadBuf.capacity() * 2);
+                            plainReadBufGrowCount.incrementAndGet();
                         } else if (res.getStatus() == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
+                            if (netIn.hasRemaining() == false) {
+                                netIn = growBuffer(netIn, netIn.capacity() * 2);
+                            }
                             int read = channel.read(netIn);
                             if (read < 0) {
                                 failConnection(new IOException("EOF during TLS handshake with [" + endpoint.authority() + "]"), true);
@@ -1903,6 +1945,15 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             if (windowUpdated) {
                 flushFlowControlledData();
             }
+            if (peerMaxConcurrentStreams == 0L && state == ConnState.OPEN) {
+                // RFC 9113 §6.5.2: peer refuses new streams on this connection (load shedding / graceful drain).
+                // Detach immediately so new traffic fails over or reconnects while active streams finish cleanly.
+                transitionToDraining(
+                    true,
+                    "HTTP/2 peer advertised SETTINGS_MAX_CONCURRENT_STREAMS=0 [" + endpoint.authority() + "]"
+                );
+                return;
+            }
             drainQueuedAttempts();
         }
 
@@ -2129,14 +2180,31 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 return;
             }
             if (errCode == H2_ERR_CANCEL) {
+                attempt.connection = null;
                 attempt.completeExceptionally(new TaskCancelledException("gRPC stream cancelled by peer"));
                 return;
             }
-            boolean retryable = (errCode == H2_ERR_REFUSED_STREAM);
+            attempt.connection = null;
+            if (errCode == H2_ERR_REFUSED_STREAM) {
+                RescoreProtocolException refusedErr = new RescoreProtocolException(
+                    "Peer sent HTTP/2 RST_STREAM (error=" + errCode + ")",
+                    GRPC_UNAVAILABLE,
+                    true
+                );
+                // Per RFC 9113 §8.7, REFUSED_STREAM guarantees the stream was never processed.
+                // Fail over across replicas when available on first failure; otherwise reroute without
+                // letting an already-used failover flag abort recovery on a healthy/rotating peer.
+                if (state == ConnState.DRAINING || endpoints.size() == 1 || attempt.retried) {
+                    shard.rerouteUnsentAttempt(attempt, refusedErr);
+                } else {
+                    shard.handleAttemptFailure(attempt, refusedErr, true);
+                }
+                return;
+            }
             shard.handleAttemptFailure(
                 attempt,
-                new RescoreProtocolException("Peer sent HTTP/2 RST_STREAM (error=" + errCode + ")", GRPC_UNAVAILABLE, retryable),
-                retryable
+                new RescoreProtocolException("Peer sent HTTP/2 RST_STREAM (error=" + errCode + ")", GRPC_UNAVAILABLE, false),
+                false
             );
         }
 
@@ -2161,22 +2229,36 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
             }
             for (RpcAttempt a : toRetry) {
                 a.connection = null;
-                shard.handleAttemptFailure(
-                    a,
-                    new RescoreProtocolException("Peer sent HTTP/2 GOAWAY (lastStreamId=" + lastStreamId + ")", GRPC_UNAVAILABLE, true),
+                RescoreProtocolException goAwayErr = new RescoreProtocolException(
+                    "Peer sent HTTP/2 GOAWAY (lastStreamId=" + lastStreamId + ")",
+                    GRPC_UNAVAILABLE,
                     true
                 );
+                // Per RFC 9113 §6.8, streams > lastStreamId were never processed. Fail over to another
+                // replica on first attempt if multi-endpoint (avoids reconnecting to a shutting-down pod),
+                // and reroute onto a fresh connection via rerouteUnsentAttempt if single-endpoint or
+                // already failed over (e.g. replica B rotating connections via MaxConnectionAge).
+                if (endpoints.size() > 1 && a.retried == false) {
+                    shard.handleAttemptFailure(a, goAwayErr, true);
+                } else {
+                    shard.rerouteUnsentAttempt(a, goAwayErr);
+                }
             }
         }
 
         private void transitionToDraining() {
+            transitionToDraining(false, "HTTP/2 connection draining");
+        }
+
+        private void transitionToDraining(boolean preferEndpointFailover, String reason) {
             if (state == ConnState.OPEN) {
                 state = ConnState.DRAINING;
                 hasDrainDeadline = true;
                 drainDeadlineNanos = System.nanoTime() + Math.max(timeoutNanos, TimeUnit.SECONDS.toNanos(5));
                 shard.detachConnection(flatSlot, this);
                 shard.drainingConnections.add(this);
-                // Re-route any queued attempts immediately so stream-ID exhaustion or GOAWAY never strands them.
+                // Re-route any queued attempts immediately so stream-ID exhaustion, GOAWAY, or
+                // SETTINGS_MAX_CONCURRENT_STREAMS=0 never strands them until RPC timeout.
                 List<RpcAttempt> queued = new ArrayList<>(queuedAttempts.size());
                 while (queuedAttempts.isEmpty() == false) {
                     RpcAttempt q = queuedAttempts.poll();
@@ -2186,10 +2268,12 @@ public final class AsyncHttp2GrpcClient implements AutoCloseable {
                 }
                 for (RpcAttempt a : queued) {
                     a.connection = null;
-                    shard.rerouteUnsentAttempt(
-                        a,
-                        new RescoreProtocolException("HTTP/2 connection draining", GRPC_UNAVAILABLE, true)
-                    );
+                    RescoreProtocolException drainErr = new RescoreProtocolException(reason, GRPC_UNAVAILABLE, true);
+                    if (preferEndpointFailover && endpoints.size() > 1 && a.retried == false) {
+                        shard.handleAttemptFailure(a, drainErr, true);
+                    } else {
+                        shard.rerouteUnsentAttempt(a, drainErr);
+                    }
                 }
             }
         }

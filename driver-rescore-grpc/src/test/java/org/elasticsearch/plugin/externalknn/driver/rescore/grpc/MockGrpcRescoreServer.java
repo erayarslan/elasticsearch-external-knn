@@ -84,34 +84,39 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         boolean splitContinuation,
         boolean sendGoAwayBefore,
         boolean sendPingBefore,
-        int rstStreamErrorCode
+        int rstStreamErrorCode,
+        boolean sendZeroMaxStreamsAfter
     ) {
         public static MockGrpcResponse ok(RescoreResponse body) {
-            return new MockGrpcResponse(0, null, body, 0L, false, false, false, false, false, -1);
+            return new MockGrpcResponse(0, null, body, 0L, false, false, false, false, false, -1, false);
         }
 
         public static MockGrpcResponse okDelayed(RescoreResponse body, long delayMs) {
-            return new MockGrpcResponse(0, null, body, delayMs, false, false, false, false, false, -1);
+            return new MockGrpcResponse(0, null, body, delayMs, false, false, false, false, false, -1, false);
+        }
+
+        public static MockGrpcResponse okThenZeroMaxStreams(RescoreResponse body) {
+            return new MockGrpcResponse(0, null, body, 0L, false, false, false, false, false, -1, true);
         }
 
         public static MockGrpcResponse okHuffmanContinuation(RescoreResponse body) {
-            return new MockGrpcResponse(0, null, body, 0L, false, true, true, false, true, -1);
+            return new MockGrpcResponse(0, null, body, 0L, false, true, true, false, true, -1, false);
         }
 
         public static MockGrpcResponse errorTrailersOnly(int grpcStatus, String message) {
-            return new MockGrpcResponse(grpcStatus, message, null, 0L, true, true, false, false, false, -1);
+            return new MockGrpcResponse(grpcStatus, message, null, 0L, true, true, false, false, false, -1, false);
         }
 
         public static MockGrpcResponse errorWithHeaders(int grpcStatus, String message) {
-            return new MockGrpcResponse(grpcStatus, message, null, 0L, false, false, false, false, false, -1);
+            return new MockGrpcResponse(grpcStatus, message, null, 0L, false, false, false, false, false, -1, false);
         }
 
         public static MockGrpcResponse goAwayRefuse() {
-            return new MockGrpcResponse(14, "going away", null, 0L, true, false, false, true, false, -1);
+            return new MockGrpcResponse(14, "going away", null, 0L, true, false, false, true, false, -1, false);
         }
 
         public static MockGrpcResponse rstStream(int h2ErrorCode) {
-            return new MockGrpcResponse(14, null, null, 0L, false, false, false, false, false, h2ErrorCode);
+            return new MockGrpcResponse(14, null, null, 0L, false, false, false, false, false, h2ErrorCode, false);
         }
     }
 
@@ -126,6 +131,8 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
     private final AtomicInteger pingAckCount = new AtomicInteger(0);
     private final AtomicInteger rstStreamReceivedCount = new AtomicInteger(0);
     private final AtomicInteger observedHeaderTableSize = new AtomicInteger(-1);
+    private final AtomicInteger initialMaxConcurrentStreams = new AtomicInteger(128);
+    private final AtomicInteger connectionCount = new AtomicInteger(0);
     private final AtomicInteger tlsRekeyEvery = new AtomicInteger(0);
     private final AtomicInteger tlsRekeyCount = new AtomicInteger(0);
     private final CopyOnWriteArrayList<DecodedRequest> recorded = new CopyOnWriteArrayList<>();
@@ -215,6 +222,14 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         return observedHeaderTableSize.get();
     }
 
+    public void setInitialMaxConcurrentStreams(int maxStreams) {
+        initialMaxConcurrentStreams.set(Math.max(0, maxStreams));
+    }
+
+    public int connectionCount() {
+        return connectionCount.get();
+    }
+
     public void setTlsRekeyEvery(int n) {
         tlsRekeyEvery.set(Math.max(0, n));
     }
@@ -249,6 +264,7 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
     }
 
     private void handleConnection(Socket sock) {
+        connectionCount.incrementAndGet();
         try (Socket s = sock) {
             if (s instanceof SSLSocket ssl) {
                 ssl.startHandshake();
@@ -262,12 +278,33 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
             if (Arrays.equals(preface, CLIENT_PREFACE) == false) {
                 return;
             }
-            // Send server initial SETTINGS (MAX_CONCURRENT_STREAMS=128)
+            // Send server initial SETTINGS (MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE=4MiB)
+            // plus connection WINDOW_UPDATE so large multiplexed request bursts obey RFC 9113 flow control.
             synchronized (writeLock) {
-                byte[] settings = new byte[6];
+                int maxStreams = initialMaxConcurrentStreams.get();
+                byte[] settings = new byte[12];
+                // SETTINGS_MAX_CONCURRENT_STREAMS (0x3)
                 settings[1] = 0x3;
-                settings[5] = (byte) 128;
+                settings[2] = (byte) (maxStreams >>> 24);
+                settings[3] = (byte) (maxStreams >>> 16);
+                settings[4] = (byte) (maxStreams >>> 8);
+                settings[5] = (byte) maxStreams;
+                // SETTINGS_INITIAL_WINDOW_SIZE (0x4) = 4 MiB
+                int initWin = 4 * 1024 * 1024;
+                settings[7] = 0x4;
+                settings[8] = (byte) (initWin >>> 24);
+                settings[9] = (byte) (initWin >>> 16);
+                settings[10] = (byte) (initWin >>> 8);
+                settings[11] = (byte) initWin;
                 writeFrame(out, 0x4, 0, 0, settings);
+                int connInc = (16 * 1024 * 1024) - 65_535;
+                byte[] wu = new byte[] {
+                    (byte) (connInc >>> 24),
+                    (byte) (connInc >>> 16),
+                    (byte) (connInc >>> 8),
+                    (byte) connInc
+                };
+                writeFrame(out, 0x8, 0, 0, wu);
                 out.flush();
             }
 
@@ -353,6 +390,21 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
                         }
                     }
                     case 0x0 -> { // DATA
+                        if (len > 0) {
+                            byte[] wu = new byte[] {
+                                (byte) (len >>> 24),
+                                (byte) (len >>> 16),
+                                (byte) (len >>> 8),
+                                (byte) len
+                            };
+                            synchronized (writeLock) {
+                                writeFrame(out, 0x8, 0, 0, wu);
+                                if ((flags & 0x1) == 0) {
+                                    writeFrame(out, 0x8, 0, streamId, wu);
+                                }
+                                out.flush();
+                            }
+                        }
                         ByteArrayOutputStream buf = streamData.computeIfAbsent(streamId, k -> new ByteArrayOutputStream());
                         buf.write(payload);
                         if ((flags & 0x1) != 0) {
@@ -407,6 +459,17 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
         recorded.add(decoded);
 
         Runnable task = () -> {
+            if (initialMaxConcurrentStreams.get() == 0) {
+                try {
+                    synchronized (writeLock) {
+                        // RFC 9113 §5.1.2: reject streams exceeding advertised SETTINGS_MAX_CONCURRENT_STREAMS=0
+                        byte[] rst = new byte[] { 0, 0, 0, 0x7 }; // REFUSED_STREAM
+                        writeFrame(out, 0x3, 0, streamId, rst);
+                        out.flush();
+                    }
+                } catch (IOException ignored) {}
+                return;
+            }
             MockGrpcResponse resp = handler.apply(decoded);
             if (resp.delayMs() > 0L) {
                 try {
@@ -466,7 +529,15 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
 
                     if (resp.body() != null) {
                         byte[] data = encodeGrpcResponseFrame(resp.body());
-                        writeFrame(out, 0x0, 0, streamId, data);
+                        int offset = 0;
+                        while (offset < data.length || offset == 0) {
+                            int chunk = Math.min(16_384, data.length - offset);
+                            writeFrame(out, 0x0, 0, streamId, Arrays.copyOfRange(data, offset, offset + chunk));
+                            offset += chunk;
+                            if (data.length == 0) {
+                                break;
+                            }
+                        }
                     }
 
                     List<HpackCodec.Header> trailers = resp.grpcMessage() != null
@@ -477,6 +548,11 @@ public final class MockGrpcRescoreServer implements AutoCloseable {
                         : List.of(new HpackCodec.Header("grpc-status", Integer.toString(resp.grpcStatus())));
                     byte[] trailerBlock = encodeServerHeaders(trailers, resp.useHuffmanHeaders());
                     writeHeadersOrContinuation(out, streamId, trailerBlock, true, resp.splitContinuation());
+                    if (resp.sendZeroMaxStreamsAfter()) {
+                        byte[] zeroSettings = new byte[6];
+                        zeroSettings[1] = 0x3; // SETTINGS_MAX_CONCURRENT_STREAMS = 0
+                        writeFrame(out, 0x4, 0, 0, zeroSettings);
+                    }
                     out.flush();
                 }
             } catch (IOException ignored) {

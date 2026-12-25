@@ -24,6 +24,7 @@ import org.elasticsearch.plugin.externalknn.http.HttpClientSupport;
 import org.elasticsearch.plugin.externalknn.rescore.model.ParamValue;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreRequest;
 import org.elasticsearch.plugin.externalknn.rescore.model.RescoreResponse;
+import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreProtocolException;
 import org.elasticsearch.plugin.externalknn.rescore.spi.RescoreValidationException;
 import org.elasticsearch.test.ESTestCase;
 
@@ -537,6 +538,284 @@ public class AsyncHttp2GrpcClientTests extends ESTestCase {
             assertTrue("Expected real TLS 1.3 KeyUpdate rekeys during stream traffic", server.tlsRekeyCount() >= 5);
             assertTrue("Expected injected post-handshake NEED_TASK on wrap to trigger", injectedNeedTaskCount.get() >= 1);
             assertTrue("Expected injected NEED_TASK delegated task to execute without spinning", injectedNeedTaskRan.get());
+        }
+    }
+
+    public void testTlsMultiplexedLargeBurstDrainsFramesWithoutBufferOverflowAbort() throws Exception {
+        MockGrpcRescoreServer.TlsMaterial tls = MockGrpcRescoreServer.generateSelfSignedTls(createTempDir());
+        SSLContext clientSsl = HttpClientSupport.buildSslContextFromPem(
+            tls.caCertPem().getBytes(StandardCharsets.UTF_8),
+            "test.tls.ca_cert"
+        );
+
+        // Send 64 concurrent 10,000-doc responses (~40 KiB each = ~2.6 MiB total) over a SINGLE TLS
+        // ALPN h2 connection. Previously, unwrapBufferedNetIn() grew plainReadBuf on BUFFER_OVERFLOW
+        // before draining complete HTTP/2 frames, causing multi-MiB bloat and MAX_TLS_BUFFER_BYTES aborts.
+        final int windowSize = 10_000;
+        final int burstCount = 64;
+        long[] ids = new long[windowSize];
+        for (int i = 0; i < windowSize; i++) {
+            ids[i] = i + 1L;
+        }
+        float[] vec = new float[] { 1.0f, 0.0f, 0.0f, 0.0f };
+
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2Tls(
+                tls.serverSslContext(),
+                req -> {
+                    float[] scores = new float[req.ids().length];
+                    int shardOffset = Integer.parseInt(req.header("x-es-shard-id"));
+                    for (int i = 0; i < scores.length; i++) {
+                        scores[i] = ((i + shardOffset) % 1000) / 1000.0f;
+                    }
+                    return MockGrpcResponse.ok(new RescoreResponse(scores, null, false, null, 7L));
+                }
+            );
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "tls_burst",
+                List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(10),
+                TimeUnit.SECONDS.toNanos(2),
+                burstCount,
+                null,
+                null,
+                clientSsl,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            List<CompletableFuture<RescoreResponse>> futures = new ArrayList<>(burstCount);
+            for (int i = 0; i < burstCount; i++) {
+                futures.add(client.rescoreAsync(new RescoreRequest(vec, ids, null, Map.of(), "idx", i)));
+            }
+            for (int i = 0; i < burstCount; i++) {
+                RescoreResponse resp = futures.get(i).get(10, TimeUnit.SECONDS);
+                assertEquals(windowSize, resp.scores().length);
+                assertEquals((i % 1000) / 1000.0f, resp.scores()[0], 1e-6f);
+                assertEquals(((windowSize - 1 + i) % 1000) / 1000.0f, resp.scores()[windowSize - 1], 1e-6f);
+            }
+            assertEquals(
+                "plainReadBuf must drain complete frames instead of growing beyond 64 KiB on TLS bursts",
+                0,
+                client.plainReadBufGrowCountForTest()
+            );
+        }
+    }
+
+    public void testMaxConcurrentStreamsZeroDrainsAndFailsOverInsteadOfBlackholing() throws Exception {
+        // 1. Multi-endpoint failover: endpoint 1 advertises SETTINGS_MAX_CONCURRENT_STREAMS=0
+        //    (Envoy/gRPC load-shedding signal) while endpoint 2 is healthy. Requests must fail over
+        //    immediately (< 2s) rather than blackholing in queuedAttempts until the 10s RPC timeout.
+        try (
+            MockGrpcRescoreServer zeroStreams = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.1f }, null, false, null, 1L))
+            );
+            MockGrpcRescoreServer healthy = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.91f }, null, false, null, 1L))
+            )
+        ) {
+            zeroStreams.setInitialMaxConcurrentStreams(0);
+            try (
+                AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                    "zero_max_streams_failover",
+                    List.of(GrpcEndpoint.parse(zeroStreams.endpointUrl()), GrpcEndpoint.parse(healthy.endpointUrl())),
+                    1,
+                    TimeUnit.SECONDS.toNanos(10),
+                    TimeUnit.SECONDS.toNanos(2),
+                    16,
+                    null,
+                    null,
+                    null,
+                    selectorExec,
+                    callbackExec
+                )
+            ) {
+                long startNs = System.nanoTime();
+                for (int i = 0; i < 4; i++) {
+                    RescoreResponse resp = client.rescoreAsync(
+                        new RescoreRequest(new float[] { 1.0f }, new long[] { i + 1L }, null, Map.of(), "idx", 0)
+                    ).get(3, TimeUnit.SECONDS);
+                    assertEquals(0.91f, resp.scores()[0], 1e-6f);
+                }
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                assertTrue("Expected fast failover well below 10s RPC timeout, took " + elapsedMs + "ms", elapsedMs < 3000L);
+                assertEquals(4, healthy.requestCount());
+            }
+        }
+
+        // 2. Single-endpoint fail-fast: if the only endpoint permanently advertises MAX_CONCURRENT_STREAMS=0,
+        //    the client must fail fast with RescoreProtocolException instead of waiting out the full 10s timeout.
+        try (
+            MockGrpcRescoreServer zeroOnly = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.1f }, null, false, null, 1L))
+            )
+        ) {
+            zeroOnly.setInitialMaxConcurrentStreams(0);
+            try (
+                AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                    "zero_max_streams_single",
+                    List.of(GrpcEndpoint.parse(zeroOnly.endpointUrl())),
+                    1,
+                    TimeUnit.SECONDS.toNanos(10),
+                    TimeUnit.SECONDS.toNanos(2),
+                    16,
+                    null,
+                    null,
+                    null,
+                    selectorExec,
+                    callbackExec
+                )
+            ) {
+                long startNs = System.nanoTime();
+                ExecutionException ex = expectThrows(
+                    ExecutionException.class,
+                    () -> client.rescoreAsync(
+                        new RescoreRequest(new float[] { 1.0f }, new long[] { 1L }, null, Map.of(), "idx", 0)
+                    ).get(3, TimeUnit.SECONDS)
+                );
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                assertTrue("Expected RescoreProtocolException, got " + ex.getCause(), ex.getCause() instanceof RescoreProtocolException);
+                assertTrue("Expected fast failure well below 10s RPC timeout, took " + elapsedMs + "ms", elapsedMs < 3000L);
+            }
+        }
+
+        // 3. Mid-connection drain: an already-OPEN persistent connection receives SETTINGS(MAX_CONCURRENT_STREAMS=0)
+        //    after serving request 1. Without transitionToDraining(), request 2 would blackhole in queuedAttempts
+        //    on the pinned OPEN connection until the 10s RPC timeout; with the fix, the connection detaches
+        //    and request 2 immediately opens a fresh connection and completes cleanly.
+        AtomicInteger midDrainCalls = new AtomicInteger(0);
+        try (
+            MockGrpcRescoreServer midDrainServer = MockGrpcRescoreServer.h2c(req -> {
+                if (midDrainCalls.getAndIncrement() == 0) {
+                    return MockGrpcResponse.okThenZeroMaxStreams(
+                        new RescoreResponse(new float[] { 0.51f }, null, false, null, 1L)
+                    );
+                }
+                return MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.77f }, null, false, null, 1L));
+            });
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "mid_conn_zero_streams",
+                List.of(GrpcEndpoint.parse(midDrainServer.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(10),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            RescoreResponse r1 = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 1L }, null, Map.of(), "idx", 0)
+            ).get(3, TimeUnit.SECONDS);
+            assertEquals(0.51f, r1.scores()[0], 1e-6f);
+
+            // Allow client selector to process the trailing SETTINGS(MAX_CONCURRENT_STREAMS=0) frame
+            Thread.sleep(30);
+
+            long startNs = System.nanoTime();
+            RescoreResponse r2 = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 2L }, null, Map.of(), "idx", 0)
+            ).get(3, TimeUnit.SECONDS);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertEquals(0.77f, r2.scores()[0], 1e-6f);
+            assertTrue("Expected immediate reconnect after mid-connection MAX_CONCURRENT_STREAMS=0, took " + elapsedMs + "ms", elapsedMs < 2000L);
+            assertEquals("Expected 2nd connection opened after 1st detached on MAX_CONCURRENT_STREAMS=0", 2, midDrainServer.connectionCount());
+        }
+    }
+
+    public void testFailoverThenGoAwayAndRefusedStreamRerouteWithoutExhaustingRetryBudget() throws Exception {
+        // Endpoint 1 returns UNAVAILABLE (consumes failover attempt.retried = true and switches to endpoint 2).
+        // Endpoint 2 simulates MaxConnectionAge GOAWAY(lastStreamId=0) on call 1, RST_STREAM(REFUSED_STREAM)
+        // on call 2, and succeeds on call 3. Because GOAWAY (>lastStreamId) and REFUSED_STREAM guarantee the
+        // stream was never processed, rerouteUnsentAttempt must recover cleanly without failing the RPC!
+        AtomicInteger ep2Calls = new AtomicInteger(0);
+        try (
+            MockGrpcRescoreServer unavailableEp1 = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.errorTrailersOnly(14, "ep1 down")
+            );
+            MockGrpcRescoreServer rotatingEp2 = MockGrpcRescoreServer.h2c(req -> {
+                int c = ep2Calls.getAndIncrement();
+                if (c == 0) {
+                    return MockGrpcResponse.goAwayRefuse();
+                }
+                if (c == 1) {
+                    return MockGrpcResponse.rstStream(0x7); // REFUSED_STREAM
+                }
+                return MockGrpcResponse.ok(new RescoreResponse(new float[] { 0.88f }, null, false, null, 2L));
+            });
+            AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                "failover_goaway_refused",
+                List.of(GrpcEndpoint.parse(unavailableEp1.endpointUrl()), GrpcEndpoint.parse(rotatingEp2.endpointUrl())),
+                1,
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(2),
+                16,
+                null,
+                null,
+                null,
+                selectorExec,
+                callbackExec
+            )
+        ) {
+            RescoreResponse resp = client.rescoreAsync(
+                new RescoreRequest(new float[] { 1.0f }, new long[] { 7L }, null, Map.of(), "idx", 0)
+            ).get(5, TimeUnit.SECONDS);
+            assertEquals(0.88f, resp.scores()[0], 1e-6f);
+            assertEquals(1, unavailableEp1.requestCount());
+            assertEquals(3, rotatingEp2.requestCount());
+            assertTrue("Expected fresh connection opened after GOAWAY on ep2", rotatingEp2.connectionCount() >= 2);
+        }
+    }
+
+    public void testSaturatedConnectionOpensIdleSiblingSlotOnSameShard() throws Exception {
+        // 1 endpoint with 8 connections_per_endpoint across 4 shards => 2 slots per shard (slots 0 & 4 on shard 0).
+        // Server sets MAX_CONCURRENT_STREAMS=1 and holds stream 1 for 250ms. When 8 concurrent requests arrive
+        // (hitting slots 0..7), sending a 9th request to saturated slot 0 must open/use an idle sibling slot
+        // instead of queuing unnecessarily when another slot on the shard is unopened.
+        try (
+            MockGrpcRescoreServer server = MockGrpcRescoreServer.h2c(
+                req -> MockGrpcResponse.okDelayed(new RescoreResponse(new float[] { 0.65f }, null, false, null, 1L), 180L)
+            )
+        ) {
+            server.setInitialMaxConcurrentStreams(1);
+            try (
+                AsyncHttp2GrpcClient client = new AsyncHttp2GrpcClient(
+                    "sibling_open",
+                    List.of(GrpcEndpoint.parse(server.endpointUrl())),
+                    8,
+                    TimeUnit.SECONDS.toNanos(5),
+                    TimeUnit.SECONDS.toNanos(2),
+                    16,
+                    null,
+                    null,
+                    null,
+                    selectorExec,
+                    callbackExec
+                )
+            ) {
+                // Warm up connection slot 0 only so slot 4 (same shard 0) remains unopened.
+                client.rescoreAsync(new RescoreRequest(new float[] { 1.0f }, new long[] { 1L }, null, Map.of(), "idx", 0))
+                    .get(5, TimeUnit.SECONDS);
+                assertEquals(1, server.connectionCount());
+
+                // Fire 8 concurrent requests; even if slot 0 is saturated at MAX_CONCURRENT_STREAMS=1,
+                // all 8 slots must open in parallel so all 8 complete well under 2x sequential delay (360ms).
+                List<CompletableFuture<RescoreResponse>> batch = new ArrayList<>(8);
+                for (int i = 0; i < 8; i++) {
+                    batch.add(
+                        client.rescoreAsync(new RescoreRequest(new float[] { 1.0f }, new long[] { i + 10L }, null, Map.of(), "idx", 0))
+                    );
+                }
+                for (CompletableFuture<RescoreResponse> f : batch) {
+                    RescoreResponse r = f.get(5, TimeUnit.SECONDS);
+                    assertEquals(0.65f, r.scores()[0], 1e-6f);
+                }
+                assertTrue("Expected sibling connections to open under MAX_CONCURRENT_STREAMS=1", server.connectionCount() >= 2);
+            }
         }
     }
 

@@ -551,7 +551,7 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             if (slots.tryAcquire() == false) {
                 boolean acquired = false;
                 try {
-                    acquired = slots.tryAcquire(50, TimeUnit.MILLISECONDS);
+                    acquired = slots.tryAcquire(500, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -849,11 +849,13 @@ public class ExternalRescoreService extends AbstractLifecycleComponent {
             SecureSettingsSnapshot snap = retainLatestSecureSnapshot();
             Settings secureView = snap != null ? snap.asSettings() : Settings.EMPTY;
             try {
+                // Phase 1: remove deleted providers and initiate retirement immediately so idle
+                // removed providers release selector permits before Phase 2 creates replacements.
                 for (String name : removals) {
                     ManagedRescoreProvider removed = providers.remove(name);
                     if (removed != null) {
                         retiringProviders.add(removed);
-                        providersToRetire.add(removed);
+                        retireProvider(removed);
                     }
                 }
                 for (String name : updatesAndAdditions) {
